@@ -17,8 +17,9 @@ use faststeer_core::{
     SessionState, StartFailure, TeamName, TeamUsage,
 };
 use futures::StreamExt;
+use k8s_openapi::api::apps::v1::DaemonSet;
 use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams, Preconditions};
 use kube::core::Status;
@@ -29,8 +30,20 @@ use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
 
 use crate::cache::{Cache, Slot, slot_from};
-use crate::pod::build_session_pod;
+use crate::cdp::json_version_answers;
+use crate::pod::{CDP_VERSION_PATH, build_session_pod};
 use crate::record::{pod_failure, timeout_failure, try_record_from_pod};
+
+mod attach;
+mod checks;
+mod reap;
+mod replica;
+
+pub use checks::PREPULL_INTERVAL;
+use checks::PrepullState;
+use reap::ReaperState;
+use replica::ReplicaView;
+pub use replica::{REPLICA_LABEL, REPLICA_LEASE_SECONDS, REPLICA_RENEW};
 
 /// Slot Leases tried by one `create` before it answers `NoSlot`.
 pub const MAX_SLOT_ATTEMPTS: usize = 16;
@@ -51,6 +64,21 @@ pub struct StartOptions {
     pub pod_hook: Option<PodHook>,
     /// Timeout of each non-watch API call.
     pub api_timeout: Duration,
+    /// Namespace of the replica Leases (the broker's); `None` = the client's default namespace
+    /// (in a pod: the pod's namespace).
+    pub broker_namespace: Option<String>,
+    /// Image of the egress probe pod; `None` = the image of this replica's own pod.
+    pub broker_image: Option<String>,
+    /// Check `/json/version` through the pod address before a CDP session counts as ready.
+    pub verify_cdp: bool,
+    /// Reaper interval (jittered by ±3 s); `None` = 10 s.
+    pub reaper_interval: Option<Duration>,
+    /// How long one egress probe may take, image pull included.
+    pub probe_timeout: Duration,
+    /// How often a running probe pod is polled.
+    pub probe_poll: Duration,
+    /// Interval of the pre-pull status poll.
+    pub prepull_interval: Duration,
 }
 
 impl Default for StartOptions {
@@ -58,6 +86,13 @@ impl Default for StartOptions {
         Self {
             pod_hook: None,
             api_timeout: Duration::from_secs(10),
+            broker_namespace: None,
+            broker_image: None,
+            verify_cdp: true,
+            reaper_interval: None,
+            probe_timeout: Duration::from_secs(180),
+            probe_poll: Duration::from_secs(1),
+            prepull_interval: PREPULL_INTERVAL,
         }
     }
 }
@@ -67,9 +102,19 @@ impl std::fmt::Debug for StartOptions {
         f.debug_struct("StartOptions")
             .field("pod_hook", &self.pod_hook.is_some())
             .field("api_timeout", &self.api_timeout)
-            .finish()
+            .field("broker_namespace", &self.broker_namespace)
+            .field("broker_image", &self.broker_image)
+            .field("verify_cdp", &self.verify_cdp)
+            .field("reaper_interval", &self.reaper_interval)
+            .field("probe_timeout", &self.probe_timeout)
+            .finish_non_exhaustive()
     }
 }
+
+/// Timeout of one `/json/version` attempt while a CDP session starts.
+const CDP_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
+/// Pause between `/json/version` attempts.
+const CDP_CHECK_PAUSE: Duration = Duration::from_millis(250);
 
 /// A failed API call.
 #[derive(Debug)]
@@ -107,10 +152,18 @@ pub struct KubeBackend {
     cfg: Arc<Config>,
     replica: ReplicaId,
     namespace: String,
+    broker_namespace: String,
     client: Client,
     pods: Api<Pod>,
     leases: Api<Lease>,
+    replica_leases: Api<Lease>,
+    nodes: Api<Node>,
+    daemonsets: Api<DaemonSet>,
     cache: Mutex<Cache>,
+    replicas: Mutex<ReplicaView>,
+    reaper: Mutex<ReaperState>,
+    egress: Mutex<EgressStatus>,
+    prepull: Mutex<PrepullState>,
     changed: Notify,
     events: broadcast::Sender<SessionEvent>,
     opts: StartOptions,
@@ -125,10 +178,12 @@ enum Check {
 }
 
 impl KubeBackend {
-    /// Starts the watches on session pods and slot Leases and the API heartbeat, all stopped by
-    /// `shutdown`. Returns at once; [`KubeBackend::wait_synced`] waits for the first sync.
-    /// Sessions live in `sessions.namespace`, or the client's default namespace when it is
-    /// empty (in a pod: the broker's namespace).
+    /// Writes this replica's Lease, then starts the watches on session pods and slot Leases,
+    /// the API heartbeat, the replica Lease renewal, the reaper, the egress probe and the
+    /// pre-pull status poll, all stopped by `shutdown` (which also expires the replica Lease).
+    /// Returns without waiting for the cache; [`KubeBackend::wait_synced`] does. Sessions live
+    /// in `sessions.namespace`, or the client's default namespace when it is empty (in a pod:
+    /// the broker's namespace).
     pub async fn start(
         client: Client,
         cfg: Arc<Config>,
@@ -150,9 +205,16 @@ impl KubeBackend {
             anyhow::bail!("the replica pod name is empty (set POD_NAME through the downward API)");
         }
         let b = Arc::new(Self::new(client, cfg, replica, opts));
+        if let Err(e) = b.renew_replica_lease(None).await {
+            tracing::warn!(error = ?e, "could not write the replica lease; retrying in the background");
+        }
         tokio::spawn(b.clone().watch_pods(shutdown.clone()));
         tokio::spawn(b.clone().watch_slots(shutdown.clone()));
-        tokio::spawn(b.clone().heartbeat(shutdown));
+        tokio::spawn(b.clone().heartbeat(shutdown.clone()));
+        tokio::spawn(b.clone().replica_loop(shutdown.clone()));
+        tokio::spawn(b.clone().reaper_loop(shutdown.clone()));
+        tokio::spawn(b.clone().egress_loop(shutdown.clone()));
+        tokio::spawn(b.clone().prepull_loop(shutdown));
         tracing::info!(namespace = %b.namespace, instance = %b.cfg.sessions.instance, "session backend started");
         Ok(b)
     }
@@ -163,15 +225,32 @@ impl KubeBackend {
         } else {
             cfg.sessions.namespace.clone()
         };
+        let broker_namespace = opts
+            .broker_namespace
+            .clone()
+            .unwrap_or_else(|| client.default_namespace().to_string());
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let egress = if cfg.egress.verify == EgressVerify::Off {
+            EgressStatus::Skipped
+        } else {
+            EgressStatus::Unknown
+        };
         Self {
             pods: Api::namespaced(client.clone(), &namespace),
             leases: Api::namespaced(client.clone(), &namespace),
+            replica_leases: Api::namespaced(client.clone(), &broker_namespace),
+            nodes: Api::all(client.clone()),
+            daemonsets: Api::namespaced(client.clone(), &namespace),
             client,
             cfg,
             replica,
             namespace,
+            broker_namespace,
             cache: Mutex::new(Cache::default()),
+            replicas: Mutex::new(ReplicaView::default()),
+            reaper: Mutex::new(ReaperState::default()),
+            egress: Mutex::new(egress),
+            prepull: Mutex::new(PrepullState::default()),
             changed: Notify::new(),
             events,
             opts,
@@ -205,8 +284,21 @@ impl KubeBackend {
         }
     }
 
+    /// The namespace of the replica Leases.
+    pub fn broker_namespace(&self) -> &str {
+        &self.broker_namespace
+    }
+
     fn lock(&self) -> MutexGuard<'_, Cache> {
         self.cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn replicas(&self) -> MutexGuard<'_, ReplicaView> {
+        self.replicas.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn reaper(&self) -> MutexGuard<'_, ReaperState> {
+        self.reaper.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn publish(&self, events: Vec<SessionEvent>) {
@@ -471,8 +563,17 @@ impl KubeBackend {
     }
 
     async fn delete_pod(&self, name: &str, uid: Option<&str>) -> Result<(), BackendError> {
+        self.delete_pod_with(name, uid, DELETE_GRACE_SECONDS).await
+    }
+
+    async fn delete_pod_with(
+        &self,
+        name: &str,
+        uid: Option<&str>,
+        grace: u32,
+    ) -> Result<(), BackendError> {
         let dp = DeleteParams {
-            grace_period_seconds: Some(DELETE_GRACE_SECONDS),
+            grace_period_seconds: Some(grace),
             preconditions: uid.map(|u| Preconditions {
                 uid: Some(u.to_string()),
                 resource_version: None,
@@ -525,13 +626,31 @@ impl KubeBackend {
         message: Option<String>,
         by: Option<String>,
     ) -> Result<(), BackendError> {
+        self.end_with(id, reason, message, by, false, None)
+            .await
+            .map(|_| ())
+    }
+
+    /// Ends a session: writes the end reason (compare-and-swap; the first reason wins), deletes
+    /// the pod with its UID as precondition (grace 0 with `force`), releases its slots. With
+    /// `recheck`, a write conflict re-evaluates the fresh pod and gives up (`Ok(false)`) when the
+    /// reason no longer applies (an attach won the race).
+    async fn end_with(
+        &self,
+        id: &SessionId,
+        reason: EndReason,
+        message: Option<String>,
+        by: Option<String>,
+        force: bool,
+        recheck: Option<&(dyn Fn(&Pod) -> bool + Sync)>,
+    ) -> Result<bool, BackendError> {
         let name = id.pod_name();
         let cached = self.lock().live.get(id).map(|e| e.pod.clone());
         let pod = match cached {
             Some(p) => p,
             None => {
                 if self.lock().ended.iter().any(|r| &r.spec.id == id) {
-                    return Ok(());
+                    return Ok(true);
                 }
                 match self
                     .call("get", "pods", self.pods.get_opt(&name))
@@ -575,6 +694,10 @@ impl KubeBackend {
                         .map_err(CallError::into_backend)?
                     {
                         Some(p) if p.metadata.uid.as_deref() == Some(uid.as_str()) => {
+                            if !has_end_reason(&p) && recheck.is_some_and(|f| !f(&p)) {
+                                self.apply_own_write(p);
+                                return Ok(false);
+                            }
                             current = Arc::new(p);
                         }
                         _ => {
@@ -587,11 +710,12 @@ impl KubeBackend {
             }
         }
         if !gone {
-            self.delete_pod(&name, Some(&uid)).await?;
+            let grace = if force { 0 } else { DELETE_GRACE_SECONDS };
+            self.delete_pod_with(&name, Some(&uid), grace).await?;
         }
         self.release_slots_of(id, true).await?;
         self.mark_ending(id, &uid, reason, message, gone);
-        Ok(())
+        Ok(true)
     }
 
     /// Shows the end in the cache before the watch does. A pod that is already gone moves to
@@ -679,6 +803,20 @@ impl KubeBackend {
         }
     }
 
+    fn needs_cdp_check(&self, r: &SessionRecord) -> bool {
+        self.opts.verify_cdp && r.spec.kind == faststeer_core::SessionKind::Cdp
+    }
+
+    /// Whether the CDP endpoint of a Ready record answers `/json/version` before `deadline`.
+    async fn cdp_answers(&self, r: &SessionRecord, deadline: tokio::time::Instant) -> bool {
+        let Some(ip) = r.pod_ip else {
+            return false;
+        };
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let addr = std::net::SocketAddr::new(ip, r.spec.image.port);
+        json_version_answers(addr, CDP_CHECK_TIMEOUT.min(left)).await
+    }
+
     async fn fail_start(&self, id: &SessionId, reason: EndReason, message: String) -> StartFailure {
         if let Err(e) = self
             .end_inner(id, reason, Some(message.clone()), None)
@@ -744,12 +882,6 @@ fn newer(a: &Pod, b: &Pod) -> bool {
     }
 }
 
-fn not_in_this_build(what: &str) -> BackendError {
-    BackendError::Unavailable(format!(
-        "{what} is not implemented in this build of FastSteer"
-    ))
-}
-
 #[async_trait]
 impl SessionBackend for KubeBackend {
     async fn create(&self, spec: &SessionSpec) -> Result<CreateOutcome, BackendError> {
@@ -768,6 +900,25 @@ impl SessionBackend for KubeBackend {
             .cfg
             .team_policy(&spec.team)
             .ok_or_else(|| BackendError::Invalid(format!("unknown team {}", spec.team)))?;
+        if self.cfg.egress.verify == EgressVerify::Required {
+            match self.egress_status() {
+                EgressStatus::Enforced { .. } | EgressStatus::Skipped => {}
+                EgressStatus::Unknown => {
+                    return Err(BackendError::Unavailable(
+                        "egress enforcement has not been verified yet (egress.verify: required)"
+                            .into(),
+                    ));
+                }
+                EgressStatus::NotEnforced { reachable, .. } => {
+                    return Err(BackendError::Unavailable(format!(
+                        "the cluster does not enforce the session egress policy (reachable: {}); sessions are refused while egress.verify is required",
+                        reachable.join(", ")
+                    )));
+                }
+            }
+        }
+        let gated = self.gate_image(spec);
+        let spec = gated.as_ref().unwrap_or(spec);
         let mut pod = build_session_pod(spec, &self.cfg, Utc::now())
             .map_err(|e| BackendError::Invalid(e.to_string()))?;
         pod.metadata.namespace = Some(self.namespace.clone());
@@ -840,12 +991,18 @@ impl SessionBackend for KubeBackend {
         timeout: Duration,
     ) -> Result<SessionRecord, StartFailure> {
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut cdp_pending = false;
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             match self.check(id) {
-                Check::Ready(r) => return Ok(*r),
+                Check::Ready(r) => {
+                    if !self.needs_cdp_check(&r) || self.cdp_answers(&r, deadline).await {
+                        return Ok(*r);
+                    }
+                    cdp_pending = true;
+                }
                 Check::Over(f) => return Err(f),
                 Check::Missing => {
                     return Err(StartFailure {
@@ -860,9 +1017,17 @@ impl SessionBackend for KubeBackend {
             }
             tokio::select! {
                 _ = &mut notified => {}
+                _ = tokio::time::sleep(CDP_CHECK_PAUSE), if cdp_pending => {}
                 _ = tokio::time::sleep_until(deadline) => {
                     let latest = match self.check(id) {
                         Check::Pending(p) => p,
+                        Check::Ready(_) if cdp_pending => {
+                            let message = format!(
+                                "the browser did not answer {CDP_VERSION_PATH} within {} seconds",
+                                timeout.as_secs()
+                            );
+                            return Err(self.fail_start(id, EndReason::StartupTimeout, message).await);
+                        }
                         _ => continue,
                     };
                     let (reason, message) = timeout_failure(Some(&latest), timeout.as_secs());
@@ -882,12 +1047,12 @@ impl SessionBackend for KubeBackend {
             .await
     }
 
-    async fn attach(&self, _id: &SessionId) -> Result<(), BackendError> {
-        Err(not_in_this_build("attach"))
+    async fn attach(&self, id: &SessionId) -> Result<(), BackendError> {
+        self.change_attachments(id, 1).await
     }
 
-    async fn detach(&self, _id: &SessionId) -> Result<(), BackendError> {
-        Err(not_in_this_build("detach"))
+    async fn detach(&self, id: &SessionId) -> Result<(), BackendError> {
+        self.change_attachments(id, -1).await
     }
 
     async fn set_token_hash(&self, id: &SessionId, sha256_hex: &str) -> Result<(), BackendError> {
@@ -991,16 +1156,22 @@ impl SessionBackend for KubeBackend {
     }
 
     fn status(&self) -> BackendStatus {
-        let c = self.lock();
+        let (cache_synced, last_api_contact) = {
+            let c = self.lock();
+            (c.synced(), c.last_api_contact)
+        };
+        let prepull = self
+            .prepull
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .view
+            .images
+            .clone();
         BackendStatus {
-            cache_synced: c.synced(),
-            last_api_contact: c.last_api_contact,
-            egress: if self.cfg.egress.verify == EgressVerify::Off {
-                EgressStatus::Skipped
-            } else {
-                EgressStatus::Unknown
-            },
-            prepull: Vec::new(),
+            cache_synced,
+            last_api_contact,
+            egress: self.egress_status(),
+            prepull,
             warm: Vec::new(),
         }
     }

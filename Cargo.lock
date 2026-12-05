@@ -735,15 +735,20 @@ dependencies = [
  "franshub-auth",
  "franshub-oidc",
  "futures",
+ "http",
  "k8s-openapi",
  "kube",
  "metrics",
+ "rand 0.9.5",
  "rustls",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror",
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

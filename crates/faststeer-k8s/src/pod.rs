@@ -7,9 +7,9 @@ use faststeer_core::config::Toleration as CfgToleration;
 use faststeer_core::labels::{self, MetadataError};
 use faststeer_core::{Config, SessionKind, SessionSpec, TeamPolicy};
 use k8s_openapi::api::core::v1::{
-    Capabilities, Container, ContainerPort, EmptyDirVolumeSource, EnvVar, Pod, PodSecurityContext,
-    PodSpec, Probe, ResourceRequirements, SeccompProfile, SecurityContext, TCPSocketAction,
-    Toleration, Volume, VolumeMount,
+    Capabilities, Container, ContainerPort, EmptyDirVolumeSource, EnvVar, HTTPGetAction, Pod,
+    PodSecurityContext, PodSpec, Probe, ResourceRequirements, SeccompProfile, SecurityContext,
+    TCPSocketAction, Toleration, Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -23,6 +23,11 @@ pub const SERVER_INIT_CONTAINER: &str = "playwright-server";
 pub const PLAYWRIGHT_PORT_NAME: &str = "playwright";
 /// Name of the DevTools port.
 pub const CDP_PORT_NAME: &str = "cdp";
+/// DevTools HTTP endpoint that answers once the browser accepts connections.
+pub const CDP_VERSION_PATH: &str = "/json/version";
+/// Starts the headless shell of a Playwright image (`cdp.fromPlaywright`); the revision in the
+/// directory name differs per Playwright release, so the binary is found by glob.
+const PLAYWRIGHT_HEADLESS_SHELL_SCRIPT: &str = "for b in /ms-playwright/chromium_headless_shell-*/chrome-*/chrome-headless-shell /ms-playwright/chromium_headless_shell-*/chrome-*/headless_shell; do if [ -x \"$b\" ]; then exec \"$b\" \"$@\"; fi; done; echo 'no Chromium headless shell under /ms-playwright' >&2; exit 127";
 /// Seconds added to the max TTL for `activeDeadlineSeconds`, so the reaper ends sessions first.
 pub const ACTIVE_DEADLINE_SLACK_SECONDS: u64 = 60;
 
@@ -42,7 +47,8 @@ pub enum PodBuildError {
 }
 
 /// The pod of a session: §6.1 for Playwright (without the live-view init container in this
-/// build), §6.2 for CDP. `now` becomes the initial `idle-since` annotation. Team placement
+/// build), §6.2 for CDP (the image's own entrypoint, or the Playwright image's headless shell
+/// with `cdp.fromPlaywright`; ready once `/json/version` answers). `now` becomes the initial `idle-since` annotation. Team placement
 /// (runtime class, priority class, node selector, tolerations) comes from the team policy, or
 /// from `defaults` when the team is not configured.
 pub fn build_session_pod(
@@ -50,9 +56,6 @@ pub fn build_session_pod(
     cfg: &Config,
     now: DateTime<Utc>,
 ) -> Result<Pod, PodBuildError> {
-    if spec.kind == SessionKind::Cdp && cfg.cdp.from_playwright.is_some() {
-        return Err(PodBuildError::Unsupported("cdp.fromPlaywright"));
-    }
     let meta = labels::encode_session(spec, &cfg.sessions.instance, &spec.holder.pod_name, now)?;
     let policy = cfg
         .team_policy(&spec.team)
@@ -120,15 +123,34 @@ pub fn build_session_pod(
         SessionKind::Cdp => {
             let mut args = vec!["--user-data-dir=/tmp/profile".to_string()];
             args.extend(cfg.cdp.args.iter().cloned());
+            let (command, args) = if cfg.cdp.from_playwright.is_some() {
+                let mut a = strings(&[
+                    "-c",
+                    PLAYWRIGHT_HEADLESS_SHELL_SCRIPT,
+                    "headless-shell",
+                    "--no-sandbox",
+                    "--remote-debugging-address=0.0.0.0",
+                ]);
+                a.push(format!("--remote-debugging-port={}", img.port));
+                a.extend(args);
+                (Some(strings(&["/bin/sh"])), a)
+            } else {
+                (None, args)
+            };
             Container {
                 name: BROWSER_CONTAINER.into(),
                 image: Some(img.image.clone()),
                 image_pull_policy: Some("IfNotPresent".into()),
+                command,
                 args: Some(args),
                 ports: Some(vec![container_port(CDP_PORT_NAME, img.port)]),
                 ..Default::default()
             }
         }
+    };
+    let readiness = match spec.kind {
+        SessionKind::Playwright => tcp_probe(img.port, 1, 60),
+        SessionKind::Cdp => http_probe(img.port, CDP_VERSION_PATH, 1, 60),
     };
     let probe_port = img.port;
     let r = &img.resources;
@@ -138,7 +160,7 @@ pub fn build_session_pod(
             value: Some("/tmp".into()),
             ..Default::default()
         }]),
-        readiness_probe: Some(tcp_probe(probe_port, 1, 60)),
+        readiness_probe: Some(readiness),
         liveness_probe: Some(tcp_probe(probe_port, 10, 3)),
         resources: Some(requirements(
             &[
@@ -199,7 +221,7 @@ pub fn build_session_pod(
     })
 }
 
-fn placement(p: &TeamPolicy) -> PodSpec {
+pub(crate) fn placement(p: &TeamPolicy) -> PodSpec {
     PodSpec {
         runtime_class_name: p.runtime_class_name.clone(),
         priority_class_name: p.priority_class_name.clone(),
@@ -220,7 +242,7 @@ fn toleration(t: &CfgToleration) -> Toleration {
     }
 }
 
-fn strings(v: &[&str]) -> Vec<String> {
+pub(crate) fn strings(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
 
@@ -230,7 +252,10 @@ fn quantities(v: &[(&str, &str)]) -> BTreeMap<String, Quantity> {
         .collect()
 }
 
-fn requirements(requests: &[(&str, &str)], limits: &[(&str, &str)]) -> ResourceRequirements {
+pub(crate) fn requirements(
+    requests: &[(&str, &str)],
+    limits: &[(&str, &str)],
+) -> ResourceRequirements {
     ResourceRequirements {
         requests: Some(quantities(requests)),
         limits: Some(quantities(limits)),
@@ -238,7 +263,7 @@ fn requirements(requests: &[(&str, &str)], limits: &[(&str, &str)]) -> ResourceR
     }
 }
 
-fn restricted() -> SecurityContext {
+pub(crate) fn restricted() -> SecurityContext {
     SecurityContext {
         allow_privilege_escalation: Some(false),
         read_only_root_filesystem: Some(true),
@@ -259,7 +284,7 @@ fn mount(name: &str, path: &str, read_only: bool) -> VolumeMount {
     }
 }
 
-fn empty_dir(name: &str, medium: Option<&str>, size: &str) -> Volume {
+pub(crate) fn empty_dir(name: &str, medium: Option<&str>, size: &str) -> Volume {
     Volume {
         name: name.into(),
         empty_dir: Some(EmptyDirVolumeSource {
@@ -275,6 +300,19 @@ fn container_port(name: &str, port: u16) -> ContainerPort {
         name: Some(name.into()),
         container_port: i32::from(port),
         protocol: Some("TCP".into()),
+        ..Default::default()
+    }
+}
+
+fn http_probe(port: u16, path: &str, period: i32, failures: i32) -> Probe {
+    Probe {
+        http_get: Some(HTTPGetAction {
+            path: Some(path.into()),
+            port: IntOrString::Int(i32::from(port)),
+            ..Default::default()
+        }),
+        period_seconds: Some(period),
+        failure_threshold: Some(failures),
         ..Default::default()
     }
 }
@@ -454,10 +492,55 @@ mod tests {
                 .unwrap()
                 .contains_key(annotation::TOKEN_SHA256)
         );
-        cfg.cdp.from_playwright = Some("1.65".parse().unwrap());
         assert_eq!(
-            build_session_pod(&spec, &cfg, at()).unwrap_err(),
-            PodBuildError::Unsupported("cdp.fromPlaywright")
+            serde_json::to_value(c.readiness_probe.as_ref().unwrap()).unwrap(),
+            json!({"httpGet": {"path": "/json/version", "port": 9222}, "periodSeconds": 1, "failureThreshold": 60})
+        );
+        assert_eq!(
+            serde_json::to_value(c.liveness_probe.as_ref().unwrap()).unwrap(),
+            json!({"tcpSocket": {"port": 9222}, "periodSeconds": 10, "failureThreshold": 3})
+        );
+        assert!(
+            s.volumes
+                .as_ref()
+                .unwrap()
+                .iter()
+                .all(|v| v.name != "faststeer")
+        );
+    }
+
+    #[test]
+    fn cdp_pod_from_the_playwright_image() {
+        let mut cfg = config();
+        cfg.cdp.from_playwright = Some("1.65".parse().unwrap());
+        cfg.cdp.args = vec!["--lang=en-US".into()];
+        let mut spec = cdp_spec("web", "alice@example.com");
+        spec.image.image = "mcr.microsoft.com/playwright:v1.65.1-noble".into();
+        spec.image.run_as_user = 1001;
+        spec.image.version = "playwright-1.65".into();
+        let pod = build_session_pod(&spec, &cfg, at()).unwrap();
+        let s = pod.spec.as_ref().unwrap();
+        let c = &s.containers[0];
+        assert_eq!(c.command.as_deref().unwrap(), ["/bin/sh"]);
+        let args = c.args.as_deref().unwrap();
+        assert_eq!(args[0], "-c");
+        assert!(args[1].contains("/ms-playwright/chromium_headless_shell-*/"));
+        assert_eq!(
+            &args[2..],
+            [
+                "headless-shell",
+                "--no-sandbox",
+                "--remote-debugging-address=0.0.0.0",
+                "--remote-debugging-port=9222",
+                "--user-data-dir=/tmp/profile",
+                "--lang=en-US"
+            ]
+        );
+        assert!(!args.iter().any(|a| a.starts_with("--remote-allow-origins")));
+        assert_eq!(s.security_context.as_ref().unwrap().run_as_user, Some(1001));
+        assert_eq!(
+            pod.metadata.labels.unwrap()[label::VERSION],
+            "playwright-1.65".to_string()
         );
     }
 

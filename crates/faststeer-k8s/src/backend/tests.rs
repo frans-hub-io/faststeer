@@ -88,6 +88,7 @@ async fn backend(respond: Responder) -> (Arc<KubeBackend>, Calls) {
         StartOptions {
             pod_hook: None,
             api_timeout: Duration::from_millis(300),
+            ..Default::default()
         },
     ));
     {
@@ -97,6 +98,9 @@ async fn backend(respond: Responder) -> (Arc<KubeBackend>, Calls) {
         c.apply_lease_event(Event::Init);
         c.apply_lease_event(Event::InitDone);
     }
+    b.set_egress(EgressStatus::Enforced {
+        checked_at: Utc::now(),
+    });
     (b, calls)
 }
 
@@ -127,6 +131,7 @@ fn slot(b: &KubeBackend, n: u32, holder: &str, uid: &str) {
             n,
             holder: Some(holder.into()),
             uid: uid.into(),
+            created: None,
         },
     );
 }
@@ -144,7 +149,13 @@ fn happy(pod: Arc<StdMutex<Option<Value>>>) -> Responder {
             let mut p = pod.lock().unwrap().clone().unwrap_or(json!({}));
             if let Some(a) = body["metadata"]["annotations"].as_object() {
                 for (k, v) in a {
-                    p["metadata"]["annotations"][k] = v.clone();
+                    if v.is_null() {
+                        if let Some(m) = p["metadata"]["annotations"].as_object_mut() {
+                            m.remove(k);
+                        }
+                    } else {
+                        p["metadata"]["annotations"][k] = v.clone();
+                    }
                 }
             }
             p["metadata"]["resourceVersion"] = json!("11");
@@ -385,6 +396,7 @@ async fn create_refuses_unknown_teams_unsynced_cache_and_max_total() {
         b.replica.clone(),
         StartOptions::default(),
     );
+    b2.set_egress(EgressStatus::Skipped);
     {
         let mut c = b2.lock();
         c.pods_synced = true;
@@ -717,7 +729,7 @@ async fn deleted_pods_release_leaked_slots() {
 }
 
 #[tokio::test]
-async fn token_hash_and_not_yet_implemented_methods() {
+async fn token_hash_and_attach_before_ready() {
     let pod = Arc::new(StdMutex::new(None));
     let (b, calls) = backend(happy(pod)).await;
     let spec = created_session(&b).await;
@@ -741,18 +753,17 @@ async fn token_hash_and_not_yet_implemented_methods() {
             .unwrap_err(),
         BackendError::NotFound
     );
+    let n = calls.lock().unwrap().len();
     assert_eq!(
         b.attach(&spec.id).await.unwrap_err(),
-        BackendError::Unavailable("attach is not implemented in this build of FastSteer".into())
+        BackendError::Conflict
     );
-    assert_eq!(
-        b.detach(&spec.id).await.unwrap_err(),
-        BackendError::Unavailable("detach is not implemented in this build of FastSteer".into())
-    );
+    b.detach(&spec.id).await.unwrap();
+    assert_eq!(calls.lock().unwrap().len(), n, "no write before Ready");
     let st = b.status();
     assert!(st.cache_synced);
     assert!(st.last_api_contact.is_some());
-    assert_eq!(st.egress, EgressStatus::Unknown);
+    assert!(matches!(st.egress, EgressStatus::Enforced { .. }));
 }
 
 #[tokio::test]
@@ -834,3 +845,5 @@ async fn start_lists_both_watches_and_syncs() {
         .is_err()
     );
 }
+
+mod night2;

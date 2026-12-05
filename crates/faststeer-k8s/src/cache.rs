@@ -13,7 +13,7 @@ use k8s_openapi::api::coordination::v1::Lease;
 use k8s_openapi::api::core::v1::Pod;
 use kube::runtime::watcher::Event;
 
-use crate::record::{pod_failure, try_record_from_pod};
+use crate::record::{pod_failure, to_chrono, try_record_from_pod};
 
 /// One live session pod.
 #[derive(Clone, Debug)]
@@ -31,6 +31,7 @@ pub(crate) struct Slot {
     pub n: u32,
     pub holder: Option<String>,
     pub uid: String,
+    pub created: Option<DateTime<Utc>>,
 }
 
 #[derive(Default)]
@@ -261,6 +262,7 @@ pub(crate) fn slot_from(l: &Lease) -> Option<(String, Slot)> {
             n,
             holder: l.spec.as_ref().and_then(|s| s.holder_identity.clone()),
             uid: l.metadata.uid.clone().unwrap_or_default(),
+            created: l.metadata.creation_timestamp.as_ref().map(to_chrono),
         },
     ))
 }

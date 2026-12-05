@@ -1,0 +1,98 @@
+//! CDP readiness: a session pod of kind `cdp` is ready for clients once `GET /json/version`
+//! answers through the pod address (the path the proxy uses), not just when the kubelet's probe
+//! passes.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::pod::CDP_VERSION_PATH;
+
+/// Largest `/json/version` answer read.
+const MAX_ANSWER_BYTES: usize = 64 * 1024;
+
+/// Whether the DevTools endpoint at `addr` answers `GET /json/version` with 200 and a browser
+/// WebSocket URL within `timeout`. The `Host` header is the address itself: Chrome refuses
+/// names other than IP addresses and `localhost`.
+pub async fn json_version_answers(addr: SocketAddr, timeout: Duration) -> bool {
+    tokio::time::timeout(timeout, fetch(addr))
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|(status, body)| status == 200 && body.contains("\"webSocketDebuggerUrl\""))
+}
+
+async fn fetch(addr: SocketAddr) -> Option<(u16, String)> {
+    let mut s = tokio::net::TcpStream::connect(addr).await.ok()?;
+    let req = format!(
+        "GET {CDP_VERSION_PATH} HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(req.as_bytes()).await.ok()?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = s.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > MAX_ANSWER_BYTES {
+            return None;
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let status = head.split_whitespace().nth(1)?.parse().ok()?;
+    Some((status, body.to_string()))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    /// A one-endpoint DevTools stand-in answering every connection with `status` and `body`.
+    pub(crate) async fn fake_devtools(status: u16, body: &'static str) -> SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let ok = req.starts_with("GET /json/version HTTP/1.1\r\n")
+                        && req.contains(&format!("Host: {addr}\r\n"));
+                    let status = if ok { status } else { 400 };
+                    let resp = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        addr
+    }
+
+    pub(crate) const VERSION: &str = r#"{"Browser":"HeadlessChrome/159.0.8154.59","Protocol-Version":"1.3","webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/browser/x"}"#;
+
+    #[tokio::test]
+    async fn answers() {
+        let t = Duration::from_secs(2);
+        assert!(json_version_answers(fake_devtools(200, VERSION).await, t).await);
+        assert!(!json_version_answers(fake_devtools(500, VERSION).await, t).await);
+        assert!(!json_version_answers(fake_devtools(200, "{}").await, t).await);
+        let closed = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+        assert!(!json_version_answers(closed, t).await);
+        // A listener that never answers runs into the timeout.
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        assert!(
+            !json_version_answers(silent.local_addr().unwrap(), Duration::from_millis(200)).await
+        );
+    }
+}
