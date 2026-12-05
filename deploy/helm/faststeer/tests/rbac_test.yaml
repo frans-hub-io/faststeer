@@ -1,4 +1,4 @@
-suite: namespaced RBAC only
+suite: RBAC
 templates:
   - templates/rbac.yaml
   - templates/serviceaccounts.yaml
@@ -8,7 +8,7 @@ release:
 values:
   - ../ci/minimal-values.yaml
 tests:
-  - it: renders only Roles and RoleBindings, never a ClusterRole
+  - it: renders only Roles and RoleBindings by default
     template: templates/rbac.yaml
     asserts:
       - hasDocuments:
@@ -59,7 +59,7 @@ tests:
           value:
             - apiGroups: ["coordination.k8s.io"]
               resources: ["leases"]
-              verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+              verbs: ["get", "list", "create", "update", "patch"]
 
   - it: adds secrets in the broker namespace with the Kubernetes store
     template: templates/rbac.yaml
@@ -72,7 +72,69 @@ tests:
           content:
             apiGroups: [""]
             resources: ["secrets"]
-            verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+            verbs: ["get", "list", "create", "update", "delete"]
+
+  - it: adds no pod access in the broker namespace when sessions share it
+    template: templates/rbac.yaml
+    documentIndex: 2
+    set:
+      config.platform.store: kube
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["pods"]
+            verbs: ["get"]
+
+  - it: lets the broker read its own pod when sessions run in another namespace
+    template: templates/rbac.yaml
+    documentIndex: 2
+    set:
+      sessions.namespace: faststeer-sessions
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["pods"]
+            verbs: ["get"]
+
+  - it: renders no ClusterRole by default
+    template: templates/rbac.yaml
+    asserts:
+      - hasDocuments:
+          count: 4
+
+  - it: renders an optional ClusterRole that only reads nodes
+    template: templates/rbac.yaml
+    set:
+      rbac.nodeRead: true
+    asserts:
+      - hasDocuments:
+          count: 6
+      - equal:
+          path: kind
+          value: ClusterRole
+        documentIndex: 4
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: ["nodes"]
+              verbs: ["get"]
+        documentIndex: 4
+      - equal:
+          path: kind
+          value: ClusterRoleBinding
+        documentIndex: 5
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: fs-faststeer
+              namespace: qa
+        documentIndex: 5
 
   - it: places the sessions Role in the sessions namespace and binds the broker account
     template: templates/rbac.yaml
@@ -150,4 +212,4 @@ tests:
           content:
             apiGroups: [""]
             resources: ["secrets"]
-            verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+            verbs: ["get", "list", "create", "update", "delete"]
