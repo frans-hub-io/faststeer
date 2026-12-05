@@ -11,4 +11,21 @@ publish = false
 workspace = true
 
 [dependencies]
+axum.workspace = true
+bytes.workspace = true
+data-encoding.workspace = true
 faststeer-core.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+tungstenite.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "time"] }
+tokio-tungstenite.workspace = true
