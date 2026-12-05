@@ -211,10 +211,7 @@ fn prepare(
         kind: SessionKind::Cdp,
         browser,
         team,
-        owner: Owner {
-            name: p.name.clone(),
-            kind: p.kind.as_str().to_string(),
-        },
+        owner: session_auth::owner_of(p),
         image: s.images.resolve_cdp(),
         ttl,
         token_sha256: Some(token.sha256_hex()),
@@ -283,7 +280,6 @@ async fn create_inner(
         .team(&p.spec.team)
         .cloned()
         .ok_or_else(|| ErrorReply::new(ErrorCode::Forbidden, "no such team"))?;
-    s.redactor.register(&p.token);
     if p.wait {
         let mut guard = EndGuard::new(s.hooks.clone());
         let rec = s
@@ -525,25 +521,16 @@ async fn delete_inner(s: &AppState, parts: &Parts, id: &str) -> Result<StatusCod
     }
     let (reason, by) = match &a.principal {
         Some(p) => {
-            let reason = if r.spec.owner.name == p.name {
+            let reason = if session_auth::is_owner(s, p, r) {
                 EndReason::EndedByUser
             } else {
                 EndReason::EndedByAdmin
             };
-            (
-                reason,
-                Owner {
-                    name: p.name.clone(),
-                    kind: p.kind.as_str().to_string(),
-                },
-            )
+            (reason, Owner::named(p.name.clone(), p.kind.as_str()))
         }
         None => (
             EndReason::EndedByUser,
-            Owner {
-                name: "session token".into(),
-                kind: "sessionToken".into(),
-            },
+            Owner::named("session token", "sessionToken"),
         ),
     };
     let age = (Utc::now() - r.created_at).to_std().unwrap_or_default();
@@ -561,8 +548,9 @@ async fn delete_inner(s: &AppState, parts: &Parts, id: &str) -> Result<StatusCod
     Ok(StatusCode::ACCEPTED)
 }
 
-/// `POST /api/v1/sessions/{id}/token`: a new session token; the old one stops working at once
-/// on this replica and within the cache delay on the others.
+/// `POST /api/v1/sessions/{id}/token`: a new session token, for the owner only (S1-01). The old
+/// token stops working at once on this replica and within the cache delay on the others, and
+/// every connection opened with it is closed on every replica (S1-04).
 pub async fn rotate_token(
     State(s): State<AppState>,
     Path(id): Path<String>,
@@ -589,11 +577,12 @@ async fn rotate_inner(s: &AppState, parts: &Parts, id: &str) -> Result<Value, Er
         _ => Err(e),
     })?;
     let token = SessionToken::generate();
-    s.redactor.register(&token);
+    let hash = token.sha256_hex();
     s.backend
-        .set_token_hash(&r.spec.id, &token.sha256_hex())
+        .set_token_hash(&r.spec.id, &hash)
         .await
         .map_err(ErrorReply::from)?;
+    s.hooks.token_rotated(&r.spec.id, &hash);
     s.hooks
         .audit_now(
             &a.actor,

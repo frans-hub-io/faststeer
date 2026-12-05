@@ -4,12 +4,11 @@
 //! reaches the backend before authentication, permission, version and policy checks pass.
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, Response, header};
 use faststeer_core::audit::{AttachAuth, AuditRecord, DenyReason};
@@ -18,7 +17,7 @@ use faststeer_core::hooks::{ConnInfo, ConnKind, ProxyHooks};
 use faststeer_core::ids::{ClientRef, SessionId, TeamName};
 use faststeer_core::metrics as m;
 use faststeer_core::model::{
-    BrowserName, EndReason, Owner, PlaywrightMinor, SessionKind, SessionSpec, truncate_utf8,
+    BrowserName, EndReason, PlaywrightMinor, SessionKind, SessionSpec, truncate_utf8,
 };
 use faststeer_core::playwright::{
     ImageMap, UaVersion, parse_user_agent, request_version_label, sanitize_client,
@@ -241,9 +240,11 @@ async fn prepare(
     let filtered =
         policy::filter_launch_options(launch.as_deref().unwrap_or(""), team_policy, &image)?;
     let expose_network = header_or_query(h, EXPOSE_NETWORK_HEADER, &q, "proxy")?;
-    if expose_network.is_some() {
-        policy::check_expose_network(team_policy)?;
+    if let Some(v) = &expose_network {
+        policy::check_expose_network_value(team_policy, v)?;
     }
+    let expose_network =
+        expose_network.map(|v| v.split(',').map(str::trim).collect::<Vec<_>>().join(","));
     let mut user_labels = BTreeMap::new();
     for v in h.get_all(LABEL_HEADER) {
         let v = v.to_str().map_err(|_| {
@@ -284,10 +285,7 @@ async fn prepare(
         kind: SessionKind::Playwright,
         browser,
         team,
-        owner: Owner {
-            name: principal.name.clone(),
-            kind: principal.kind.as_str().to_string(),
-        },
+        owner: crate::session_auth::owner_of(principal),
         image,
         ttl,
         token_sha256: None,
@@ -325,20 +323,18 @@ async fn connect(s: AppState, path_minor: Option<String>, req: Request) -> Respo
         );
     }
     let (parts, body) = req.into_parts();
-    let remote = parts
-        .extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|c| c.0.ip())
-        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    let remote = crate::session_auth::remote(&parts);
     if !guard::ws_origin_allowed(&parts.headers, &s.ws_origins) {
-        s.hooks.audit(
-            Actor {
-                name: "anonymous".into(),
-                kind: "none".into(),
-                roles: String::new(),
-            },
-            AuditRecord::session_denied(None, None, ROUTE, DenyReason::Origin, remote),
-        );
+        if s.anonymous_audit_allowed(remote) {
+            s.hooks.audit(
+                Actor {
+                    name: "anonymous".into(),
+                    kind: "none".into(),
+                    roles: String::new(),
+                },
+                AuditRecord::session_denied(None, None, ROUTE, DenyReason::Origin, remote),
+            );
+        }
         return refuse(&labels, guard::foreign_origin());
     }
     let p = match prepare(&s, &ua, path_minor.as_deref(), &parts, &mut labels).await {

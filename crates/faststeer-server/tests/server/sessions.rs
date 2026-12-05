@@ -611,9 +611,14 @@ async fn token_rotation_invalidates_the_old_token() {
                 .unwrap(),
         )
         .await;
-    assert_eq!(s, StatusCode::OK, "sessions:end may rotate");
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "only the owner may rotate (S1-01)"
+    );
+    assert_eq!(app.send(get(&new)).await.0, StatusCode::OK);
     app.state.hooks.idle().await;
-    assert_eq!(app.audit_of("session.token.rotate").len(), 2);
+    assert_eq!(app.audit_of("session.token.rotate").len(), 1);
 }
 
 #[tokio::test]

@@ -156,6 +156,18 @@ impl NavigationVia {
             NavigationVia::JsonNew => "json/new",
         }
     }
+
+    /// The `via` a proxy passes to [`crate::hooks::ProxyHooks::on_navigation`]: an
+    /// [`NavigationVia::as_str`] value, or `/json/new` with the leading slash (S1-08). Proxies
+    /// should pass `as_str()`.
+    pub fn from_hook(via: &str) -> Option<Self> {
+        match via {
+            "Page.navigate" => Some(NavigationVia::PageNavigate),
+            "Target.createTarget" => Some(NavigationVia::CreateTarget),
+            "json/new" | "/json/new" => Some(NavigationVia::JsonNew),
+            _ => None,
+        }
+    }
 }
 
 /// The URL as written to audit: the origin (`navigationAudit: origin`), origin and path
@@ -417,6 +429,7 @@ mod tests {
             owner: Owner {
                 name: "alice@example.com".into(),
                 kind: "user".into(),
+                subject: None,
             },
             image: ResolvedImage {
                 key: "playwright-1.65".into(),

@@ -435,6 +435,7 @@ async fn end_patches_the_reason_deletes_with_uid_and_releases_the_slot() {
     let by = Owner {
         name: "alice@example.com".into(),
         kind: "user".into(),
+        subject: None,
     };
     b.end(&spec.id, EndReason::EndedByUser, Some(&by))
         .await

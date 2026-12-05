@@ -1,0 +1,261 @@
+//! Checks that run on every request before routing:
+//!
+//! - [`header_limits`]: request headers over `20-requirements.md` §9 (16 KiB in total, 100
+//!   headers) answer `431 headers_too_large` (FS-N17, S1-09).
+//! - [`client_addr`]: the client address of the request ([`ClientAddr`]): the TCP peer, or the
+//!   last untrusted `X-Forwarded-For` hop when the peer is in `server.trustedProxies`. The
+//!   failure limits, the sign-in limit and audit records use it.
+//! - [`login_limit`]: unauthenticated `GET /auth/login` writes a pending sign-in to the store;
+//!   it is limited per client address (S1 K-09), so one client cannot fill the store and lock
+//!   everyone else out of signing in.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{HeaderMap, Method};
+use axum::middleware::Next;
+use axum::response::Response;
+use faststeer_core::error::{ErrorCode, ErrorReply};
+use faststeer_core::limits;
+use ipnet::IpNet;
+
+use crate::ratelimit::Buckets;
+use crate::refusal;
+
+/// The client address of a request, set by [`client_addr`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientAddr(pub IpAddr);
+
+/// The `X-Forwarded-For` header.
+pub const FORWARDED_FOR: &str = "x-forwarded-for";
+
+/// Proxies whose `X-Forwarded-For` is believed.
+#[derive(Clone, Debug, Default)]
+pub struct TrustedProxies(Vec<IpNet>);
+
+impl TrustedProxies {
+    /// From `server.trustedProxies` (entries that do not parse are skipped; configuration
+    /// validation refuses them).
+    pub fn new(cidrs: &[String]) -> Self {
+        Self(cidrs.iter().filter_map(|c| c.parse().ok()).collect())
+    }
+
+    fn trusts(&self, ip: IpAddr) -> bool {
+        let ip = canonical(ip);
+        self.0.iter().any(|n| n.contains(&ip))
+    }
+
+    /// The client address of a request from `peer`: `peer` itself unless it is a trusted proxy;
+    /// then the right-most `X-Forwarded-For` entry that is not a trusted proxy (the left-most
+    /// one when every entry is trusted). A malformed header counts as absent.
+    pub fn client(&self, peer: IpAddr, headers: &HeaderMap) -> IpAddr {
+        let peer = canonical(peer);
+        if !self.trusts(peer) {
+            return peer;
+        }
+        let mut hops = Vec::new();
+        for v in headers.get_all(FORWARDED_FOR) {
+            let Ok(v) = v.to_str() else { return peer };
+            for h in v.split(',') {
+                match h.trim().parse::<IpAddr>() {
+                    Ok(ip) => hops.push(canonical(ip)),
+                    Err(_) => return peer,
+                }
+                if hops.len() > 32 {
+                    return peer;
+                }
+            }
+        }
+        let mut client = peer;
+        for ip in hops.into_iter().rev() {
+            client = ip;
+            if !self.trusts(ip) {
+                break;
+            }
+        }
+        client
+    }
+}
+
+fn canonical(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
+/// The key of a client address in per-client limits: the IPv4 address, or the `/64` of an
+/// IPv6 address (one host usually holds a whole `/64`).
+pub fn client_key(ip: IpAddr) -> String {
+    match canonical(ip) {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+    }
+}
+
+/// Sets [`ClientAddr`] from the TCP peer and, behind a trusted proxy, `X-Forwarded-For`.
+pub async fn client_addr(
+    State(trusted): State<Arc<TrustedProxies>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    if let Some(peer) = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip())
+    {
+        let ip = trusted.client(peer, req.headers());
+        req.extensions_mut().insert(ClientAddr(ip));
+    }
+    next.run(req).await
+}
+
+/// Whether request headers are within §9: `Err` names the limit that was exceeded.
+pub fn check_headers(headers: &HeaderMap) -> Result<(), ErrorReply> {
+    let count = headers.len() as u64;
+    let bytes: u64 = headers
+        .iter()
+        .map(|(k, v)| (k.as_str().len() + v.as_bytes().len() + 4) as u64)
+        .sum();
+    let over = limits::HEADERS_COUNT
+        .check(count)
+        .and_then(|_| limits::HEADERS_BYTES.check(bytes));
+    over.map_err(|e| ErrorReply::new(ErrorCode::HeadersTooLarge, e.to_string()))
+}
+
+/// Answers `431 headers_too_large` when the request headers exceed §9.
+pub async fn header_limits(req: Request, next: Next) -> Response {
+    if let Err(r) = check_headers(req.headers()) {
+        tracing::info!(
+            code = r.code.as_str(),
+            "request refused: headers over the limit"
+        );
+        return refusal::for_path(req.uri().path(), &r);
+    }
+    next.run(req).await
+}
+
+/// Path of the platform's sign-in start.
+pub const LOGIN_PATH: &str = "/auth/login";
+/// Sign-ins a client address may start per [`LOGIN_WINDOW_SECONDS`] (each one is a pending
+/// login in the store until it completes or expires).
+pub const LOGINS_PER_WINDOW: u32 = 30;
+/// The window of [`LOGINS_PER_WINDOW`]: the lifetime of a pending login.
+pub const LOGIN_WINDOW_SECONDS: u32 = 600;
+
+/// Per-client sign-in starts.
+pub fn login_buckets() -> Buckets {
+    Buckets::new(
+        f64::from(LOGINS_PER_WINDOW) / f64::from(LOGIN_WINDOW_SECONDS),
+        LOGINS_PER_WINDOW,
+    )
+}
+
+/// The client address of a request: [`ClientAddr`], else the TCP peer, else `0.0.0.0`.
+pub fn remote_of(ext: &axum::http::Extensions) -> IpAddr {
+    ext.get::<ClientAddr>()
+        .map(|c| c.0)
+        .or_else(|| ext.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip()))
+        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+}
+
+/// Limits `GET /auth/login` per client address before the platform writes a pending login.
+pub async fn login_limit(
+    State(buckets): State<Arc<Buckets>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if req.uri().path() == LOGIN_PATH
+        && (req.method() == Method::GET || req.method() == Method::HEAD)
+    {
+        let key = client_key(remote_of(req.extensions()));
+        if let Err(secs) = buckets.take(&key) {
+            tracing::info!("sign-in start refused: too many from one client address");
+            let r = ErrorReply::new(
+                ErrorCode::RateLimited,
+                format!(
+                    "Too many sign-in attempts from this address; try again in {secs} seconds."
+                ),
+            )
+            .with_retry_after(secs);
+            return refusal::json(&r);
+        }
+    }
+    next.run(req).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn xff(v: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(FORWARDED_FOR, HeaderValue::from_str(v).unwrap());
+        h
+    }
+
+    #[test]
+    fn forwarded_for_only_from_trusted_proxies() {
+        let t = TrustedProxies::new(&["10.0.0.0/8".into(), "fd00::/8".into()]);
+        let ingress: IpAddr = "10.1.2.3".parse().unwrap();
+        let outside: IpAddr = "198.51.100.7".parse().unwrap();
+        assert_eq!(t.client(outside, &xff("203.0.113.9")), outside);
+        assert_eq!(
+            t.client(ingress, &xff("203.0.113.9")),
+            "203.0.113.9".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            t.client(ingress, &xff("203.0.113.66, 203.0.113.9, 10.9.9.9")),
+            "203.0.113.9".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(t.client(ingress, &xff("not-an-ip")), ingress);
+        assert_eq!(t.client(ingress, &HeaderMap::new()), ingress);
+        assert_eq!(
+            t.client("::ffff:10.1.2.3".parse().unwrap(), &xff("203.0.113.9")),
+            "203.0.113.9".parse::<IpAddr>().unwrap()
+        );
+        let none = TrustedProxies::default();
+        assert_eq!(none.client(ingress, &xff("203.0.113.9")), ingress);
+    }
+
+    #[test]
+    fn client_keys_group_ipv6_by_64() {
+        assert_eq!(client_key("198.51.100.7".parse().unwrap()), "198.51.100.7");
+        assert_eq!(
+            client_key("2001:db8:1:2:aaaa::1".parse().unwrap()),
+            client_key("2001:db8:1:2:bbbb::2".parse().unwrap())
+        );
+        assert_ne!(
+            client_key("2001:db8:1:2::1".parse().unwrap()),
+            client_key("2001:db8:1:3::1".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn header_limits_follow_section_9() {
+        let mut h = HeaderMap::new();
+        h.insert("x-a", HeaderValue::from_static("1"));
+        assert!(check_headers(&h).is_ok());
+        let big = "a".repeat(16 * 1024);
+        h.insert("cookie", HeaderValue::from_str(&big).unwrap());
+        let e = check_headers(&h).unwrap_err();
+        assert_eq!(e.status(), 431);
+        assert!(e.message.contains("request headers"), "{}", e.message);
+        let mut many = HeaderMap::new();
+        for i in 0..101 {
+            many.insert(
+                axum::http::HeaderName::from_bytes(format!("x-h{i}").as_bytes()).unwrap(),
+                HeaderValue::from_static("1"),
+            );
+        }
+        assert_eq!(check_headers(&many).unwrap_err().status(), 431);
+    }
+}

@@ -7,6 +7,7 @@ pub mod audit;
 pub mod cdp;
 pub mod cdp_proxy;
 pub mod cli;
+pub mod edge;
 pub mod guard;
 pub mod hooks;
 pub mod info;

@@ -19,7 +19,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::state::{AppState, Wiring};
-use crate::{cdp, guard, info, openapi, ops, playwright, redact, sessions};
+use crate::{cdp, edge, guard, info, openapi, ops, playwright, redact, sessions};
 
 /// Longest wait for session ends and audit writes once the connections are closed.
 pub const FINAL_FLUSH: Duration = Duration::from_secs(5);
@@ -41,9 +41,10 @@ async fn not_found() -> ApiError {
 
 /// The main router: Playwright, CDP, the REST API, the platform routes, the OpenAPI document.
 ///
-/// Outermost first: [`redact::strip_path_token`] (before routing, so the path token never
-/// reaches the router, extractors or `OriginalUri`), [`redact::request_span`] (route templates in
-/// logs and traces), the `Host` allow-list, then the routes with the security headers and the
+/// Outermost first: [`edge::header_limits`] (431 over §9), [`redact::strip_path_token`] (before
+/// routing, so the path token never reaches the router, extractors or `OriginalUri`),
+/// [`redact::request_span`] (route templates in logs and traces), [`edge::client_addr`], the
+/// `Host` allow-list, the sign-in start limit, then the routes with the security headers and the
 /// HTTP metrics (by matched route template).
 pub fn router(state: AppState) -> Router {
     let https = state
@@ -58,6 +59,8 @@ pub fn router(state: AppState) -> Router {
     });
     let oidc = state.platform.oidc_router::<AppState>();
     let hosts = state.hosts.clone();
+    let trusted = state.trusted_proxies.clone();
+    let logins = state.logins.clone();
     let routes = Router::new()
         .route(playwright::ROUTE, get(playwright::connect_latest))
         .route(playwright::ROUTE_MINOR, get(playwright::connect_minor))
@@ -80,12 +83,15 @@ pub fn router(state: AppState) -> Router {
         .layer(middleware::from_fn(franshub_observe::http_metrics));
     Router::new()
         .fallback_service(routes)
+        .layer(middleware::from_fn_with_state(logins, edge::login_limit))
         .layer(middleware::from_fn_with_state(
             hosts,
             guard::host_allow_list,
         ))
+        .layer(middleware::from_fn_with_state(trusted, edge::client_addr))
         .layer(middleware::from_fn(redact::request_span))
         .layer(middleware::from_fn(redact::strip_path_token))
+        .layer(middleware::from_fn(edge::header_limits))
 }
 
 /// Serves until `shutdown` completes, then drains: `/readyz` fails, no new connections are

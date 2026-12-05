@@ -156,19 +156,21 @@ pub enum Decision {
 }
 
 impl SessionAction {
-    /// The team permission that allows the action for non-owners, if any.
+    /// The team permission that allows the action for non-owners, if any. Attaching and
+    /// rotating the token are owner-only: a new token is full control of the browser, so a
+    /// permission that may only end a teammate's session must not obtain one (S1-01).
     pub fn team_permission(self) -> Option<&'static str> {
         match self {
             SessionAction::Read => Some(SESSIONS_READ),
             SessionAction::Watch => Some(SESSIONS_WATCH),
-            SessionAction::End | SessionAction::RotateToken => Some(SESSIONS_END),
-            SessionAction::Attach => None,
+            SessionAction::End => Some(SESSIONS_END),
+            SessionAction::Attach | SessionAction::RotateToken => None,
         }
     }
 
     /// The table of §3.2: owners may do everything; token holders may read, attach and end;
-    /// team members need the action's permission and can never attach (403); everyone else
-    /// gets 404.
+    /// team members need the action's permission and can never attach or rotate the token
+    /// (403); everyone else gets 404.
     pub fn decide(self, r: SessionRelation) -> Decision {
         if r.owner {
             return Decision::Allow;
@@ -270,8 +272,13 @@ mod tests {
         assert_eq!(Watch.decide(rel(false, false, true, true)), Allow);
         assert_eq!(Watch.decide(rel(false, false, false, true)), Forbidden);
         assert_eq!(End.decide(rel(false, false, true, true)), Allow);
-        assert_eq!(RotateToken.decide(rel(false, false, true, true)), Allow);
+        assert_eq!(RotateToken.decide(rel(false, false, true, true)), Forbidden);
+        assert_eq!(
+            RotateToken.decide(rel(false, false, false, false)),
+            NotFound
+        );
         assert_eq!(End.team_permission(), Some("sessions:end"));
         assert_eq!(Attach.team_permission(), None);
+        assert_eq!(RotateToken.team_permission(), None);
     }
 }

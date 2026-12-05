@@ -89,7 +89,8 @@ async fn fs_n1_token_of_session_a_on_session_b_is_the_uniform_401() {
 }
 
 /// FS-N2: guessed ids get the same 401 as a real id with a wrong token, then 429 after the
-/// failure limit; no pod is created and a valid token keeps working.
+/// failure limit, for a valid token too from that address (S1-05); no pod is created and other
+/// client addresses keep working.
 #[tokio::test]
 async fn fs_n2_guessed_ids_are_uniform_and_rate_limited() {
     let yaml = config_yaml().replace(
@@ -137,7 +138,25 @@ async fn fs_n2_guessed_ids_are_uniform_and_rate_limited() {
                 .unwrap(),
         )
         .await;
-    assert_eq!(s, StatusCode::OK, "a valid token is never locked out");
+    assert_eq!(
+        s,
+        StatusCode::TOO_MANY_REQUESTS,
+        "over the limit even a valid token is refused before it is evaluated (S1-05)"
+    );
+    let mut r = bearer(req("GET", &format!("/cdp/{real}/json/version")), &token)
+        .body(Body::empty())
+        .unwrap();
+    r.extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [198, 51, 100, 20],
+            40000,
+        ))));
+    let (s, _, _) = app.send(r).await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "another client address is not locked out"
+    );
     assert_eq!(app.backend.created_count(), 1);
 }
 

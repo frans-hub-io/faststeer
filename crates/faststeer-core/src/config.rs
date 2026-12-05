@@ -202,6 +202,10 @@ pub struct ServerConfig {
     pub shutdown_grace_seconds: u64,
     /// Log format.
     pub log_format: LogFormat,
+    /// Proxies (CIDRs) whose `X-Forwarded-For` names the client address: the ingress or load
+    /// balancer in front of the broker. Empty means the TCP peer is the client, so behind an
+    /// ingress every client shares one address for the failure and sign-in limits.
+    pub trusted_proxies: Vec<String>,
 }
 
 impl Default for ServerConfig {
@@ -215,6 +219,7 @@ impl Default for ServerConfig {
             tls: TlsConfig::default(),
             shutdown_grace_seconds: 300,
             log_format: LogFormat::Json,
+            trusted_proxies: Vec::new(),
         }
     }
 }
@@ -322,7 +327,9 @@ impl SessionsConfig {
 pub struct PlaywrightConfig {
     /// Live view of Chromium Playwright sessions through the browsers-path wrapper.
     pub live_view: bool,
-    /// Whether `x-playwright-proxy` (exposeNetwork) is allowed unless a team says otherwise.
+    /// Whether `x-playwright-proxy` (exposeNetwork) is allowed unless a team says otherwise
+    /// (default no: it routes the browser's traffic through the client and so around the
+    /// team's egress rules).
     pub allow_expose_network: bool,
     /// One entry per supported minor.
     pub versions: Vec<PlaywrightVersionConfig>,
@@ -332,7 +339,7 @@ impl Default for PlaywrightConfig {
     fn default() -> Self {
         Self {
             live_view: true,
-            allow_expose_network: true,
+            allow_expose_network: false,
             versions: Vec::new(),
         }
     }
@@ -524,6 +531,9 @@ pub struct TeamSettings {
     /// Whether Playwright clients may use exposeNetwork; defaults to
     /// `playwright.allowExposeNetwork`.
     pub allow_expose_network: Option<bool>,
+    /// exposeNetwork rules clients may ask for when exposeNetwork is allowed (default
+    /// `["<loopback>"]`; `*` and host patterns only when listed here).
+    pub expose_network_patterns: Option<Vec<String>>,
     /// Keys clients may use for session labels.
     pub user_labels: Option<Vec<String>>,
     /// RuntimeClass of session pods.
@@ -870,6 +880,20 @@ impl Config {
                 "server.metricsListen",
                 "must differ from server.listen",
             ));
+        }
+        if s.trusted_proxies.len() > limits::ALLOW_LIST_ENTRIES.ceiling as usize {
+            return Err(invalid(
+                "server.trustedProxies",
+                format!("at most {} entries", limits::ALLOW_LIST_ENTRIES.ceiling),
+            ));
+        }
+        for (i, c) in s.trusted_proxies.iter().enumerate() {
+            if c.parse::<ipnet::IpNet>().is_err() {
+                return Err(invalid(
+                    format!("server.trustedProxies[{i}]"),
+                    "must be a CIDR such as 10.0.0.0/8 or fd00::/8",
+                ));
+            }
         }
         Ok(())
     }
@@ -1302,6 +1326,10 @@ impl Config {
                 .allow_expose_network
                 .or(self.defaults.allow_expose_network)
                 .unwrap_or(self.playwright.allow_expose_network),
+            expose_network_patterns: s
+                .expose_network_patterns
+                .clone()
+                .unwrap_or_else(|| base.expose_network_patterns.clone()),
             user_labels: s
                 .user_labels
                 .clone()
@@ -1644,6 +1672,20 @@ fn check_policy(at: &str, s: &TeamSettings, p: &TeamPolicy) -> Result<(), Config
             return Err(invalid(format!("{at}.userLabels[{i}]"), m));
         }
     }
+    if p.expose_network_patterns.len() > limits::ALLOW_LIST_ENTRIES.ceiling as usize {
+        return Err(invalid(
+            f("exposeNetworkPatterns"),
+            format!("at most {} rules", limits::ALLOW_LIST_ENTRIES.ceiling),
+        ));
+    }
+    for (i, r) in p.expose_network_patterns.iter().enumerate() {
+        if !crate::policy::is_expose_network_rule(r) {
+            return Err(invalid(
+                format!("{at}.exposeNetworkPatterns[{i}]"),
+                "must be <loopback>, *, localhost, a host name, *.domain or an IP address",
+            ));
+        }
+    }
     if let Some(r) = &p.runtime_class_name
         && !is_dns_subdomain(r)
     {
@@ -1745,7 +1787,8 @@ teams:
         assert_eq!(p.kinds, vec![SessionKind::Playwright, SessionKind::Cdp]);
         assert_eq!(p.browsers.len(), 3);
         assert!(!p.allow_client_proxy);
-        assert!(p.allow_expose_network);
+        assert!(!p.allow_expose_network);
+        assert_eq!(p.expose_network_patterns, vec!["<loopback>"]);
         assert!(p.egress.internet);
         assert_eq!(p.resources, Resources::default());
         assert_eq!(c.effective_allowed_hosts(), vec!["faststeer.example.com"]);

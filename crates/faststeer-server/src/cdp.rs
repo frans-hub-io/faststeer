@@ -26,7 +26,7 @@ use faststeer_core::ids::{ClientRef, SessionId, TargetId, TeamName};
 use faststeer_core::limits;
 use faststeer_core::metrics as m;
 use faststeer_core::model::{
-    BrowserName, EndReason, Owner, SessionKind, SessionSpec, cdp_ws_base, sanitize_traceparent,
+    BrowserName, EndReason, SessionKind, SessionSpec, cdp_ws_base, sanitize_traceparent,
 };
 use faststeer_core::playwright::sanitize_client;
 use faststeer_core::policy::{self, TtlRequest};
@@ -35,7 +35,7 @@ use tokio_util::sync::CancellationToken;
 use crate::audit::Actor;
 use crate::cdp_proxy::{CdpTarget, JsonEndpoint, WsPath};
 use crate::guard;
-use crate::hooks::{Release, SessionMeta, close_reason};
+use crate::hooks::{Release, SessionMeta, TrackRefused, close_reason};
 use crate::playwright::{
     LABEL_HEADER, MAX_SECONDS_HEADER, REF_HEADER, TEAM_HEADER, header_or_query, header_text,
     is_websocket_upgrade, query_pairs,
@@ -156,14 +156,16 @@ fn draining() -> ErrorReply {
 }
 
 fn origin_refused(s: &AppState, route: &str, remote: IpAddr) -> Response<Body> {
-    s.hooks.audit(
-        Actor {
-            name: "anonymous".into(),
-            kind: "none".into(),
-            roles: String::new(),
-        },
-        AuditRecord::session_denied(None, None, route, DenyReason::Origin, remote),
-    );
+    if s.anonymous_audit_allowed(remote) {
+        s.hooks.audit(
+            Actor {
+                name: "anonymous".into(),
+                kind: "none".into(),
+                roles: String::new(),
+            },
+            AuditRecord::session_denied(None, None, route, DenyReason::Origin, remote),
+        );
+    }
     refuse(route, guard::foreign_origin())
 }
 
@@ -278,13 +280,37 @@ pub async fn session_route(
                     ),
                 );
             }
-            let limit = s.cfg.cdp.max_control_connections;
-            if rec.attached() >= limit {
-                return refuse(&route, ErrorReply::too_many_attachments(limit));
+            if let Err(secs) = s.take_ws_open(&rec.spec.id) {
+                return refuse(
+                    &route,
+                    ErrorReply::new(
+                        ErrorCode::RateLimited,
+                        format!("Too many connections opened to this session; try again in {secs} seconds."),
+                    )
+                    .with_retry_after(secs),
+                );
             }
+            let limit = s.cfg.cdp.max_control_connections;
+            let others: u32 = rec
+                .attachments
+                .iter()
+                .filter(|(replica, _)| **replica != s.replica.pod_name)
+                .fold(0u32, |a, (_, n)| a.saturating_add(*n));
             let kind = match path {
                 WsPath::Browser => ConnKind::CdpBrowser,
                 WsPath::Page(_) => ConnKind::CdpPage,
+            };
+            let ticket = match s.hooks.track(
+                &rec.spec.id,
+                access.token_sha256.clone(),
+                kind.is_control(),
+                others,
+                limit,
+            ) {
+                Ok(t) => t,
+                Err(TrackRefused::TooManyAttachments(limit)) => {
+                    return refuse(&route, ErrorReply::too_many_attachments(limit));
+                }
             };
             let conn = ConnInfo {
                 session: rec.spec.id.clone(),
@@ -296,9 +322,10 @@ pub async fn session_route(
             };
             let stop = Stop {
                 shutdown: s.shutdown.clone(),
-                session_ended: s.hooks.watch_session(&rec.spec.id),
+                session_ended: ticket.cancel_token(),
                 deadline: Some(deadline(rec.expires_at())),
             };
+            let hooks: Arc<dyn ProxyHooks> = ticket;
             let req = Request::from_parts(parts, body);
             let resp = s.cdp.proxy_ws(req, target, path, conn, hooks, stop).await;
             tracing::info!(route = %route, session_id = %rec.spec.id, status = resp.status().as_u16(), "CDP connection");
@@ -373,10 +400,7 @@ fn prepare_implicit(
         kind: SessionKind::Cdp,
         browser: BrowserName::Chromium,
         team,
-        owner: Owner {
-            name: p.name.clone(),
-            kind: p.kind.as_str().to_string(),
-        },
+        owner: session_auth::owner_of(p),
         image: s.images.resolve_cdp(),
         ttl,
         token_sha256: None,

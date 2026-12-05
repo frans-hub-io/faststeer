@@ -30,9 +30,9 @@ use tokio_util::sync::CancellationToken;
 use crate::common::*;
 
 /// The real CDP proxy with every pod address replaced by the local browser.
-struct ToLocal {
-    browser: SocketAddr,
-    inner: Cdp,
+pub(crate) struct ToLocal {
+    pub(crate) browser: SocketAddr,
+    pub(crate) inner: Cdp,
 }
 
 #[async_trait]
@@ -69,8 +69,8 @@ impl CdpProxy for ToLocal {
     }
 }
 
-struct Chrome {
-    addr: SocketAddr,
+pub(crate) struct Chrome {
+    pub(crate) addr: SocketAddr,
     _child: Child,
     dir: PathBuf,
 }
@@ -81,7 +81,7 @@ impl Drop for Chrome {
     }
 }
 
-async fn chrome(bin: &str, name: &str) -> Chrome {
+pub(crate) async fn chrome(bin: &str, name: &str) -> Chrome {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
     drop(l);
@@ -143,7 +143,7 @@ const pw = require(pwPath);
 })();
 "#;
 
-fn playwright_core(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn playwright_core(dir: &Path) -> Option<PathBuf> {
     let direct = dir.join("node_modules/playwright-core");
     if direct.join("package.json").exists() {
         return Some(direct);

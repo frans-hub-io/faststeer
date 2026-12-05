@@ -7,9 +7,12 @@ use axum::response::IntoResponse;
 use faststeer_core::error::{ErrorCode, ErrorReply};
 use franshub_http::ApiError;
 
-/// The `text/plain` refusal for a reply, with `Retry-After` when it has one.
+use crate::redact::scrub_tokens;
+
+/// The `text/plain` refusal for a reply, with `Retry-After` when it has one. Anything shaped
+/// like a session token is masked ([`scrub_tokens`]).
 pub fn text(r: &ErrorReply) -> Response<Body> {
-    let mut resp = Response::new(Body::from(r.text()));
+    let mut resp = Response::new(Body::from(scrub_tokens(&r.text()).into_owned()));
     *resp.status_mut() = StatusCode::from_u16(r.status()).unwrap_or(StatusCode::BAD_REQUEST);
     let h = resp.headers_mut();
     h.insert(
@@ -27,10 +30,15 @@ pub fn text(r: &ErrorReply) -> Response<Body> {
 }
 
 /// The JSON refusal of the REST API: `{"code", "message", "details"?}` with `Retry-After` when
-/// the reply has one and `WWW-Authenticate: Bearer` on 401.
+/// the reply has one and `WWW-Authenticate: Bearer` on 401. The message is scrubbed like
+/// [`text`].
 pub fn json(r: &ErrorReply) -> Response<Body> {
     let status = StatusCode::from_u16(r.status()).unwrap_or(StatusCode::BAD_REQUEST);
-    let mut e = ApiError::new(status, r.code.as_str(), r.message.clone());
+    let mut e = ApiError::new(
+        status,
+        r.code.as_str(),
+        scrub_tokens(&r.message).into_owned(),
+    );
     if let Some(d) = &r.details {
         e = e.with_details(d.clone());
     }

@@ -161,13 +161,13 @@ pub fn delete_session_doc() {}
     post,
     path = "/api/v1/sessions/{id}/token",
     tag = "sessions",
-    description = "Issues a new session token; the old one stops working. For the owner or a member of the team with sessions:end, not for token holders.",
+    description = "Issues a new session token; the old one stops working and every connection opened with it is closed. Only for the session's owner: neither token holders nor team members with sessions:end, who may end the session instead.",
     params(("id" = String, Path, description = "Session id")),
     responses(
         (status = 200, description = "The new token and its URLs", body = TokenRotatedDoc),
         (status = 400, description = "The session has no token (implicit session)", body = ApiErrorBody),
         (status = 401, description = "No valid credentials", body = ApiErrorBody),
-        (status = 403, description = "Visible but not allowed (session tokens cannot rotate themselves)", body = ApiErrorBody),
+        (status = 403, description = "Visible but not the owner (session tokens and team members cannot rotate)", body = ApiErrorBody),
         (status = 404, description = "No such session visible to the caller", body = ApiErrorBody),
     ),
     security(("bearer" = []))

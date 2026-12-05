@@ -346,6 +346,45 @@ pub struct Owner {
     pub name: String,
     /// Platform principal kind: `user`, `token` or `apiToken`.
     pub kind: String,
+    /// The owner's stable identity, compared by ownership checks instead of the name, which a
+    /// later principal can reuse: `apiToken:<token id>`, `token:<name>` or `user:<name>`
+    /// ([`Owner::subject_for`]). Kept on the pod, never in API answers; `None` for an ended-by
+    /// record and for sessions created before it existed.
+    #[serde(skip)]
+    pub subject: Option<String>,
+}
+
+/// Longest [`Owner::subject`] accepted from a pod annotation.
+pub const OWNER_SUBJECT_MAX_BYTES: usize = 320;
+
+impl Owner {
+    /// An owner without a stable subject (ended-by records, tests).
+    pub fn named(name: impl Into<String>, kind: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            kind: kind.into(),
+            subject: None,
+        }
+    }
+
+    /// The stable subject of a principal: managed tokens by their id (names are reused once a
+    /// token is revoked or expires), static tokens and users by kind and name.
+    pub fn subject_for(kind: &str, name: &str, token_id: Option<&str>) -> String {
+        match token_id {
+            Some(id) => format!("{kind}:{id}"),
+            None => format!("{kind}:{name}"),
+        }
+    }
+
+    /// Whether the principal `(kind, subject)` is this owner. With a stored subject only the
+    /// subject counts; without one (older sessions) a managed token never matches, since its
+    /// name may belong to another token by now.
+    pub fn is(&self, kind: &str, name: &str, subject: &str) -> bool {
+        match &self.subject {
+            Some(s) => s == subject && self.kind == kind,
+            None => self.kind == kind && self.name == name && kind != "apiToken",
+        }
+    }
 }
 
 /// Idle and max time to live of a session.
@@ -992,6 +1031,31 @@ pub fn trace_id(traceparent: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn s1_02_owner_is_matched_by_subject() {
+        let id = "6f1c1f3e-8a5b-4b6c-9d2e-0a1b2c3d4e5f";
+        let sub = Owner::subject_for("apiToken", "ci-bot", Some(id));
+        assert_eq!(sub, format!("apiToken:{id}"));
+        let o = Owner {
+            name: "ci-bot".into(),
+            kind: "apiToken".into(),
+            subject: Some(sub.clone()),
+        };
+        assert!(o.is("apiToken", "ci-bot", &sub));
+        let other = Owner::subject_for("apiToken", "ci-bot", Some("another-id"));
+        assert!(!o.is("apiToken", "ci-bot", &other), "same name, new token");
+        assert!(!o.is("token", "ci-bot", &sub));
+        let legacy = Owner::named("ci-bot", "apiToken");
+        assert!(
+            !legacy.is("apiToken", "ci-bot", &sub),
+            "a managed token without a stored subject never matches"
+        );
+        let legacy = Owner::named("ci", "token");
+        assert!(legacy.is("token", "ci", &Owner::subject_for("token", "ci", None)));
+        let v = serde_json::to_value(&o).unwrap();
+        assert_eq!(v, serde_json::json!({"name": "ci-bot", "kind": "apiToken"}));
+    }
     use SessionState::*;
 
     #[test]

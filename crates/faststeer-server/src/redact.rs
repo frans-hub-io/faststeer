@@ -5,19 +5,21 @@
 //!   extractors, `OriginalUri` and anything that prints the request never see it.
 //! - [`request_span`] replaces the platform's `request_id` middleware: the `http_request` span
 //!   carries the route template of [`template`] instead of the raw path.
-//! - Every token the broker hands out is registered with the [`Redactor`]
-//!   ([`SessionRedactor::register`]) for bodies and messages that pass through it.
+//! - [`scrub_tokens`] masks anything shaped like a session token (`fss_` and the base64url
+//!   characters after it, any case, also percent-encoded) in the free text the broker writes to
+//!   refusal bodies. It matches by pattern, so it needs no list of live tokens and has no cap
+//!   (S1-06). The platform's log formatter offers no hook for it: in logs and traces the controls
+//!   are the two above (route templates, the token moved out of the URI) and masked `Debug`.
 
-use std::sync::Arc;
+use std::borrow::Cow;
 
 use axum::extract::{OriginalUri, Request};
 use axum::http::uri::PathAndQuery;
 use axum::http::{HeaderValue, Uri};
 use axum::middleware::Next;
 use axum::response::Response;
-use faststeer_core::ids::{SESSION_ID_LEN, SESSION_TOKEN_PREFIX, SessionToken};
+use faststeer_core::ids::{SESSION_ID_LEN, SESSION_TOKEN_PREFIX};
 use franshub_observe::{REQUEST_ID_HEADER, RequestId};
-use franshub_redact::Redactor;
 use tracing::Instrument;
 
 /// The placeholder left in the path where the token was.
@@ -197,39 +199,74 @@ pub async fn request_span(mut req: Request, next: Next) -> Response {
     resp
 }
 
-/// The broker's [`Redactor`] with the session tokens it handed out registered as literals.
-#[derive(Clone, Debug)]
-pub struct SessionRedactor(Arc<Redactor>);
+/// The mask that replaces a session token.
+pub const TOKEN_MASK: &str = "***";
 
-impl Default for SessionRedactor {
-    fn default() -> Self {
-        Self(Arc::new(Redactor::with_defaults()))
+/// Shortest run of base64url characters after `fss_` that is masked (real tokens have 43).
+const MIN_TOKEN_TAIL: usize = 8;
+
+fn is_b64url(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+/// Text with every session-token-shaped run masked: `fss_` (or `fss%5F`), any case, followed by
+/// at least 8 base64url characters, becomes [`TOKEN_MASK`].
+pub fn scrub_tokens(text: &str) -> Cow<'_, str> {
+    let b = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last = 0;
+    let mut i = 0;
+    while i + 4 <= b.len() {
+        let prefix = if b[i..].len() >= 4 && b[i..i + 4].eq_ignore_ascii_case(b"fss_") {
+            4
+        } else if b[i..].len() >= 6 && b[i..i + 6].eq_ignore_ascii_case(b"fss%5f") {
+            6
+        } else {
+            0
+        };
+        if prefix == 0 {
+            i += 1;
+            continue;
+        }
+        let tail = b[i + prefix..]
+            .iter()
+            .take_while(|c| is_b64url(**c))
+            .count();
+        if tail < MIN_TOKEN_TAIL {
+            i += prefix;
+            continue;
+        }
+        let o = out.get_or_insert_with(|| String::with_capacity(text.len()));
+        o.push_str(&text[last..i]);
+        o.push_str(TOKEN_MASK);
+        i += prefix + tail;
+        last = i;
+    }
+    match out {
+        None => Cow::Borrowed(text),
+        Some(mut o) => {
+            o.push_str(&text[last..]);
+            Cow::Owned(o)
+        }
     }
 }
 
+/// Masks session tokens in text by pattern ([`scrub_tokens`]): no registration, no cap, and no
+/// live token kept in memory.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SessionRedactor;
+
 impl SessionRedactor {
-    /// Registers a token so [`SessionRedactor::scrub`] masks it wherever it appears. The
-    /// platform keeps the newest 256 literals.
-    pub fn register(&self, token: &SessionToken) {
-        if let Err(e) = self.0.register_literal(token.expose()) {
-            tracing::warn!(error = %e, "registering a session token with the redactor failed");
-        }
-    }
-
-    /// Text with every registered token masked.
+    /// Text with every session-token-shaped run masked.
     pub fn scrub(&self, text: &str) -> String {
-        self.0.scrub(text).into_owned()
-    }
-
-    /// The redactor (for bodies and headers).
-    pub fn redactor(&self) -> &Arc<Redactor> {
-        &self.0
+        scrub_tokens(text).into_owned()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use faststeer_core::ids::SessionToken;
 
     const ID: &str = "k3vq7m2h5xw4n6p7r2t5y7z3ab";
     const TOK: &str = "fss_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -284,6 +321,27 @@ mod tests {
         assert!(path_token_range(&format!("/cdp/{ID}/json/version")).is_none());
         assert!(path_token_range("/cdp").is_none());
         assert!(path_token_range("/playwright/t/x").is_none());
+    }
+
+    #[test]
+    fn s1_06_tokens_are_scrubbed_by_pattern_without_a_cap() {
+        let many: Vec<SessionToken> = (0..300).map(|_| SessionToken::generate()).collect();
+        let text = many
+            .iter()
+            .map(|t| t.expose().to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let out = scrub_tokens(&text);
+        assert!(!out.contains("fss_"), "{out}");
+        assert_eq!(out.matches(TOKEN_MASK).count(), 300);
+        assert_eq!(
+            scrub_tokens(&format!("a FSS_{} b", "x".repeat(43))),
+            "a *** b"
+        );
+        assert_eq!(scrub_tokens("p fss%5FAAAAAAAAAAAA q"), "p *** q");
+        assert_eq!(scrub_tokens("fss_short and fss_"), "fss_short and fss_");
+        assert!(matches!(scrub_tokens("plain"), Cow::Borrowed(_)));
+        assert_eq!(scrub_tokens("é fss_AAAAAAAAAA é"), "é *** é");
     }
 
     #[test]

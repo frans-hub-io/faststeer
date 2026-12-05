@@ -2,7 +2,7 @@
 //! into metrics, audit records, attach and detach calls, and the end of implicit sessions.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Instant;
 
@@ -76,6 +76,25 @@ pub enum Release {
     Missing,
 }
 
+/// One connection to an explicit session that this replica proxies ([`ServerHooks::track`]).
+#[derive(Debug)]
+struct Tracked {
+    id: u64,
+    /// SHA-256 of the session token that authorised it; `None` for principal auth.
+    token_sha256: Option<String>,
+    /// A control connection (counts against `cdp.maxControlConnections`).
+    control: bool,
+    /// Closes this connection only.
+    cancel: CancellationToken,
+}
+
+/// Why [`ServerHooks::track`] refused a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackRefused {
+    /// The session already has this many control connections.
+    TooManyAttachments(u32),
+}
+
 /// The server's [`ProxyHooks`].
 pub struct ServerHooks {
     backend: Arc<dyn SessionBackend>,
@@ -84,9 +103,53 @@ pub struct ServerHooks {
     navigation_audit: NavigationAudit,
     sessions: Mutex<HashMap<SessionId, SessionMeta>>,
     watched: Mutex<HashMap<SessionId, CancellationToken>>,
+    conns: Mutex<HashMap<SessionId, Vec<Tracked>>>,
+    next_conn: AtomicU64,
     tasks: TaskTracker,
     open: AtomicUsize,
     me: Weak<ServerHooks>,
+}
+
+/// The hooks of one tracked connection: they delegate to [`ServerHooks`], and dropping them (the
+/// proxy is done with the connection, or never upgraded it) forgets the connection.
+pub struct ConnTicket {
+    hooks: Arc<ServerHooks>,
+    session: SessionId,
+    id: u64,
+    cancel: CancellationToken,
+}
+
+impl ConnTicket {
+    /// The connection's `session_ended` signal: the session ends, or the token that authorised
+    /// it is rotated.
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+}
+
+impl Drop for ConnTicket {
+    fn drop(&mut self) {
+        self.hooks.forget(&self.session, self.id);
+    }
+}
+
+impl ProxyHooks for ConnTicket {
+    fn on_open(&self, c: &ConnInfo) {
+        self.hooks.on_open(c);
+    }
+    fn on_close(&self, c: &ConnInfo, stats: ConnStats, cause: CloseCause) {
+        self.hooks.on_close(c, stats, cause);
+        self.hooks.forget(&self.session, self.id);
+    }
+    fn on_blocked(&self, c: &ConnInfo, method: &str, reason: &str) {
+        self.hooks.on_blocked(c, method, reason);
+    }
+    fn on_navigation(&self, c: &ConnInfo, url: &url::Url, via: &'static str) {
+        self.hooks.on_navigation(c, url, via);
+    }
+    fn on_upstream_rejected(&self, c: &ConnInfo, status: u16) {
+        self.hooks.on_upstream_rejected(c, status);
+    }
 }
 
 /// The end reason of an implicit session whose connection closed; `None` when the session has
@@ -105,12 +168,7 @@ pub fn close_reason(cause: CloseCause) -> Option<EndReason> {
 }
 
 fn navigation_via(via: &str) -> Option<NavigationVia> {
-    match via {
-        "Page.navigate" => Some(NavigationVia::PageNavigate),
-        "Target.createTarget" => Some(NavigationVia::CreateTarget),
-        "json/new" => Some(NavigationVia::JsonNew),
-        _ => None,
-    }
+    NavigationVia::from_hook(via)
 }
 
 impl ServerHooks {
@@ -128,6 +186,8 @@ impl ServerHooks {
             navigation_audit,
             sessions: Mutex::new(HashMap::new()),
             watched: Mutex::new(HashMap::new()),
+            conns: Mutex::new(HashMap::new()),
+            next_conn: AtomicU64::new(1),
             tasks: TaskTracker::new(),
             open: AtomicUsize::new(0),
             me: me.clone(),
@@ -170,8 +230,14 @@ impl ServerHooks {
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         let Some(h) = me.upgrade() else { return };
                         h.sweep_watched();
+                        h.sweep_rotated();
                     }
-                    Ok(SessionEvent::Upserted(_)) => {}
+                    Ok(SessionEvent::Upserted(r)) => {
+                        let Some(h) = me.upgrade() else { return };
+                        if let Some(hash) = &r.token_sha256 {
+                            h.token_rotated(&r.spec.id, hash);
+                        }
+                    }
                     Err(broadcast::error::RecvError::Closed) => return,
                 }
             }
@@ -229,6 +295,110 @@ impl ServerHooks {
             t.cancel();
         }
         t
+    }
+
+    fn conns(&self) -> MutexGuard<'_, HashMap<SessionId, Vec<Tracked>>> {
+        self.conns.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Tracks a connection to an explicit session before it is proxied: `token_sha256` is the
+    /// hash of the session token that authorised it (`None` for principal auth). A control
+    /// connection is refused when the connections open elsewhere (`others`, from the session's
+    /// attachments without this replica) plus those this replica holds or is opening reach
+    /// `limit`, so concurrent opens cannot exceed the cap before the attach patches land
+    /// (S1-10). The ticket's cancel token closes the connection when the session ends or the
+    /// token is rotated (S1-04).
+    pub fn track(
+        &self,
+        session: &SessionId,
+        token_sha256: Option<String>,
+        control: bool,
+        others: u32,
+        limit: u32,
+    ) -> Result<Arc<ConnTicket>, TrackRefused> {
+        let Some(me) = self.me.upgrade() else {
+            return Err(TrackRefused::TooManyAttachments(limit));
+        };
+        let watch = self.watch_session(session);
+        let cancel = watch.child_token();
+        let id = self.next_conn.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut map = self.conns();
+            let list = map.entry(session.clone()).or_default();
+            if control {
+                let here = list.iter().filter(|t| t.control).count() as u32;
+                if others.saturating_add(here) >= limit {
+                    if list.is_empty() {
+                        map.remove(session);
+                    }
+                    return Err(TrackRefused::TooManyAttachments(limit));
+                }
+            }
+            list.push(Tracked {
+                id,
+                token_sha256: token_sha256.clone(),
+                control,
+                cancel: cancel.clone(),
+            });
+        }
+        if let (Some(mine), Some(rec)) = (&token_sha256, self.backend.get(session))
+            && rec.token_sha256.as_deref() != Some(mine.as_str())
+        {
+            cancel.cancel();
+        }
+        Ok(Arc::new(ConnTicket {
+            hooks: me,
+            session: session.clone(),
+            id,
+            cancel,
+        }))
+    }
+
+    fn forget(&self, session: &SessionId, id: u64) {
+        let mut map = self.conns();
+        if let Some(list) = map.get_mut(session) {
+            list.retain(|t| t.id != id);
+            if list.is_empty() {
+                map.remove(session);
+            }
+        }
+    }
+
+    /// Connections this replica holds or is opening to a session (tests and the cap).
+    pub fn tracked(&self, session: &SessionId) -> usize {
+        self.conns().get(session).map_or(0, Vec::len)
+    }
+
+    /// Closes the connections to `session` that were authorised by a session token other than
+    /// the one hashed `current` (S1-04). Called after a rotation on this replica and for every
+    /// session event, so the other replicas close theirs when their cache sees the new hash.
+    pub fn token_rotated(&self, session: &SessionId, current: &str) {
+        let map = self.conns();
+        let Some(list) = map.get(session) else { return };
+        let mut closed = 0;
+        for t in list {
+            if let Some(h) = &t.token_sha256
+                && h != current
+                && !t.cancel.is_cancelled()
+            {
+                t.cancel.cancel();
+                closed += 1;
+            }
+        }
+        if closed > 0 {
+            tracing::info!(session_id = %session, closed, "closing connections opened with a rotated session token");
+        }
+    }
+
+    /// After missed events: checks every tracked token connection against the current hash.
+    fn sweep_rotated(&self) {
+        let ids: Vec<SessionId> = self.conns().keys().cloned().collect();
+        for id in ids {
+            match self.backend.get(&id).and_then(|r| r.token_sha256.clone()) {
+                Some(h) => self.token_rotated(&id, &h),
+                None => self.token_rotated(&id, ""),
+            }
+        }
     }
 
     /// Gives up a registered session unless the proxy reported its connection open (then
@@ -487,6 +657,7 @@ mod tests {
         assert_eq!(close_reason(CloseCause::MaxTtl), Some(EndReason::MaxTtl));
         assert_eq!(close_reason(CloseCause::SessionEnded), None);
         assert_eq!(navigation_via("json/new"), Some(NavigationVia::JsonNew));
+        assert_eq!(navigation_via("/json/new"), Some(NavigationVia::JsonNew));
         assert_eq!(navigation_via("other"), None);
     }
 }

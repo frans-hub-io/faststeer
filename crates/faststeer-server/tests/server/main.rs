@@ -8,6 +8,8 @@ mod playwright;
 mod queue;
 mod real_cdp;
 mod real_playwright;
+mod s1_poc;
+mod s1_real;
 mod security;
 mod sessions;
 mod socket;

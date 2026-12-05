@@ -441,7 +441,7 @@
           "sessions"
         ],
         "summary": "`POST /api/v1/sessions/{id}/token`.",
-        "description": "Issues a new session token; the old one stops working. For the owner or a member of the team with sessions:end, not for token holders.",
+        "description": "Issues a new session token; the old one stops working and every connection opened with it is closed. Only for the session's owner: neither token holders nor team members with sessions:end, who may end the session instead.",
         "operationId": "rotate_token_doc",
         "parameters": [
           {
@@ -486,7 +486,7 @@
             }
           },
           "403": {
-            "description": "Visible but not allowed (session tokens cannot rotate themselves)",
+            "description": "Visible but not the owner (session tokens and team members cannot rotate)",
             "content": {
               "application/json": {
                 "schema": {

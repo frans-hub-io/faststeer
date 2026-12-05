@@ -2,6 +2,7 @@
 //! launch options, navigation URLs and the choice of team.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -60,6 +61,8 @@ pub struct TeamPolicy {
     pub allow_client_proxy: bool,
     /// Playwright clients may use exposeNetwork (`x-playwright-proxy`).
     pub allow_expose_network: bool,
+    /// exposeNetwork rules a client may ask for ([`check_expose_network_value`]).
+    pub expose_network_patterns: Vec<String>,
     /// Keys clients may use for labels.
     pub user_labels: Vec<String>,
     /// RuntimeClass of session pods.
@@ -75,6 +78,9 @@ pub struct TeamPolicy {
     /// Egress rules (displayed; enforced by NetworkPolicy).
     pub egress: EgressConfig,
 }
+
+/// The exposeNetwork rule for the client machine's loopback addresses.
+pub const EXPOSE_NETWORK_LOOPBACK: &str = "<loopback>";
 
 impl TeamPolicy {
     /// The built-in defaults (`30-interfaces.md` §2.7) for a team name.
@@ -98,7 +104,8 @@ impl TeamPolicy {
             browsers: BrowserName::ALL.to_vec(),
             resources: Resources::default(),
             allow_client_proxy: false,
-            allow_expose_network: true,
+            allow_expose_network: false,
+            expose_network_patterns: vec![EXPOSE_NETWORK_LOOPBACK.to_string()],
             user_labels: Vec::new(),
             runtime_class_name: None,
             priority_class_name: None,
@@ -530,15 +537,45 @@ pub enum UrlVerdict {
     },
 }
 
+/// The `scheme` of [`UrlVerdict::Blocked`] for an `http` or `https` URL to the pod itself.
+pub const BLOCKED_LOOPBACK: &str = "loopback";
+
+/// Whether a URL host is the browser pod itself: `localhost` (and `*.localhost`), or a loopback,
+/// unspecified or link-local address. Chrome's own DevTools HTTP endpoint listens there, and a
+/// page on its origin can open any URL through `/json/new` (S1-03).
+fn is_local_host(host: Option<url::Host<&str>>) -> bool {
+    use std::net::Ipv6Addr;
+    let v6_local = |ip: Ipv6Addr| {
+        ip.is_loopback() || ip.is_unspecified() || (ip.segments()[0] & 0xffc0) == 0xfe80
+    };
+    match host {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified() || ip.is_link_local(),
+        Some(url::Host::Ipv6(ip)) => match ip.to_ipv4_mapped() {
+            Some(v4) => v4.is_loopback() || v4.is_unspecified() || v4.is_link_local(),
+            None => v6_local(ip),
+        },
+        Some(url::Host::Domain(d)) => {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            d == "localhost" || d.ends_with(".localhost")
+        }
+        None => false,
+    }
+}
+
 /// The URL policy (`30-interfaces.md` §2.5): trims ASCII whitespace, parses with the WHATWG
-/// parser (which lowercases the scheme and removes tabs and newlines), and allows `http`, `https`
-/// and exactly `about:blank`.
+/// parser (which lowercases the scheme, removes tabs and newlines and normalises IPv4 hosts),
+/// and allows `http`, `https` and exactly `about:blank`. `http` and `https` URLs to the pod
+/// itself ([`BLOCKED_LOOPBACK`]: `localhost`, loopback, unspecified, link-local) are blocked.
 pub fn check_navigation_url(url: &str) -> UrlVerdict {
     let trimmed = url.trim_matches(|c: char| c.is_ascii_whitespace());
     match Url::parse(trimmed) {
         Ok(u) => {
             let scheme = u.scheme();
-            if scheme == "http" || scheme == "https" || u.as_str() == "about:blank" {
+            if (scheme == "http" || scheme == "https") && is_local_host(u.host()) {
+                UrlVerdict::Blocked {
+                    scheme: BLOCKED_LOOPBACK.into(),
+                }
+            } else if scheme == "http" || scheme == "https" || u.as_str() == "about:blank" {
                 UrlVerdict::Allowed(u)
             } else {
                 UrlVerdict::Blocked {
@@ -564,10 +601,143 @@ pub fn check_expose_network(team: &TeamPolicy) -> Result<(), PolicyError> {
     }
 }
 
+/// Most rules in one exposeNetwork value.
+pub const EXPOSE_NETWORK_MAX_RULES: usize = 16;
+/// Longest exposeNetwork value.
+pub const EXPOSE_NETWORK_MAX_BYTES: usize = 1024;
+
+fn is_host_label(l: &str) -> bool {
+    !l.is_empty()
+        && l.len() <= 63
+        && !l.starts_with('-')
+        && !l.ends_with('-')
+        && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Whether `rule` is an exposeNetwork rule FastSteer accepts: `<loopback>`, `*`, `localhost`, a
+/// host name, `*.` followed by a domain of at least two labels, or an IP address.
+pub fn is_expose_network_rule(rule: &str) -> bool {
+    let r = rule.trim();
+    if r.len() > 253 || r.is_empty() {
+        return false;
+    }
+    if r.eq_ignore_ascii_case(EXPOSE_NETWORK_LOOPBACK) || r == "*" || r.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    let (wild, host) = match r.strip_prefix("*.") {
+        Some(h) => (true, h),
+        None => (false, r),
+    };
+    let labels: Vec<&str> = host.split('.').collect();
+    (!wild || labels.len() >= 2) && labels.iter().all(|l| is_host_label(l))
+}
+
+/// Checks a client's exposeNetwork value (`x-playwright-proxy`): the team must allow
+/// exposeNetwork, and every comma-separated rule must be one of the team's
+/// `exposeNetworkPatterns` (compared without case). Without this a client could route the
+/// browser's traffic to anything its own machine reaches, around the team's egress rules.
+pub fn check_expose_network_value(team: &TeamPolicy, value: &str) -> Result<(), PolicyError> {
+    check_expose_network(team)?;
+    let bad = |message: String| PolicyError::InvalidField {
+        field: "exposeNetwork".into(),
+        message,
+    };
+    if value.len() > EXPOSE_NETWORK_MAX_BYTES {
+        return Err(bad(format!(
+            "exposeNetwork is longer than the limit of {EXPOSE_NETWORK_MAX_BYTES} bytes"
+        )));
+    }
+    let rules: Vec<&str> = value.split(',').map(str::trim).collect();
+    if rules.len() > EXPOSE_NETWORK_MAX_RULES {
+        return Err(bad(format!(
+            "exposeNetwork has more than {EXPOSE_NETWORK_MAX_RULES} rules"
+        )));
+    }
+    for r in rules {
+        if !is_expose_network_rule(r) {
+            return Err(bad(
+                "exposeNetwork rules must be <loopback>, *, localhost, a host name, *.domain or an IP address".into(),
+            ));
+        }
+        if !team
+            .expose_network_patterns
+            .iter()
+            .any(|p| p.trim().eq_ignore_ascii_case(r))
+        {
+            return Err(PolicyError::Forbidden(format!(
+                "team {} does not allow the exposeNetwork rule {}; allowed: {}",
+                team.name,
+                crate::model::truncate_utf8(r, 64),
+                team.expose_network_patterns.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{PLAYWRIGHT_PORT, Ttl};
+
+    #[test]
+    fn expose_network_rules_and_team_patterns() {
+        for ok in [
+            "<loopback>",
+            "*",
+            "localhost",
+            "app.internal",
+            "*.example.com",
+            "198.51.100.7",
+            "2001:db8::1",
+        ] {
+            assert!(is_expose_network_rule(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "*.com",
+            "a b",
+            "http://x",
+            "*example.com",
+            "-a.com",
+            "host:80",
+        ] {
+            assert!(!is_expose_network_rule(bad), "{bad}");
+        }
+        let mut t = TeamPolicy::builtin(TeamName::parse("web").unwrap());
+        assert!(!t.allow_expose_network);
+        assert_eq!(
+            check_expose_network_value(&t, "<loopback>")
+                .unwrap_err()
+                .status(),
+            403
+        );
+        t.allow_expose_network = true;
+        assert!(check_expose_network_value(&t, "<loopback>").is_ok());
+        assert!(check_expose_network_value(&t, " <LOOPBACK> ").is_ok());
+        assert_eq!(
+            check_expose_network_value(&t, "*").unwrap_err().status(),
+            403
+        );
+        assert_eq!(
+            check_expose_network_value(&t, "<loopback>,*.example.com")
+                .unwrap_err()
+                .status(),
+            403
+        );
+        assert_eq!(
+            check_expose_network_value(&t, "x y").unwrap_err().status(),
+            400
+        );
+        assert_eq!(
+            check_expose_network_value(&t, &"a,".repeat(20))
+                .unwrap_err()
+                .status(),
+            400
+        );
+        t.expose_network_patterns.push("*.example.com".into());
+        assert!(check_expose_network_value(&t, "<loopback>,*.example.com").is_ok());
+    }
 
     fn team() -> TeamPolicy {
         let mut t = TeamPolicy::builtin(TeamName::parse("web").unwrap());
@@ -939,6 +1109,8 @@ mod tests {
         for ok in [
             "https://example.com/",
             "http://198.51.100.7:8080/x?y#z",
+            "http://localhost.example.com/",
+            "http://[2001:db8::1]/",
             "  HTTPS://EXAMPLE.COM ",
             "about:blank",
             "ht\ttp://example.com",
@@ -969,6 +1141,19 @@ mod tests {
             ("", "invalid"),
             ("http://", "invalid"),
             ("\u{0}file:///x", "file"),
+            ("http://127.0.0.1:9222/json/version", "loopback"),
+            ("http://127.1:9223/", "loopback"),
+            ("http://2130706433/", "loopback"),
+            ("http://0x7f.0.0.1/", "loopback"),
+            ("https://localhost/", "loopback"),
+            ("http://LOCALHOST.:9222/", "loopback"),
+            ("http://a.localhost/", "loopback"),
+            ("http://0.0.0.0:9222/", "loopback"),
+            ("http://[::1]:9222/", "loopback"),
+            ("http://[::]/", "loopback"),
+            ("http://[::ffff:127.0.0.1]/", "loopback"),
+            ("http://169.254.169.254/latest", "loopback"),
+            ("http://[fe80::1]/", "loopback"),
         ];
         for (url, scheme) in blocked {
             assert_eq!(

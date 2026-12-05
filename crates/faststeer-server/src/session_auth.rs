@@ -5,9 +5,16 @@
 //! Every session-token failure is the same `401` whatever went wrong (no such session, another
 //! session's token, a rotated or malformed token, an ended session), after the same work (a
 //! constant-time comparison against a stand-in hash when the session is unknown). Failures are
-//! counted per client address and per presented session id; a failing request over either limit
-//! answers `429 rate_limited` instead, also uniformly. A valid token is never refused by the
-//! failure limit, so nobody can lock a token holder out.
+//! counted per client address ([`crate::edge::ClientAddr`]) and per presented session id. Over a
+//! limit the request answers `429 rate_limited` before any credential is evaluated (S1-05), so a
+//! correct guess is refused like a wrong one until the bucket refills: a session token over
+//! either bucket, a principal credential on `/cdp/{id}/...` over the client address's bucket (the
+//! session id's bucket does not lock the owner out; the REST API's own authentication is the
+//! platform's).
+//!
+//! The owner is matched by its stable subject ([`faststeer_core::model::Owner::subject`]), not by
+//! its name, and must still hold `sessions:read` or `sessions:create` in the session's team
+//! (S1-02).
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -19,7 +26,7 @@ use faststeer_core::audit::{AttachAuth, AuditRecord, DenyReason};
 use faststeer_core::error::{ErrorCode, ErrorReply};
 use faststeer_core::ids::{SESSION_TOKEN_PREFIX, SessionId, SessionToken, token_matches};
 use faststeer_core::metrics as m;
-use faststeer_core::model::{LIST_MAX, SessionFilter, SessionRecord, SessionState};
+use faststeer_core::model::{LIST_MAX, Owner, SessionFilter, SessionRecord, SessionState};
 use franshub_access::Principal;
 use franshub_auth::Auth;
 
@@ -109,15 +116,37 @@ pub struct SessionAccess {
     pub principal: Option<Principal>,
     /// The token, when it came in the path (`/json/*` answers keep it in their URLs).
     pub path_token: Option<SessionToken>,
+    /// SHA-256 of the session token that authorised the request; `None` for principal auth.
+    pub token_sha256: Option<String>,
 }
 
-/// The client address of a request (`0.0.0.0` when the listener did not record it).
+/// The client address of a request ([`crate::edge::ClientAddr`], else the TCP peer, else
+/// `0.0.0.0` when the listener did not record it).
 pub fn remote(parts: &Parts) -> IpAddr {
-    parts
-        .extensions
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|c| c.0.ip())
-        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+    crate::edge::remote_of(&parts.extensions)
+}
+
+/// The owner record of a principal: name and kind for display, and the stable subject that
+/// ownership checks compare (S1-02).
+pub fn owner_of(p: &Principal) -> Owner {
+    let id = p.token_id.map(|u| u.to_string());
+    Owner {
+        name: p.name.clone(),
+        kind: p.kind.as_str().to_string(),
+        subject: Some(Owner::subject_for(p.kind.as_str(), &p.name, id.as_deref())),
+    }
+}
+
+/// Whether `p` is the owner of `rec` (stable subject) and still holds `sessions:read` or
+/// `sessions:create` in its team.
+pub fn is_owner(s: &AppState, p: &Principal, rec: &SessionRecord) -> bool {
+    let me = owner_of(p);
+    let team = Some(rec.spec.team.as_str());
+    rec.spec.owner.is(
+        &me.kind,
+        &me.name,
+        me.subject.as_deref().unwrap_or_default(),
+    ) && (p.allowed(&s.perms.read, team) || p.allowed(&s.perms.create, team))
 }
 
 fn anonymous() -> Actor {
@@ -136,6 +165,9 @@ fn denied(
     reason: DenyReason,
     remote: IpAddr,
 ) {
+    if actor.kind == "none" && !s.anonymous_audit_allowed(remote) {
+        return;
+    }
     let r = AuditRecord::session_denied(
         rec.map(|r| &r.spec.team),
         rec.map(|r| &r.spec.id),
@@ -155,6 +187,37 @@ pub fn too_many_failures(seconds: u64) -> ErrorReply {
     .with_retry_after(seconds)
 }
 
+fn addr_key(remote: IpAddr) -> String {
+    format!("a:{}", crate::edge::client_key(remote))
+}
+
+fn id_key(raw_id: &str) -> String {
+    match SessionId::parse(raw_id) {
+        Ok(id) => format!("s:{id}"),
+        Err(_) => "s:invalid".to_string(),
+    }
+}
+
+/// The 429 of a request over the failure limit, before any credential is evaluated: the client
+/// address's bucket, and for session tokens also the session id's.
+fn over_failure_limit(
+    s: &AppState,
+    family: Family,
+    raw_id: &str,
+    route: &str,
+    remote: IpAddr,
+    token: bool,
+) -> Option<ErrorReply> {
+    let mut over = s.token_failures.exhausted(&addr_key(remote));
+    if token {
+        over = over.max(s.token_failures.exhausted(&id_key(raw_id)));
+    }
+    let secs = over?;
+    metrics::counter!(m::SESSION_TOKEN_FAILURES_TOTAL, "route" => family.label()).increment(1);
+    denied(s, anonymous(), None, route, DenyReason::BadToken, remote);
+    Some(too_many_failures(secs))
+}
+
 /// Records a failed check and answers the uniform 401 (or 429 over the limit).
 fn token_failure(
     s: &AppState,
@@ -166,11 +229,8 @@ fn token_failure(
 ) -> ErrorReply {
     metrics::counter!(m::SESSION_TOKEN_FAILURES_TOTAL, "route" => family.label()).increment(1);
     denied(s, anonymous(), rec, route, DenyReason::BadToken, remote);
-    let addr_key = format!("a:{remote}");
-    let id_key = match SessionId::parse(raw_id) {
-        Ok(id) => format!("s:{id}"),
-        Err(_) => "s:invalid".to_string(),
-    };
+    let addr_key = addr_key(remote);
+    let id_key = id_key(raw_id);
     let over = s
         .token_failures
         .exhausted(&addr_key)
@@ -242,6 +302,9 @@ pub async fn authorize(
     match presented(parts, family) {
         Presented::Nothing => Err(token_failure(s, family, raw_id, None, route, remote)),
         Presented::Token { value, via } => {
+            if let Some(r) = over_failure_limit(s, family, raw_id, route, remote, true) {
+                return Err(r);
+            }
             let (rec, token, ok) = token_session(s, raw_id, &value);
             let (Some(rec), Some(token), true) = (rec.clone(), token, ok) else {
                 return Err(token_failure(
@@ -267,6 +330,7 @@ pub async fn authorize(
             match action.decide(relation) {
                 Decision::Allow => Ok(SessionAccess {
                     path_token: (via == AttachAuth::PathToken).then_some(token),
+                    token_sha256: rec.token_sha256.clone(),
                     record: rec,
                     auth: via,
                     actor,
@@ -284,6 +348,11 @@ pub async fn authorize(
         Presented::Principal => {
             if family == Family::Cdp && !parts.headers.contains_key(header::AUTHORIZATION) {
                 return Err(token_failure(s, family, raw_id, None, route, remote));
+            }
+            if family == Family::Cdp
+                && let Some(r) = over_failure_limit(s, family, raw_id, route, remote, false)
+            {
+                return Err(r);
             }
             let auth: Auth = match s.platform.authenticate(&parts.headers, &parts.method).await {
                 Ok(a) => a,
@@ -327,7 +396,7 @@ fn authorize_principal(
         return Err(ErrorReply::session_not_found());
     };
     let team = rec.spec.team.as_str();
-    let owner = rec.spec.owner.name == p.name && rec.spec.owner.kind == p.kind.as_str();
+    let owner = is_owner(s, &p, &rec);
     let perm = match action.team_permission() {
         Some(n) if n == faststeer_core::access::SESSIONS_READ => Some(&s.perms.read),
         Some(n) if n == faststeer_core::access::SESSIONS_WATCH => Some(&s.perms.watch),
@@ -347,6 +416,7 @@ fn authorize_principal(
             actor,
             principal: Some(p),
             path_token: None,
+            token_sha256: None,
         }),
         Decision::Forbidden => {
             denied(s, actor, Some(&rec), route, DenyReason::NotOwner, remote);

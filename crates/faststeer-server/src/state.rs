@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::cdp_proxy::CdpProxy;
+use crate::edge::TrustedProxies;
 use crate::guard::HostAllowList;
 use crate::hooks::ServerHooks;
 use crate::proxy::PlaywrightProxy;
@@ -67,6 +68,18 @@ pub struct Inner {
     pub redactor: SessionRedactor,
     /// Failed session-token checks per client address and per session id.
     pub token_failures: Buckets,
+    /// `session.denied` records of anonymous callers per client address (S1-10).
+    pub anonymous_audit: Buckets,
+    /// `session.denied` records of anonymous callers on this replica (S1-10).
+    pub anonymous_audit_all: Buckets,
+    /// CDP WebSocket opens per session (S1-10).
+    pub ws_opens: Buckets,
+    /// CDP WebSocket opens on this replica (S1-10).
+    pub ws_opens_replica: Buckets,
+    /// Sign-in starts per client address (K-09).
+    pub logins: Arc<Buckets>,
+    /// `server.trustedProxies`.
+    pub trusted_proxies: Arc<TrustedProxies>,
     /// `Host` allow-list.
     pub hosts: Arc<HostAllowList>,
     /// Origins accepted on WebSocket routes: the public URL's and `server.allowedOrigins`.
@@ -108,6 +121,20 @@ pub struct Wiring {
     pub replica: ReplicaId,
 }
 
+/// `session.denied` records of anonymous callers kept per client address per minute; the rest
+/// are dropped (the failure metric still counts every one).
+pub const ANONYMOUS_AUDIT_PER_MINUTE: u32 = 30;
+/// `session.denied` records of anonymous callers kept per replica per minute.
+pub const ANONYMOUS_AUDIT_PER_MINUTE_ALL: u32 = 300;
+/// Sustained CDP WebSocket opens per session per replica (each open and close patches the pod).
+pub const WS_OPENS_PER_SECOND: f64 = 1.0;
+/// Burst of CDP WebSocket opens per session.
+pub const WS_OPENS_BURST: u32 = 10;
+/// Sustained CDP WebSocket opens per replica.
+pub const WS_OPENS_PER_SECOND_REPLICA: f64 = 50.0;
+/// Burst of CDP WebSocket opens per replica.
+pub const WS_OPENS_BURST_REPLICA: u32 = 200;
+
 /// The URL used when `server.publicUrl` is missing (configuration validation requires it).
 pub const FALLBACK_PUBLIC_URL: &str = "http://localhost";
 
@@ -147,6 +174,12 @@ impl AppState {
             images: cfg.image_map(),
             teams: cfg.team_policies(),
             token_failures: Buckets::per_minute(cfg.limits.token_failures_per_minute),
+            anonymous_audit: Buckets::per_minute(ANONYMOUS_AUDIT_PER_MINUTE),
+            anonymous_audit_all: Buckets::per_minute(ANONYMOUS_AUDIT_PER_MINUTE_ALL),
+            ws_opens: Buckets::new(WS_OPENS_PER_SECOND, WS_OPENS_BURST),
+            ws_opens_replica: Buckets::new(WS_OPENS_PER_SECOND_REPLICA, WS_OPENS_BURST_REPLICA),
+            logins: Arc::new(crate::edge::login_buckets()),
+            trusted_proxies: Arc::new(TrustedProxies::new(&cfg.server.trusted_proxies)),
             hosts: Arc::new(HostAllowList::new(cfg.effective_allowed_hosts())),
             ws_origins: cfg.effective_allowed_origins(),
             public_url,
@@ -159,7 +192,7 @@ impl AppState {
             scheduler,
             replica: wiring.replica,
             perms,
-            redactor: SessionRedactor::default(),
+            redactor: SessionRedactor,
             shutdown,
             draining: AtomicBool::new(false),
         }))
@@ -180,5 +213,21 @@ impl AppState {
     /// Whether the replica is shutting down.
     pub fn draining(&self) -> bool {
         self.draining.load(Ordering::Relaxed)
+    }
+
+    /// Whether a `session.denied` record of an anonymous caller from `remote` is written: a few
+    /// per client address and per replica each minute, so unauthenticated floods cannot drive
+    /// audit store writes (S1-10).
+    pub fn anonymous_audit_allowed(&self, remote: std::net::IpAddr) -> bool {
+        self.anonymous_audit
+            .take(&crate::edge::client_key(remote))
+            .is_ok()
+            && self.anonymous_audit_all.take("all").is_ok()
+    }
+
+    /// Takes one CDP WebSocket open of a session; `Err(seconds)` over the limit (S1-10).
+    pub fn take_ws_open(&self, id: &faststeer_core::ids::SessionId) -> Result<(), u64> {
+        self.ws_opens.take(id.as_str())?;
+        self.ws_opens_replica.take("all")
     }
 }

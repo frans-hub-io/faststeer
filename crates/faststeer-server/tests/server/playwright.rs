@@ -496,7 +496,12 @@ async fn shutdown_ends_open_sessions_with_shutdown() {
 
 #[tokio::test]
 async fn expose_network_follows_the_team_policy() {
-    let (proxy, app) = accept();
+    let proxy = FakeProxy::new(Mode::Accept);
+    let app = TestApp::with_config(
+        &yaml_with("    allowExposeNetwork: true\n"),
+        FakeKnobs::default(),
+        proxy.clone(),
+    );
     let (status, _, _) = app
         .send(
             authed("/playwright", CI_TOKEN)
@@ -518,12 +523,7 @@ async fn expose_network_follows_the_team_policy() {
         .unwrap();
     assert_eq!(e["fields"]["detail"]["value"], "<loopback>");
 
-    let yaml = config_yaml().replace(
-        "    userLabels: [pipeline]\n",
-        "    userLabels: [pipeline]\n    allowExposeNetwork: false\n",
-    );
-    let proxy = FakeProxy::new(Mode::Accept);
-    let app = TestApp::with_config(&yaml, FakeKnobs::default(), proxy.clone());
+    let (_, app) = accept();
     let (status, _, body) = app
         .send(
             authed("/playwright?proxy=%3Cloopback%3E", CI_TOKEN)

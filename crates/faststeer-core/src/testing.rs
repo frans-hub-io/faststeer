@@ -471,6 +471,7 @@ pub mod fixtures {
             owner: Owner {
                 name: owner.into(),
                 kind: "user".into(),
+                subject: None,
             },
             image: ResolvedImage {
                 key: crate::playwright::CDP_IMAGE_KEY.into(),

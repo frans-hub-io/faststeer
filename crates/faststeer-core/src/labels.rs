@@ -9,8 +9,8 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use crate::ids::{ClientRef, SessionId, TeamName, is_sha256_hex};
 use crate::limits;
 use crate::model::{
-    BrowserName, END_MESSAGE_MAX_BYTES, EndReason, Owner, SessionKind, SessionSpec, Ttl,
-    truncate_utf8,
+    BrowserName, END_MESSAGE_MAX_BYTES, EndReason, OWNER_SUBJECT_MAX_BYTES, Owner, SessionKind,
+    SessionSpec, Ttl, truncate_utf8,
 };
 
 /// Prefix of every FastSteer label and annotation.
@@ -63,6 +63,8 @@ pub mod annotation {
     pub const OWNER: &str = "faststeer.franshub.io/owner";
     /// Owner principal kind.
     pub const OWNER_KIND: &str = "faststeer.franshub.io/owner-kind";
+    /// The owner's stable subject ([`crate::model::Owner::subject`]).
+    pub const OWNER_SUBJECT: &str = "faststeer.franshub.io/owner-subject";
     /// SHA-256 of the session token.
     pub const TOKEN_SHA256: &str = "faststeer.franshub.io/token-sha256";
     /// Replica pod name that created the session.
@@ -209,6 +211,9 @@ pub fn encode_session(
     };
     put(annotation::OWNER, spec.owner.name.clone());
     put(annotation::OWNER_KIND, spec.owner.kind.clone());
+    if let Some(sub) = &spec.owner.subject {
+        put(annotation::OWNER_SUBJECT, sub.clone());
+    }
     if let Some(h) = &spec.token_sha256 {
         put(annotation::TOKEN_SHA256, h.clone());
     }
@@ -394,6 +399,12 @@ pub fn decode_session(
                 .ok_or(MetadataError::Missing(annotation::OWNER))?
                 .clone(),
             kind: a(annotation::OWNER_KIND).cloned().unwrap_or_default(),
+            subject: match a(annotation::OWNER_SUBJECT) {
+                Some(v) if v.is_empty() || v.len() > OWNER_SUBJECT_MAX_BYTES => {
+                    return Err(MetadataError::Invalid(annotation::OWNER_SUBJECT));
+                }
+                v => v.cloned(),
+            },
         },
         token_sha256: token,
         created_by: a(annotation::CREATED_BY).cloned(),
@@ -440,6 +451,7 @@ mod tests {
             owner: Owner {
                 name: "alice@example.com".into(),
                 kind: "user".into(),
+                subject: Some("user:alice@example.com".into()),
             },
             image: ResolvedImage {
                 key: "cdp-chromium".into(),
@@ -583,6 +595,12 @@ mod tests {
                 annotation::MAX_TTL_SECONDS,
                 "-1",
                 MetadataError::Invalid(annotation::MAX_TTL_SECONDS),
+            ),
+            (
+                false,
+                annotation::OWNER_SUBJECT,
+                "",
+                MetadataError::Invalid(annotation::OWNER_SUBJECT),
             ),
             (
                 false,
