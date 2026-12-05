@@ -1,13 +1,22 @@
-//! Gated integration test against a real cluster (kind in CI): create -> ready -> end, the team
-//! limit, and a start failure. Runs only with `FASTSTEER_TEST_KUBECONFIG` (path to a kubeconfig);
-//! `FASTSTEER_TEST_NAMESPACE` picks the namespace (default `default`). A stand-in HTTP server
-//! (`agnhost netexec` on port 3000) replaces the Playwright server so no browser image is needed.
+//! Gated integration tests against a real cluster (kind in CI): create -> ready -> end, the team
+//! limit, a start failure; attach/detach with idle reaping; a CDP session on the pinned
+//! `chromedp/headless-shell`; optionally the egress probe. Run only with
+//! `FASTSTEER_TEST_KUBECONFIG` (path to a kubeconfig); `FASTSTEER_TEST_NAMESPACE` picks the
+//! namespace (default `default`). A stand-in HTTP server (`agnhost netexec` on port 3000)
+//! replaces the Playwright server so no Playwright image is needed.
+//!
+//! - `FASTSTEER_TEST_POD_NETWORK=1`: the test process can reach pod IPs (for example a route to
+//!   the kind pod CIDR), so CDP readiness is checked through the pod address as in the broker;
+//!   otherwise `/json/version` is read through the API server's pod proxy.
+//! - `FASTSTEER_TEST_BROKER_IMAGE`: the broker image (loaded into the cluster) for the egress
+//!   probe test; without it that test is skipped.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use faststeer_core::config::TeamSettings;
-use faststeer_core::testing::fixtures::playwright_spec;
+use faststeer_core::config::{EgressCheckConfig, EgressVerify, TeamSettings};
+use faststeer_core::labels::annotation;
+use faststeer_core::testing::fixtures::{cdp_spec, playwright_spec};
 use faststeer_core::{
     Config, CreateOutcome, EndReason, ReplicaId, SessionBackend, SessionEvent, SessionId,
     SessionSpec, SessionState,
@@ -22,6 +31,8 @@ use tokio_util::sync::CancellationToken;
 
 const AGNHOST: &str = "registry.k8s.io/e2e-test-images/agnhost:2.53";
 const MISSING_IMAGE: &str = "registry.invalid/faststeer/missing:1";
+/// The CDP image pin of `21-stack.md` (two-week rule).
+const HEADLESS_SHELL: &str = "docker.io/chromedp/headless-shell:158.0.8127.37@sha256:8c574e39f0db5c1d9efe7c472c6e0fcfc1d91ac0be70eb1dead0f2d52cf104cc";
 
 fn cluster_env() -> Option<(String, String)> {
     let path = std::env::var("FASTSTEER_TEST_KUBECONFIG")
@@ -54,6 +65,86 @@ fn spec(image: &str) -> SessionSpec {
     s
 }
 
+fn test_config(ns: &str, instance: &str, max_sessions: u32) -> Config {
+    Config {
+        sessions: faststeer_core::config::SessionsConfig {
+            namespace: ns.to_string(),
+            instance: instance.to_string(),
+            service_account_name: "default".into(),
+            ..Default::default()
+        },
+        teams: vec![TeamSettings {
+            name: Some("it".into()),
+            max_sessions: Some(max_sessions),
+            ..Default::default()
+        }],
+        egress: EgressCheckConfig {
+            verify: EgressVerify::Off,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// Replaces the Playwright server of Playwright pods by `agnhost netexec` on port 3000; CDP pods
+/// stay as built.
+fn agnhost_hook() -> faststeer_k8s::PodHook {
+    Arc::new(|pod: &mut Pod| {
+        let spec = pod.spec.as_mut().expect("pod spec");
+        let playwright = spec.containers.iter().any(|c| {
+            c.ports
+                .iter()
+                .flatten()
+                .any(|p| p.name.as_deref() == Some(faststeer_k8s::PLAYWRIGHT_PORT_NAME))
+        });
+        if !playwright {
+            return;
+        }
+        spec.init_containers = None;
+        for c in &mut spec.containers {
+            if c.name == BROWSER_CONTAINER {
+                c.command = None;
+                c.args = Some(vec!["netexec".into(), "--http-port=3000".into()]);
+            }
+        }
+    })
+}
+
+async fn cleanup(client: Client, ns: &str, instance: &str) {
+    let selector = format!("faststeer.franshub.io/instance={instance}");
+    let lp = ListParams::default().labels(&selector);
+    let dp = DeleteParams {
+        grace_period_seconds: Some(0),
+        ..Default::default()
+    };
+    let _ = Api::<Pod>::namespaced(client.clone(), ns)
+        .delete_collection(&dp, &lp)
+        .await;
+    let _ = Api::<Lease>::namespaced(client, ns)
+        .delete_collection(&dp, &lp)
+        .await;
+}
+
+async fn run_gated<F, Fut>(name: &str, f: F)
+where
+    F: FnOnce(Client, String, String) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let Some((path, ns)) = cluster_env() else {
+        eprintln!(
+            "skipped {name}: set FASTSTEER_TEST_KUBECONFIG to a kubeconfig (and optionally FASTSTEER_TEST_NAMESPACE) to run the cluster tests"
+        );
+        return;
+    };
+    let client = client(&path).await;
+    let instance = format!("fs-it-{}", &SessionId::generate().as_str()[..8]);
+    let run = tokio::spawn(f(client.clone(), ns.clone(), instance.clone())).await;
+    cleanup(client, &ns, &instance).await;
+    if let Err(e) = run {
+        std::panic::resume_unwind(e.into_panic());
+    }
+}
+
 async fn wait_for_end(
     events: &mut tokio::sync::broadcast::Receiver<SessionEvent>,
     id: &SessionId,
@@ -73,30 +164,8 @@ async fn wait_for_end(
 }
 
 async fn scenario(client: Client, ns: String, instance: String) {
-    let cfg = Config {
-        sessions: faststeer_core::config::SessionsConfig {
-            namespace: ns.clone(),
-            instance,
-            service_account_name: "default".into(),
-            ..Default::default()
-        },
-        teams: vec![TeamSettings {
-            name: Some("it".into()),
-            max_sessions: Some(1),
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
-    let hook: faststeer_k8s::PodHook = Arc::new(|pod: &mut Pod| {
-        let spec = pod.spec.as_mut().expect("pod spec");
-        spec.init_containers = None;
-        for c in &mut spec.containers {
-            if c.name == BROWSER_CONTAINER {
-                c.command = None;
-                c.args = Some(vec!["netexec".into(), "--http-port=3000".into()]);
-            }
-        }
-    });
+    let cfg = test_config(&ns, &instance, 1);
+    let hook = agnhost_hook();
     let shutdown = CancellationToken::new();
     let b = KubeBackend::start_with(
         client.clone(),
@@ -108,6 +177,7 @@ async fn scenario(client: Client, ns: String, instance: String) {
         shutdown.clone(),
         StartOptions {
             pod_hook: Some(hook),
+            broker_namespace: Some(ns.clone()),
             ..Default::default()
         },
     )
@@ -197,28 +267,201 @@ async fn scenario(client: Client, ns: String, instance: String) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_ready_end_on_a_cluster() {
-    let Some((path, ns)) = cluster_env() else {
+    run_gated("create_ready_end_on_a_cluster", scenario).await;
+}
+
+async fn start(
+    client: &Client,
+    ns: &str,
+    instance: &str,
+    max: u32,
+    broker_image: Option<String>,
+    verify: EgressVerify,
+) -> (Arc<KubeBackend>, CancellationToken) {
+    let mut cfg = test_config(ns, instance, max);
+    cfg.egress.verify = verify;
+    let shutdown = CancellationToken::new();
+    let b = KubeBackend::start_with(
+        client.clone(),
+        Arc::new(cfg),
+        ReplicaId {
+            pod_name: "faststeer-it2".into(),
+            pod_uid: String::new(),
+        },
+        shutdown.clone(),
+        StartOptions {
+            pod_hook: Some(agnhost_hook()),
+            broker_namespace: Some(ns.to_string()),
+            broker_image,
+            verify_cdp: std::env::var("FASTSTEER_TEST_POD_NETWORK").is_ok_and(|v| v == "1"),
+            reaper_interval: Some(Duration::from_secs(3)),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start");
+    assert!(
+        b.wait_synced(Duration::from_secs(30)).await,
+        "the watch cache did not sync within 30 seconds"
+    );
+    (b, shutdown)
+}
+
+fn annotations(p: &Pod) -> std::collections::BTreeMap<String, String> {
+    p.metadata.annotations.clone().unwrap_or_default()
+}
+
+async fn attach_idle_and_cdp(client: Client, ns: String, instance: String) {
+    let (b, shutdown) = start(&client, &ns, &instance, 2, None, EgressVerify::Off).await;
+    let pods: Api<Pod> = Api::namespaced(client.clone(), &ns);
+    let leases: Api<Lease> = Api::namespaced(client.clone(), &ns);
+    let mut events = b.subscribe();
+
+    let replica = leases
+        .get("fs-replica-faststeer-it2")
+        .await
+        .expect("the replica lease exists after start");
+    assert_eq!(
+        replica.spec.and_then(|s| s.holder_identity).as_deref(),
+        Some("faststeer-it2")
+    );
+
+    // An explicit session with an 8 s idle TTL: kept while attached, reaped once detached.
+    let mut s = spec(AGNHOST);
+    s.implicit = false;
+    s.ttl.idle = Duration::from_secs(8);
+    s.holder.pod_name = "faststeer-it2".into();
+    let CreateOutcome::Created(_) = b.create(&s).await.expect("create") else {
+        panic!("no slot");
+    };
+    b.wait_ready(&s.id, Duration::from_secs(180))
+        .await
+        .expect("the session did not become ready");
+    b.attach(&s.id).await.expect("attach");
+    let p = pods.get(&s.id.pod_name()).await.expect("pod");
+    assert_eq!(
+        annotations(&p)
+            .get(annotation::ATTACHMENTS)
+            .map(String::as_str),
+        Some(r#"{"faststeer-it2":1}"#)
+    );
+    assert!(!annotations(&p).contains_key(annotation::IDLE_SINCE));
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    assert!(
+        b.get(&s.id).is_some_and(|r| r.end_reason.is_none()),
+        "an attached session is not idle"
+    );
+    b.detach(&s.id).await.expect("detach");
+    let p = pods.get(&s.id.pod_name()).await.expect("pod");
+    assert_eq!(
+        annotations(&p)
+            .get(annotation::ATTACHMENTS)
+            .map(String::as_str),
+        Some("{}")
+    );
+    assert!(annotations(&p).contains_key(annotation::IDLE_SINCE));
+    let ended = wait_for_end(&mut events, &s.id).await;
+    assert_eq!(ended.end_reason, Some(EndReason::IdleTimeout));
+    assert_eq!(
+        ended.end_message.as_deref(),
+        Some("no client was attached for 8 seconds (idle TTL)")
+    );
+
+    // A CDP session on the pinned headless shell.
+    let mut c = cdp_spec("it", "alice@example.com");
+    c.image.image = HEADLESS_SHELL.into();
+    c.image.version = "158".into();
+    c.holder.pod_name = "faststeer-it2".into();
+    let CreateOutcome::Created(_) = b.create(&c).await.expect("create cdp") else {
+        panic!("no slot for the CDP session");
+    };
+    let ready = b
+        .wait_ready(&c.id, Duration::from_secs(240))
+        .await
+        .expect("the CDP session did not become ready");
+    assert_eq!(ready.spec.image.port, 9222);
+    let live = pods.get(&c.id.pod_name()).await.expect("cdp pod");
+    let browser = &live.spec.as_ref().expect("spec").containers[0];
+    assert_eq!(
+        browser
+            .readiness_probe
+            .as_ref()
+            .and_then(|p| p.http_get.as_ref())
+            .and_then(|h| h.path.as_deref()),
+        Some(faststeer_k8s::CDP_VERSION_PATH)
+    );
+    let path = format!(
+        "/api/v1/namespaces/{ns}/pods/{}:9222/proxy/json/version",
+        c.id.pod_name()
+    );
+    let body = client
+        .request_text(http::Request::get(path).body(Vec::new()).expect("request"))
+        .await
+        .expect("/json/version through the API server proxy");
+    assert!(body.contains("webSocketDebuggerUrl"), "{body}");
+    b.attach(&c.id).await.expect("attach cdp");
+    b.detach(&c.id).await.expect("detach cdp");
+    b.end(&c.id, EndReason::EndedByUser, None)
+        .await
+        .expect("end cdp");
+    let ended = wait_for_end(&mut events, &c.id).await;
+    assert_eq!(ended.end_reason, Some(EndReason::EndedByUser));
+    let slots = leases
+        .list(&ListParams::default().labels(&format!(
+            "faststeer.franshub.io/instance={instance},faststeer.franshub.io/slot=true"
+        )))
+        .await
+        .expect("list slots");
+    assert!(slots.items.is_empty(), "every slot is released");
+    shutdown.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_idle_and_cdp_on_a_cluster() {
+    run_gated("attach_idle_and_cdp_on_a_cluster", attach_idle_and_cdp).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn egress_probe_on_a_cluster() {
+    let Some(image) = std::env::var("FASTSTEER_TEST_BROKER_IMAGE")
+        .ok()
+        .filter(|s| !s.is_empty())
+    else {
         eprintln!(
-            "skipped: set FASTSTEER_TEST_KUBECONFIG to a kubeconfig (and optionally FASTSTEER_TEST_NAMESPACE) to run the cluster test"
+            "skipped egress_probe_on_a_cluster: set FASTSTEER_TEST_BROKER_IMAGE to the broker image loaded into the cluster"
         );
         return;
     };
-    let client = client(&path).await;
-    let instance = format!("fs-it-{}", &SessionId::generate().as_str()[..8]);
-    let run = tokio::spawn(scenario(client.clone(), ns.clone(), instance.clone())).await;
-    let selector = format!("faststeer.franshub.io/instance={instance}");
-    let lp = ListParams::default().labels(&selector);
-    let dp = DeleteParams {
-        grace_period_seconds: Some(0),
-        ..Default::default()
-    };
-    let _ = Api::<Pod>::namespaced(client.clone(), &ns)
-        .delete_collection(&dp, &lp)
-        .await;
-    let _ = Api::<Lease>::namespaced(client, &ns)
-        .delete_collection(&dp, &lp)
-        .await;
-    if let Err(e) = run {
-        std::panic::resume_unwind(e.into_panic());
-    }
+    run_gated(
+        "egress_probe_on_a_cluster",
+        move |client, ns, instance| async move {
+            let (b, shutdown) =
+                start(&client, &ns, &instance, 1, Some(image), EgressVerify::Warn).await;
+            let status = tokio::time::timeout(Duration::from_secs(240), async {
+                loop {
+                    let e = b.status().egress;
+                    if !matches!(e, faststeer_core::EgressStatus::Unknown) {
+                        return e;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            })
+            .await
+            .expect("the egress probe gave no definitive result within 240 seconds");
+            eprintln!("egress probe: {status:?}");
+            match std::env::var("FASTSTEER_TEST_EGRESS_EXPECT").as_deref() {
+                Ok("enforced") => assert!(matches!(
+                    status,
+                    faststeer_core::EgressStatus::Enforced { .. }
+                )),
+                Ok("not_enforced") => assert!(matches!(
+                    status,
+                    faststeer_core::EgressStatus::NotEnforced { .. }
+                )),
+                _ => {}
+            }
+            shutdown.cancel();
+        },
+    )
+    .await;
 }

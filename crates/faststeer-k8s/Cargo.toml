@@ -22,14 +22,19 @@ futures.workspace = true
 k8s-openapi.workspace = true
 kube.workspace = true
 metrics.workspace = true
+rand.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "net", "io-util"] }
 tokio-util.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+http.workspace = true
 faststeer-core = { workspace = true, features = ["testing"] }
 rustls.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "test-util"] }
