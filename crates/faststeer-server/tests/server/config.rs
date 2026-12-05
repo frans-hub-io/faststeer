@@ -1,0 +1,260 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Command;
+
+use faststeer_core::ids::SessionId;
+use faststeer_server::cli::check_config;
+
+use crate::common::*;
+
+struct Files {
+    dir: PathBuf,
+}
+
+impl Files {
+    fn new(config: &str, access: &str, tokens: Option<&str>) -> Self {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("check-config-{}", SessionId::generate()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.yaml"), config).unwrap();
+        std::fs::write(dir.join("access.yaml"), access).unwrap();
+        if let Some(t) = tokens {
+            std::fs::write(dir.join("tokens"), t).unwrap();
+        }
+        Self { dir }
+    }
+
+    fn valid() -> Self {
+        Self::new(&config_yaml(), "bindings: []\n", Some(&tokens_file()))
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.dir.join(name).to_string_lossy().into_owned()
+    }
+
+    fn env(&self) -> HashMap<String, String> {
+        HashMap::from([
+            ("FASTSTEER_CONFIG".to_string(), self.path("config.yaml")),
+            (
+                "FASTSTEER_ACCESS_FILE".to_string(),
+                self.path("access.yaml"),
+            ),
+            (
+                "FASTSTEER_STATIC_TOKENS_FILE".to_string(),
+                self.path("tokens"),
+            ),
+        ])
+    }
+
+    fn check(&self) -> Result<String, String> {
+        let env = self.env();
+        check_config(|k| env.get(k).cloned())
+    }
+
+    fn check_with(&self, k: &str, v: &str) -> Result<String, String> {
+        let mut env = self.env();
+        env.insert(k.into(), v.into());
+        check_config(|k| env.get(k).cloned())
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn with_config(yaml: &str) -> Files {
+    Files::new(yaml, "bindings: []\n", Some(&tokens_file()))
+}
+
+#[test]
+fn valid_configuration_is_summarised() {
+    let f = Files::valid();
+    let out = f.check().unwrap();
+    assert_eq!(
+        out,
+        format!(
+            "{}: the configuration is valid\n  teams: web\n  Playwright versions: 1.65\n  static tokens: 3\n  platform store: memory\n",
+            f.path("config.yaml")
+        )
+    );
+}
+
+#[test]
+fn kube_store_is_noted() {
+    let f = with_config(&config_yaml().replace("store: memory", "store: kube"));
+    let out = f.check().unwrap();
+    assert!(
+        out.contains(
+            "platform store: kube\nnote: platform.store: kube is not wired in this build yet"
+        ),
+        "{out}"
+    );
+    let f = with_config(&config_yaml().replace("store: memory", "store: postgres"));
+    assert_eq!(
+        f.check().unwrap_err(),
+        "platform.store: postgres is not available in this build yet; use memory"
+    );
+}
+
+#[test]
+fn config_errors_name_the_file_and_the_yaml_path() {
+    let yaml = config_yaml().replace(
+        "    userLabels: [pipeline]\n",
+        "    userLabels: [pipeline]\n    egress:\n      allow:\n        - cidr: 198.51.100.0/33\n",
+    );
+    let f = with_config(&yaml);
+    assert_eq!(
+        f.check().unwrap_err(),
+        format!(
+            "{}: teams[0].egress.allow[0].cidr: invalid CIDR",
+            f.path("config.yaml")
+        )
+    );
+
+    let f = with_config(&config_yaml().replace("maxSessions: 2", "maxSessions: lots"));
+    let e = f.check().unwrap_err();
+    assert!(
+        e.starts_with(&format!(
+            "{}: teams[0].maxSessions: invalid type",
+            f.path("config.yaml")
+        )),
+        "{e}"
+    );
+
+    let f = with_config(
+        &config_yaml().replace("  listen: 127.0.0.1:18080\n", "  lisen: 127.0.0.1:18080\n"),
+    );
+    let e = f.check().unwrap_err();
+    assert!(e.contains("server: unknown field `lisen`"), "{e}");
+
+    let f = with_config(&config_yaml().replace("  publicUrl: https://faststeer.example.com\n", ""));
+    let e = f.check().unwrap_err();
+    assert_eq!(
+        e,
+        format!(
+            "{}: server.publicUrl: required, such as https://faststeer.example.com",
+            f.path("config.yaml")
+        )
+    );
+}
+
+#[test]
+fn environment_errors_name_the_variable() {
+    let f = Files::valid();
+    assert_eq!(
+        f.check_with("FASTSTEER_LISTEN", "everywhere").unwrap_err(),
+        "FASTSTEER_LISTEN: must be an address and port, such as 0.0.0.0:8080"
+    );
+}
+
+#[test]
+fn missing_configuration_file_is_named() {
+    let f = Files::valid();
+    let missing = f.path("missing.yaml");
+    let e = f.check_with("FASTSTEER_CONFIG", &missing).unwrap_err();
+    assert!(
+        e.starts_with(&format!("{missing}: cannot open the configuration file")),
+        "{e}"
+    );
+}
+
+#[test]
+fn token_and_access_errors_name_the_entry() {
+    let f = Files::new(
+        &config_yaml(),
+        "bindings: []\n",
+        Some("ci:wizard:ci-secret-token-0123456789\n"),
+    );
+    assert_eq!(
+        f.check().unwrap_err(),
+        format!(
+            "platform.staticTokensFile: {}: line 1 (ci): unknown role `wizard`",
+            f.path("tokens")
+        )
+    );
+
+    let f = Files::new(&config_yaml(), "bindings: []\n", None);
+    assert_eq!(
+        f.check().unwrap_err(),
+        format!(
+            "platform.staticTokensFile: {} does not exist; mount the static tokens Secret there or set FASTSTEER_STATIC_TOKENS_FILE",
+            f.path("tokens")
+        )
+    );
+
+    let f = Files::new(
+        &config_yaml(),
+        "bindings:\n  - subject: group:qa\n    role: wizard\n    scopes: [web]\n",
+        Some(&tokens_file()),
+    );
+    let e = f.check().unwrap_err();
+    assert_eq!(
+        e,
+        format!(
+            "platform.accessFile: access file {}: bindings[0] (group:qa): unknown role `wizard`",
+            f.path("access.yaml")
+        )
+    );
+}
+
+fn faststeer(args: &[&str], env: &HashMap<String, String>) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_faststeer"))
+        .args(args)
+        .env_clear()
+        .envs(env)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn check_config_exit_codes() {
+    let f = Files::valid();
+    let out = faststeer(&["check-config"], &f.env());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("the configuration is valid"));
+
+    let bad = with_config(&config_yaml().replace("maxSessions: 2", "maxSessions: 0"));
+    let out = faststeer(&["check-config"], &bad.env());
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.starts_with(&format!(
+            "faststeer: {}: teams[0].maxSessions",
+            bad.path("config.yaml")
+        )),
+        "{err}"
+    );
+    assert!(out.stdout.is_empty());
+
+    let out = faststeer(&["no-such-command"], &f.env());
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn serve_without_downward_api_env_exits_1() {
+    let f = Files::valid();
+    let out = faststeer(&["serve"], &f.env());
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.starts_with("faststeer: POD_NAME: required by serve"),
+        "{err}"
+    );
+}
+
+#[test]
+fn openapi_command_prints_the_document() {
+    let out = faststeer(&["openapi"], &HashMap::new());
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        faststeer_server::openapi::json()
+    );
+}

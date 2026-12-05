@@ -1,0 +1,189 @@
+//! The `faststeer` command line: `serve` (default), `check-config`, `openapi`.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use clap::{Parser, Subcommand};
+use faststeer_core::config::{LogFormat, ReplicaEnv};
+use faststeer_core::metrics as m;
+use franshub_observe::{LONG_DURATION_BUCKETS, TelemetryConfig};
+
+use crate::audit::{AuditOut, LineAudit};
+use crate::{app, openapi, setup};
+
+/// Kubernetes-native browser session broker for Playwright tests and AI agents.
+#[derive(Debug, Parser)]
+#[command(name = "faststeer", version = crate::VERSION)]
+pub struct Cli {
+    /// What to run; `serve` when omitted.
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+/// Subcommands.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Run the broker (reads FASTSTEER_CONFIG and the FASTSTEER_* overrides).
+    Serve,
+    /// Check the configuration, access and static tokens files; exit 1 with the first error.
+    CheckConfig,
+    /// Print the OpenAPI document.
+    Openapi {
+        /// Write it to this file instead of standard output.
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+    },
+}
+
+/// Exit code of an invalid configuration or a failed start.
+pub const EXIT_INVALID: u8 = 1;
+
+fn env(k: &str) -> Option<String> {
+    std::env::var(k).ok()
+}
+
+/// Runs the command line.
+pub fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match cli.command.unwrap_or(Command::Serve) {
+        Command::Serve => serve(),
+        Command::CheckConfig => match check_config(env) {
+            Ok(summary) => {
+                print!("{summary}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("faststeer: {e}");
+                ExitCode::from(EXIT_INVALID)
+            }
+        },
+        Command::Openapi { out } => {
+            let doc = openapi::json();
+            match out {
+                None => {
+                    print!("{doc}");
+                    ExitCode::SUCCESS
+                }
+                Some(p) => match std::fs::write(&p, doc) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("faststeer: writing {}: {e}", p.display());
+                        ExitCode::from(EXIT_INVALID)
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// `check-config`: the summary on success, the first error otherwise.
+pub fn check_config(lookup: impl Fn(&str) -> Option<String>) -> Result<String, String> {
+    let loaded = setup::load(lookup).map_err(|e| e.to_string())?;
+    let file = loaded.config_file.clone();
+    let teams: Vec<String> = loaded
+        .cfg
+        .team_names()
+        .iter()
+        .map(|t| t.as_str().to_string())
+        .collect();
+    let versions: Vec<String> = loaded
+        .cfg
+        .image_map()
+        .supported_minors()
+        .iter()
+        .map(|v| v.to_string())
+        .collect();
+    let tokens = loaded.static_tokens.len();
+    let store = format!("{:?}", loaded.cfg.platform.store).to_lowercase();
+    let (built, _) = setup::platform(loaded, Arc::new(LineAudit::new(AuditOut::Off)))
+        .map_err(|e| e.to_string())?;
+    let list = |v: &[String]| {
+        if v.is_empty() {
+            "none".to_string()
+        } else {
+            v.join(", ")
+        }
+    };
+    let mut out = format!(
+        "{file}: the configuration is valid\n  teams: {}\n  Playwright versions: {}\n  static tokens: {tokens}\n  platform store: {store}\n",
+        list(&teams),
+        list(&versions),
+    );
+    for n in built.notes {
+        out.push_str(&format!("note: {n}\n"));
+    }
+    Ok(out)
+}
+
+fn serve() -> ExitCode {
+    let loaded = match setup::load(env) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("faststeer: {e}");
+            return ExitCode::from(EXIT_INVALID);
+        }
+    };
+    let replica = match ReplicaEnv::from_lookup(env) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("faststeer: {e}");
+            return ExitCode::from(EXIT_INVALID);
+        }
+    };
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("faststeer: starting the runtime: {e}");
+            return ExitCode::from(EXIT_INVALID);
+        }
+    };
+    match rt.block_on(run(loaded, replica)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("faststeer: {e:#}");
+            ExitCode::from(EXIT_INVALID)
+        }
+    }
+}
+
+async fn run(loaded: setup::Loaded, replica: ReplicaEnv) -> anyhow::Result<()> {
+    let format = match loaded.cfg.server.log_format {
+        LogFormat::Json => franshub_observe::LogFormat::Json,
+        LogFormat::Text => franshub_observe::LogFormat::Text,
+    };
+    let mut tc = TelemetryConfig::new("faststeer", format);
+    tc.build_info = Some((m::BUILD_INFO.to_string(), crate::VERSION.to_string()));
+    tc.histogram_buckets = m::LONG_DURATION_HISTOGRAMS
+        .iter()
+        .map(|n| (n.to_string(), LONG_DURATION_BUCKETS.to_vec()))
+        .collect();
+    let telemetry = franshub_observe::init(tc)?;
+    let out = if loaded.cfg.audit.stdout {
+        AuditOut::Stdout
+    } else {
+        AuditOut::Off
+    };
+    let (built, cfg) = setup::platform(loaded, Arc::new(LineAudit::new(out)))?;
+    for n in &built.notes {
+        tracing::warn!("{n}");
+    }
+    tracing::warn!(
+        "this build has no Kubernetes backend and no Playwright proxy yet: sessions are simulated in memory and connections are refused"
+    );
+    let wiring = app::placeholder_wiring(replica.replica);
+    let metrics = franshub_observe::metrics_router(telemetry.prometheus.clone());
+    let result = app::serve(
+        cfg,
+        built.platform,
+        wiring,
+        Some(metrics),
+        franshub_http::shutdown_signal(),
+    )
+    .await;
+    telemetry.shutdown();
+    result
+}
