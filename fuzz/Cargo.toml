@@ -1,0 +1,51 @@
+[package]
+name = "faststeer-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+faststeer-core = { path = "../crates/faststeer-core" }
+faststeer-proxy = { path = "../crates/faststeer-proxy" }
+http = "1"
+serde_json = { version = "1", features = ["raw_value", "preserve_order"] }
+url = "2"
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "cdp_inspect"
+path = "fuzz_targets/cdp_inspect.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "user_agent"
+path = "fuzz_targets/user_agent.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "launch_options"
+path = "fuzz_targets/launch_options.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_rewrite"
+path = "fuzz_targets/json_rewrite.rs"
+test = false
+doc = false
+bench = false

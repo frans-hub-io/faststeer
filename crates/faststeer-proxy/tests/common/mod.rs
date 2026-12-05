@@ -1,5 +1,7 @@
 #![allow(dead_code, missing_docs)]
 
+pub mod cdp;
+
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,6 +22,8 @@ pub enum Ev {
     Open,
     Close(ConnStats, CloseCause),
     Rejected(u16),
+    Blocked(String, String),
+    Nav(String, &'static str),
 }
 
 pub struct Recorder(pub mpsc::UnboundedSender<Ev>);
@@ -31,8 +35,12 @@ impl ProxyHooks for Recorder {
     fn on_close(&self, _: &ConnInfo, stats: ConnStats, cause: CloseCause) {
         let _ = self.0.send(Ev::Close(stats, cause));
     }
-    fn on_blocked(&self, _: &ConnInfo, _: &str, _: &str) {}
-    fn on_navigation(&self, _: &ConnInfo, _: &url::Url, _: &'static str) {}
+    fn on_blocked(&self, _: &ConnInfo, method: &str, reason: &str) {
+        let _ = self.0.send(Ev::Blocked(method.into(), reason.into()));
+    }
+    fn on_navigation(&self, _: &ConnInfo, url: &url::Url, via: &'static str) {
+        let _ = self.0.send(Ev::Nav(url.to_string(), via));
+    }
     fn on_upstream_rejected(&self, _: &ConnInfo, status: u16) {
         let _ = self.0.send(Ev::Rejected(status));
     }
