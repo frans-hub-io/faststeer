@@ -612,6 +612,9 @@ impl Scheduler {
                     Ok(o) => o,
                     Err(e) => {
                         self.end_queued(&mut t, EndReason::Unknown, queue_result::CANCELLED);
+                        if self.egress_refused() {
+                            return Err(egress_refusal());
+                        }
                         return Err(ErrorReply::from(e));
                     }
                 }
@@ -660,6 +663,15 @@ impl Scheduler {
         }
     }
 
+    /// `egress.verify: required` and the last probe found reachable targets.
+    fn egress_refused(&self) -> bool {
+        self.egress == EgressVerify::Required
+            && matches!(
+                self.backend.status().egress,
+                EgressStatus::NotEnforced { .. }
+            )
+    }
+
     /// Checks the limits, waits for a slot, creates the session and waits until it is Ready.
     /// Once the pod exists, `guard` ends it if the caller goes away.
     pub async fn admit(
@@ -674,12 +686,7 @@ impl Scheduler {
         {
             return Err(rate_limited(&self.limits, secs));
         }
-        if self.egress == EgressVerify::Required
-            && matches!(
-                self.backend.status().egress,
-                EgressStatus::NotEnforced { .. }
-            )
-        {
+        if self.egress_refused() {
             return Err(egress_refusal());
         }
         let per_user = a.team.max_sessions_per_user;

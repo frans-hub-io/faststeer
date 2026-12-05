@@ -155,16 +155,13 @@ pub fn platform(
         oidc,
         ..
     } = loaded;
-    let mut notes = Vec::new();
+    let notes = Vec::new();
     match cfg.platform.store {
-        StoreKind::Memory => {}
-        StoreKind::Kube if !stores.shared => notes.push(
-            "platform.store: kube is not wired in this build yet; managed tokens and sign-ins are kept in memory, lost on restart and not shared between replicas".into(),
-        ),
-        StoreKind::Kube => {}
+        StoreKind::Memory | StoreKind::Kube => {}
         StoreKind::Postgres => {
             return Err(SetupError(
-                "platform.store: postgres is not available in this build yet; use kube or memory".into(),
+                "platform.store: postgres is not available in this build yet; use kube or memory"
+                    .into(),
             ));
         }
     }

@@ -82,11 +82,11 @@ fn valid_configuration_is_summarised() {
 }
 
 #[test]
-fn kube_store_is_noted() {
+fn kube_store_is_accepted_and_postgres_refused() {
     let f = with_config(&config_yaml().replace("store: memory", "store: kube"));
     let out = f.check().unwrap();
     assert!(
-        out.contains("platform store: kube\n  OIDC: off\nnote: platform.store: kube is not wired in this build yet"),
+        out.ends_with("platform store: kube\n  OIDC: off\n"),
         "{out}"
     );
     let f = with_config(&config_yaml().replace("store: memory", "store: postgres"));
@@ -278,4 +278,27 @@ fn openapi_command_prints_the_document() {
         String::from_utf8_lossy(&out.stdout),
         faststeer_server::openapi::json()
     );
+}
+
+#[test]
+fn probe_egress_runs_the_probe_and_exits_with_its_code() {
+    let out = faststeer(&["probe-egress"], &HashMap::new());
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("at least one --target"));
+    let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let open_addr = open.local_addr().unwrap().to_string();
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_addr = closed.local_addr().unwrap().to_string();
+    drop(closed);
+    let out = faststeer(
+        &["probe-egress", "--target", &closed_addr, "--timeout", "1"],
+        &HashMap::new(),
+    );
+    assert_eq!(out.status.code(), Some(0), "nothing reachable: enforced");
+    let out = faststeer(
+        &["probe-egress", "--target", &open_addr, "--timeout", "1"],
+        &HashMap::new(),
+    );
+    assert_eq!(out.status.code(), Some(3), "reachable: not enforced");
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&open_addr));
 }

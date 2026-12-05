@@ -1,8 +1,7 @@
 //! The seam to the platform stores: managed API tokens (`franshub_auth::TokenStore`) and OIDC
 //! sign-in sessions (`franshub_oidc::SessionStore`). `platform.store: memory` uses the platform's
 //! in-memory stores (one replica); `kube` uses agent K's `KubeSecretStore`, which implements both
-//! traits and [`StoreMaintenance`]. Until K's store is merged, `serve` passes [`Stores::memory`]
-//! for `kube` too and says so in the log.
+//! traits; [`StoreMaintenance`] is implemented for it here.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,8 +33,6 @@ pub struct Stores {
     pub sessions: Arc<dyn SessionStore>,
     /// Purged every [`PURGE_EVERY`] when set.
     pub maintenance: Option<Arc<dyn StoreMaintenance>>,
-    /// Shared by every replica (managed tokens and sign-ins work across replicas).
-    pub shared: bool,
 }
 
 impl Stores {
@@ -45,7 +42,6 @@ impl Stores {
             tokens: Arc::new(MemoryTokenStore::default()),
             sessions: Arc::new(MemorySessionStore::new(MEMORY_SESSIONS, MEMORY_SESSIONS)),
             maintenance: None,
-            shared: false,
         }
     }
 
@@ -58,7 +54,6 @@ impl Stores {
             tokens: store.clone(),
             sessions: store.clone(),
             maintenance: Some(store),
-            shared: true,
         }
     }
 
@@ -84,5 +79,12 @@ impl Stores {
                 }
             }
         });
+    }
+}
+
+#[async_trait]
+impl StoreMaintenance for faststeer_k8s::KubeSecretStore {
+    async fn purge(&self) -> anyhow::Result<u64> {
+        faststeer_k8s::KubeSecretStore::purge(self).await
     }
 }

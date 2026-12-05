@@ -273,6 +273,16 @@ impl TestApp {
     }
 
     pub fn with_config(yaml: &str, knobs: FakeKnobs, proxy: Arc<dyn PlaywrightProxy>) -> Self {
+        Self::with_cdp(yaml, knobs, proxy, None)
+    }
+
+    /// With a CDP proxy of the test's choice instead of the fake (`self.cdp` then sees nothing).
+    pub fn with_cdp(
+        yaml: &str,
+        knobs: FakeKnobs,
+        proxy: Arc<dyn PlaywrightProxy>,
+        cdp_proxy: Option<Arc<dyn CdpProxy>>,
+    ) -> Self {
         let cfg = Config::from_yaml_with_env(yaml, |_| None).unwrap();
         let catalog = Arc::new(setup::catalog().unwrap());
         let policy = AccessPolicy::parse(catalog, "bindings: []\n").unwrap();
@@ -304,7 +314,7 @@ impl TestApp {
             Wiring {
                 backend: backend.clone(),
                 proxy,
-                cdp: cdp.clone(),
+                cdp: cdp_proxy.unwrap_or_else(|| cdp.clone()),
                 replica: ReplicaId {
                     pod_name: "faststeer-0".into(),
                     pod_uid: "6f1c1f3e-8a5b-4b6c-9d2e-0a1b2c3d4e5f".into(),

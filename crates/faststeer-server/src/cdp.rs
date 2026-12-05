@@ -551,6 +551,10 @@ mod tests {
         );
         assert_eq!(ok(&g, "json", None), Endpoint::Json(JsonEndpoint::List));
         assert_eq!(
+            ok(&g, "json/version/", None),
+            Endpoint::Json(JsonEndpoint::Version)
+        );
+        assert_eq!(
             ok(&g, "json/list/", None),
             Endpoint::Json(JsonEndpoint::List)
         );

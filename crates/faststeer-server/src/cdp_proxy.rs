@@ -1,7 +1,6 @@
-//! The seam to `faststeer_proxy::cdp` (agent P, `30-interfaces.md` §11): the CDP routes call the
-//! proxy through [`CdpProxy`] so tests can put fakes in its place. The types mirror §11; at the
-//! merge the main session implements [`CdpProxy`] over P's `proxy_ws`, `proxy_json` and
-//! `browser_ready` (see the report of night 2), and [`Unwired`] goes away.
+//! The seam to `faststeer_proxy::cdp` (`30-interfaces.md` §11): the CDP routes call the proxy
+//! through [`CdpProxy`] so tests can put fakes in its place; [`Cdp`] is the real one over
+//! `proxy_ws`, `proxy_json` and `browser_ready`.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -9,45 +8,18 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::body::Body;
-use axum::http::{Request, Response, StatusCode};
-use faststeer_core::config::NavigationAudit;
+use axum::http::{Request, Response};
 use faststeer_core::error::{ErrorCode, ErrorReply};
 use faststeer_core::hooks::{ConnInfo, ProxyHooks};
-use faststeer_core::ids::TargetId;
 use faststeer_core::policy::TeamPolicy;
+pub use faststeer_proxy::cdp::{CdpPolicy, JsonEndpoint, WsPath};
+use url::Url;
 
-use crate::proxy::Stop;
+use crate::proxy::{ProxyLimits, Stop};
 use crate::refusal;
 
-/// Which DevTools WebSocket the client asked for.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum WsPath {
-    /// `/devtools/browser[/{anything}]`; the real browser id comes from the pod.
-    Browser,
-    /// `/devtools/page/{target}`.
-    Page(TargetId),
-}
-
-/// Which DevTools HTTP endpoint the client asked for.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum JsonEndpoint {
-    /// `/json/version`.
-    Version,
-    /// `/json/list` and `/json`.
-    List,
-    /// `/json/protocol`.
-    Protocol,
-    /// `PUT /json/new?<url>`: the raw query (at most 8 KiB); the proxy applies the URL policy.
-    New(String),
-    /// `/json/activate/{target}`.
-    Activate(TargetId),
-    /// `/json/close/{target}`.
-    Close(TargetId),
-}
-
-/// Where and how to proxy one CDP request (P's `CdpTarget` plus the policy inputs P's
-/// `CdpPolicy` is built from). `ws_base` holds the session token when the request used the path
-/// form: it goes into `/json/*` answers only, never into logs (`Debug` masks it).
+/// Where and how to proxy one CDP request. `ws_base` holds the session token when the request
+/// used the path form: it goes into `/json/*` answers only, never into logs (`Debug` masks it).
 #[derive(Clone, PartialEq, Eq)]
 pub struct CdpTarget {
     /// The pod's DevTools address (`<pod ip>:9222`).
@@ -55,14 +27,8 @@ pub struct CdpTarget {
     /// What `ws://<pod>/devtools/<rest>` becomes in `/json/*` answers:
     /// `wss://<public host>/cdp/<id>` plus `/t/<token>` when the request used the path token.
     pub ws_base: String,
-    /// The team allows client proxies (`Target.createBrowserContext{proxyServer}`).
-    pub allow_client_proxy: bool,
-    /// `cdp.navigationAudit`.
-    pub navigation_audit: NavigationAudit,
-    /// `cdp.maxClientMessageBytes`.
-    pub max_client_message_bytes: u64,
-    /// `cdp.maxBrowserMessageBytes`.
-    pub max_browser_message_bytes: u64,
+    /// Filter rules and limits of the session's team.
+    pub policy: Arc<CdpPolicy>,
 }
 
 impl std::fmt::Debug for CdpTarget {
@@ -70,8 +36,8 @@ impl std::fmt::Debug for CdpTarget {
         f.debug_struct("CdpTarget")
             .field("addr", &self.addr)
             .field("ws_base", &"****")
-            .field("allow_client_proxy", &self.allow_client_proxy)
-            .finish_non_exhaustive()
+            .field("policy", &self.policy)
+            .finish()
     }
 }
 
@@ -86,11 +52,22 @@ impl CdpTarget {
         Self {
             addr,
             ws_base,
-            allow_client_proxy: team.allow_client_proxy,
-            navigation_audit: cdp.navigation_audit,
-            max_client_message_bytes: cdp.max_client_message_bytes,
-            max_browser_message_bytes: cdp.max_browser_message_bytes,
+            policy: Arc::new(CdpPolicy::new(cdp, team)),
         }
+    }
+
+    fn to_proxy(&self) -> Result<faststeer_proxy::cdp::CdpTarget, ErrorReply> {
+        let ws_base = Url::parse(&self.ws_base).map_err(|_| {
+            ErrorReply::new(
+                ErrorCode::Unavailable,
+                "server.publicUrl does not give a valid WebSocket base.",
+            )
+        })?;
+        Ok(faststeer_proxy::cdp::CdpTarget {
+            addr: self.addr,
+            ws_base,
+            policy: self.policy.clone(),
+        })
     }
 }
 
@@ -124,45 +101,48 @@ pub trait CdpProxy: Send + Sync + 'static {
     async fn browser_ready(&self, addr: SocketAddr, timeout: Duration) -> Result<(), String>;
 }
 
-/// The stand-in until P's CDP proxy is merged: the browser counts as ready when the pod is,
-/// and proxy calls answer 503.
+/// The real CDP proxy (`faststeer_proxy::cdp`) with its connection limits.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Unwired;
-
-fn unwired() -> Response<Body> {
-    let mut r = refusal::text(&ErrorReply::new(
-        ErrorCode::Unavailable,
-        "The CDP proxy is not part of this FastSteer build.",
-    ));
-    *r.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
-    r
+pub struct Cdp {
+    /// Connect, handshake and close timeouts.
+    pub limits: ProxyLimits,
 }
 
 #[async_trait]
-impl CdpProxy for Unwired {
+impl CdpProxy for Cdp {
     async fn proxy_ws(
         &self,
-        _req: Request<Body>,
-        _target: CdpTarget,
-        _path: WsPath,
-        _conn: ConnInfo,
-        _hooks: Arc<dyn ProxyHooks>,
-        _stop: Stop,
+        req: Request<Body>,
+        target: CdpTarget,
+        path: WsPath,
+        conn: ConnInfo,
+        hooks: Arc<dyn ProxyHooks>,
+        stop: Stop,
     ) -> Response<Body> {
-        unwired()
+        match target.to_proxy() {
+            Ok(t) => {
+                faststeer_proxy::cdp::proxy_ws(req, t, path, conn, hooks, self.limits, stop).await
+            }
+            Err(r) => refusal::text(&r),
+        }
     }
 
     async fn proxy_json(
         &self,
-        _endpoint: JsonEndpoint,
-        _target: &CdpTarget,
-        _conn: &ConnInfo,
-        _hooks: Arc<dyn ProxyHooks>,
+        endpoint: JsonEndpoint,
+        target: &CdpTarget,
+        conn: &ConnInfo,
+        hooks: Arc<dyn ProxyHooks>,
     ) -> Response<Body> {
-        unwired()
+        match target.to_proxy() {
+            Ok(t) => faststeer_proxy::cdp::proxy_json(endpoint, &t, conn, hooks.as_ref()).await,
+            Err(r) => refusal::text(&r),
+        }
     }
 
-    async fn browser_ready(&self, _addr: SocketAddr, _timeout: Duration) -> Result<(), String> {
-        Ok(())
+    async fn browser_ready(&self, addr: SocketAddr, timeout: Duration) -> Result<(), String> {
+        faststeer_proxy::cdp::browser_ready(addr, timeout)
+            .await
+            .map_err(|e| e.to_string())
     }
 }

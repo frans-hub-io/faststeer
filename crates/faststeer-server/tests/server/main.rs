@@ -6,6 +6,7 @@ mod common;
 mod config;
 mod playwright;
 mod queue;
+mod real_cdp;
 mod real_playwright;
 mod security;
 mod sessions;

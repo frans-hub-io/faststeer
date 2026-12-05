@@ -5,16 +5,16 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use faststeer_core::config::{Config, LogFormat, ReplicaEnv};
+use faststeer_core::config::{Config, LogFormat, ReplicaEnv, StoreKind};
 use faststeer_core::metrics as m;
 use franshub_observe::{LONG_DURATION_BUCKETS, TelemetryConfig};
 
 use anyhow::Context;
-use faststeer_k8s::KubeBackend;
+use faststeer_k8s::{KubeBackend, KubeSecretStore, StartOptions};
 use tokio_util::sync::CancellationToken;
 
 use crate::audit::{AuditOut, LineAudit};
-use crate::cdp_proxy::Unwired;
+use crate::cdp_proxy::Cdp;
 use crate::proxy::Proxy;
 use crate::state::Wiring;
 use crate::stores::Stores;
@@ -42,6 +42,33 @@ pub enum Command {
         #[arg(long, short)]
         out: Option<PathBuf>,
     },
+    /// Run the egress probe (inside the probe pod the broker starts); exit 0 enforced,
+    /// 3 not enforced, 4 inconclusive, 2 invalid arguments.
+    #[command(disable_help_flag = true)]
+    ProbeEgress {
+        /// The probe's arguments, as the broker writes them into the probe pod.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
+}
+
+/// Name of the egress probe subcommand.
+pub const PROBE_EGRESS: &str = "probe-egress";
+
+/// `probe-egress`: runs `faststeer_k8s::probe_egress_main` and exits with its code.
+pub fn probe_egress(args: &[String]) -> ExitCode {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("faststeer: starting the runtime: {e}");
+            return ExitCode::from(4);
+        }
+    };
+    let code = rt.block_on(faststeer_k8s::probe_egress_main(args));
+    ExitCode::from(u8::try_from(code).unwrap_or(4))
 }
 
 /// Longest wait for the first sync of the session cache at start.
@@ -56,9 +83,14 @@ fn env(k: &str) -> Option<String> {
 
 /// Runs the command line.
 pub fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some(PROBE_EGRESS) {
+        return probe_egress(&argv[2..]);
+    }
     let cli = Cli::parse();
     match cli.command.unwrap_or(Command::Serve) {
         Command::Serve => serve(),
+        Command::ProbeEgress { args } => probe_egress(&args),
         Command::CheckConfig => match check_config(env) {
             Ok(summary) => {
                 print!("{summary}");
@@ -199,8 +231,17 @@ async fn run(loaded: setup::Loaded, replica: ReplicaEnv) -> anyhow::Result<()> {
     }
     stores.spawn_maintenance(stop.clone());
     spawn_token_maintenance(built.platform.clone(), stop.clone());
-    let backend =
-        KubeBackend::start(client, cfg.clone(), replica.replica.clone(), stop.clone()).await?;
+    let backend = KubeBackend::start_with(
+        client,
+        cfg.clone(),
+        replica.replica.clone(),
+        stop.clone(),
+        StartOptions {
+            broker_namespace: Some(replica.namespace.clone()),
+            ..StartOptions::default()
+        },
+    )
+    .await?;
     if !backend.wait_synced(CACHE_SYNC_TIMEOUT).await {
         stop.cancel();
         anyhow::bail!(
@@ -212,7 +253,7 @@ async fn run(loaded: setup::Loaded, replica: ReplicaEnv) -> anyhow::Result<()> {
     let wiring = Wiring {
         backend,
         proxy: Arc::new(Proxy::default()),
-        cdp: Arc::new(Unwired),
+        cdp: Arc::new(Cdp::default()),
         replica: replica.replica,
     };
     let metrics = franshub_observe::metrics_router(telemetry.prometheus.clone());
@@ -229,10 +270,17 @@ async fn run(loaded: setup::Loaded, replica: ReplicaEnv) -> anyhow::Result<()> {
     result
 }
 
-/// The platform stores for `platform.store`. `kube` needs agent K's `KubeSecretStore`; until it
-/// is merged this answers the in-memory stores and `setup::platform` logs a note.
-fn platform_stores(_client: &kube::Client, _replica: &ReplicaEnv, _cfg: &Config) -> Stores {
-    Stores::memory()
+/// The platform stores for `platform.store`: `kube` keeps managed tokens and OIDC sign-ins in
+/// Secrets of the broker's namespace (shared by every replica), `memory` in this process.
+fn platform_stores(client: &kube::Client, replica: &ReplicaEnv, cfg: &Config) -> Stores {
+    match cfg.platform.store {
+        StoreKind::Kube => Stores::shared(Arc::new(KubeSecretStore::new(
+            client.clone(),
+            &replica.namespace,
+            &cfg.sessions.instance,
+        ))),
+        StoreKind::Memory | StoreKind::Postgres => Stores::memory(),
+    }
 }
 
 /// Deletes old revoked and expired managed tokens hourly (`Platform::maintain`).

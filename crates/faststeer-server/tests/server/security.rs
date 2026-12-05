@@ -479,3 +479,48 @@ async fn fs_n19_rotated_token_is_401() {
         assert_eq!(body, uniform_401());
     }
 }
+
+/// FS-R29: with `egress.verify: required` and a failed egress probe, every route that creates a
+/// session answers 503 `egress_not_enforced` and creates nothing.
+#[tokio::test]
+async fn fs_r29_egress_not_enforced_refuses_new_sessions_on_every_route() {
+    use faststeer_core::backend::{BackendStatus, EgressStatus};
+    let app = TestApp::basic();
+    let now = chrono::Utc::now();
+    app.backend.set_status(BackendStatus {
+        cache_synced: true,
+        last_api_contact: Some(now),
+        egress: EgressStatus::NotEnforced {
+            checked_at: now,
+            reachable: vec!["198.51.100.10:443".into()],
+        },
+        prepull: vec![],
+        warm: vec![],
+    });
+    let (s, _, body) = app
+        .send(
+            bearer(req("POST", "/api/v1/sessions"), CI_TOKEN)
+                .body(json_body(json!({"team": "web"})))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["code"],
+        "egress_not_enforced"
+    );
+    let (s, _, body) = app
+        .send(
+            bearer(ws_req("/cdp"), CI_TOKEN)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.starts_with("FastSteer: New sessions are refused because the egress check"));
+    let (s, _, _) = app
+        .send(authed("/playwright", CI_TOKEN).body(Body::empty()).unwrap())
+        .await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(app.backend.created_count(), 0);
+}
