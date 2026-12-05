@@ -495,9 +495,27 @@ pub fn filter_launch_options(
     dropped.sort_unstable();
     dropped.dedup();
     Ok(FilteredLaunch {
-        header: Some(Value::Object(out).to_string()),
+        header: Some(ascii_json(&Value::Object(out))),
         dropped,
     })
+}
+
+/// Serialises JSON using only visible ASCII and space, so the result is a valid HTTP header
+/// value: every other character (only possible inside strings) becomes a `\uXXXX` escape.
+fn ascii_json(v: &Value) -> String {
+    let raw = v.to_string();
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if (' '..='~').contains(&c) {
+            out.push(c);
+        } else {
+            let mut units = [0u16; 2];
+            for unit in c.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
 }
 
 /// Whether a navigation target may be opened.
@@ -843,6 +861,20 @@ mod tests {
         );
         let f = filter_launch_options("{}", &t, &img).unwrap();
         assert_eq!(f.header.as_deref(), Some(r#"{"headless":true}"#));
+        let f = filter_launch_options(
+            "{\"proxy\":{\"server\":\"http://slowM\u{7f}a\u{e9}\u{1f600}\"}}",
+            &proxy_team,
+            &img,
+        )
+        .unwrap();
+        let h = f.header.unwrap();
+        assert!(h.bytes().all(|b| (0x20..=0x7e).contains(&b)), "{h}");
+        assert!(http::HeaderValue::from_str(&h).is_ok());
+        let back: Value = serde_json::from_str(&h).unwrap();
+        assert_eq!(
+            back["proxy"]["server"],
+            "http://slowM\u{7f}a\u{e9}\u{1f600}"
+        );
     }
 
     #[test]
