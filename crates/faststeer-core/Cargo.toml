@@ -1,0 +1,35 @@
+[package]
+name = "faststeer-core"
+description = "FastSteer contract types: ids, session model, configuration, policy, version routing, errors, audit and metric names, limits and the session backend trait"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+testing = ["tokio/time"]
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+data-encoding.workspace = true
+http.workspace = true
+ipnet.workspace = true
+rand.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+url.workspace = true
+
+[dev-dependencies]
+faststeer-core = { path = ".", features = ["testing"] }
+tokio = { workspace = true, features = ["macros", "rt", "time", "test-util"] }

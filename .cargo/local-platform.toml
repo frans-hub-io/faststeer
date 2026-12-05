@@ -1,0 +1,8 @@
+[patch."https://github.com/frans-hub-io/franshub-platform"]
+franshub-access = { path = "../franshub-platform/crates/franshub-access" }
+franshub-auth = { path = "../franshub-platform/crates/franshub-auth" }
+franshub-http = { path = "../franshub-platform/crates/franshub-http" }
+franshub-observe = { path = "../franshub-platform/crates/franshub-observe" }
+franshub-oidc = { path = "../franshub-platform/crates/franshub-oidc" }
+franshub-redact = { path = "../franshub-platform/crates/franshub-redact" }
+franshub-store-pg = { path = "../franshub-platform/crates/franshub-store-pg" }

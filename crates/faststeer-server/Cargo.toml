@@ -1,0 +1,29 @@
+[package]
+name = "faststeer-server"
+description = "FastSteer server and the faststeer binary: REST API, WebSocket routes, scheduler, MCP, UI and telemetry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "faststeer"
+path = "src/main.rs"
+
+[dependencies]
+faststeer-core.workspace = true
+faststeer-k8s.workspace = true
+faststeer-proxy.workspace = true
+franshub-access.workspace = true
+franshub-auth.workspace = true
+franshub-http.workspace = true
+franshub-observe.workspace = true
+franshub-oidc.workspace = true
+franshub-redact.workspace = true
+
+[dev-dependencies]
+faststeer-core = { workspace = true, features = ["testing"] }

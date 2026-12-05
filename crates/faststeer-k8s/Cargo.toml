@@ -1,0 +1,17 @@
+[package]
+name = "faststeer-k8s"
+description = "FastSteer Kubernetes backend: session pods, slot and replica leases, watch cache, reaper, warm pool, pre-pull status, egress probe and the Secret-backed platform store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+faststeer-core.workspace = true
+franshub-access.workspace = true
+franshub-auth.workspace = true
+franshub-oidc.workspace = true

@@ -1,0 +1,14 @@
+[package]
+name = "faststeer-proxy"
+description = "FastSteer proxies: Playwright WebSocket pass-through, CDP filter and /json rewriting, live-view screencast client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+faststeer-core.workspace = true
