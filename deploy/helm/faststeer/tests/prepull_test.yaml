@@ -57,7 +57,7 @@ tests:
           value: playwright-1-65
       - equal:
           path: spec.template.spec.containers[1].name
-          value: server-1-65
+          value: playwright-1-65-server
       - equal:
           path: spec.template.spec.containers[2].name
           value: cdp-chromium
@@ -100,7 +100,7 @@ tests:
           path: spec.template.spec.initContainers[0].image
           pattern: '@sha256:[0-9a-f]{64}$'
 
-  - it: deduplicates identical images
+  - it: names containers after the image key with dots turned into dashes, one per key even for a shared image
     documentIndex: 1
     set:
       config.playwright.versions:
@@ -116,7 +116,30 @@ tests:
     asserts:
       - lengthEqual:
           path: spec.template.spec.containers
-          count: 2
+          count: 5
+      - equal:
+          path: spec.template.spec.containers[2].name
+          value: playwright-1-64
+      - equal:
+          path: spec.template.spec.containers[3].name
+          value: playwright-1-64-server
+      - equal:
+          path: spec.template.spec.containers[4].name
+          value: cdp-chromium
+
+  - it: skips an extra image that a key container already pulls
+    documentIndex: 1
+    set:
+      prepull.extraImages:
+        - docker.io/franshub/faststeer-playwright-server:1.65.1
+        - example.com/extra:1
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.containers
+          count: 4
+      - equal:
+          path: spec.template.spec.containers[3].name
+          value: extra-1
 
   - it: appends extra images
     documentIndex: 1
@@ -192,6 +215,27 @@ tests:
       - equal:
           path: spec.template.spec.priorityClassName
           value: sessions
+
+  - it: carries the instance and pre-pull labels with a selector the broker can read
+    documentIndex: 1
+    set:
+      config.sessions.instance: blue
+    asserts:
+      - equal:
+          path: metadata.labels["faststeer.franshub.io/instance"]
+          value: blue
+      - equal:
+          path: metadata.labels["faststeer.franshub.io/prepull"]
+          value: "true"
+      - equal:
+          path: spec.selector.matchLabels["faststeer.franshub.io/instance"]
+          value: blue
+      - equal:
+          path: spec.selector.matchLabels["faststeer.franshub.io/prepull"]
+          value: "true"
+      - equal:
+          path: spec.template.metadata.labels["faststeer.franshub.io/instance"]
+          value: blue
 
   - it: is never selected by the session policies
     documentIndex: 1

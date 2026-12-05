@@ -14,6 +14,17 @@ probe pod confirms that the cluster and metadata addresses are unreachable from 
 
 A session pod that belongs to no team (an unclaimed warm pod or the egress probe) gets DNS only.
 
+## Verify enforcement
+
+The probe is a short-lived pod in the sessions namespace. It runs the broker image as `faststeer probe-egress` with
+user 65532, the restricted security context and the session labels, so the same policies apply to it as to a session.
+It tries to connect to the Kubernetes API Service, the cloud metadata address and every `egress.probeTargets` entry,
+and must reach the cluster DNS. The broker reports the result in its status as enforced or not enforced.
+
+Admission policies of the cluster apply to the probe pod like to any other pod. If one requires container probes or
+other fields the probe pod does not set, exempt pods labelled `faststeer.franshub.io/probe: "true"` or use
+`egress.verify: off` and verify enforcement another way.
+
 ## Team rules
 
 ```yaml
@@ -57,13 +68,37 @@ expectations is reachable, so list only names you control or trust. Without Cili
 
 Set `sessions.namespace` to run session pods in their own namespace, and `sessions.createNamespace` to let the chart
 create it with the Pod Security `restricted` labels. The broker's Role in that namespace allows pods, leases and
-DaemonSet reads only. Secrets are never granted there.
+DaemonSet reads only. Secrets are never granted there. A second Role in the release namespace grants read access to
+the broker's own pod, which the egress probe needs when the two namespaces differ.
+
+## Permissions
+
+The chart renders namespaced Roles only, bound to the broker service account.
+
+| Namespace | Resource | Verbs |
+|---|---|---|
+| sessions | pods | `get`, `list`, `watch`, `create`, `patch`, `delete` |
+| sessions | leases | `get`, `list`, `watch`, `create`, `update`, `patch`, `delete` |
+| sessions | daemonsets | `get`, `list`, `watch` |
+| release | leases | `get`, `list`, `create`, `update`, `patch` |
+| release | secrets, with `config.platform.store: kube` | `get`, `list`, `create`, `update`, `delete` |
+| release | pods, only when the sessions namespace is separate | `get` |
+
+Set `rbac.nodeRead: true` to also render a ClusterRole that reads nodes (`get`). The broker uses it to notice that the
+node of a session pod is gone and to end that session early. It is off by default, so the chart creates no cluster
+scoped objects unless you ask for them.
 
 ## Pre-pull
 
 `prepull.enabled` (default true) renders the `<instance>-prepull` DaemonSet in the sessions namespace. It has one
 container per configured image: every Playwright image, every server image and the CDP image, plus
 `prepull.extraImages`. The broker reads the DaemonSet status as the readiness gate for new sessions.
+
+The broker finds the DaemonSet by the labels `faststeer.franshub.io/instance` (the session instance) and
+`faststeer.franshub.io/prepull: "true"`, and reads its pods through `spec.selector.matchLabels`. Containers are named
+after the image key with dots turned into dashes: `playwright-1-65` for the browser image, `playwright-1-65-server`
+for its server image and `cdp-chromium` for the CDP image. The broker uses these names to offer a fallback image that
+is ready on every node while the configured one is not, so do not rename them. Extra images are named `extra-<n>`.
 
 The containers do not need a shell. An init container copies a statically linked `busybox` from
 `prepull.toolImage` into an `emptyDir`, and every container runs `sleep` from that volume. This works for images that

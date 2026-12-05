@@ -1075,6 +1075,15 @@
         }
       }
     },
+    "rbac": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "nodeRead": {
+          "type": "boolean"
+        }
+      }
+    },
     "prepull": {
       "type": "object",
       "additionalProperties": false,

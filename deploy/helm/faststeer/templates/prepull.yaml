@@ -7,18 +7,18 @@
 {{- $seen := dict -}}
 {{- $containers := list -}}
 {{- range $v := (default dict $cfg.playwright).versions -}}
-{{- $slug := replace "." "-" (toString $v.minor) -}}
-{{- if and $v.image (not (hasKey $seen $v.image)) -}}
+{{- $slug := replace "." "-" (printf "playwright-%s" (toString $v.minor)) -}}
+{{- if $v.image -}}
 {{- $_ := set $seen $v.image true -}}
-{{- $containers = append $containers (dict "name" (printf "playwright-%s" $slug) "image" $v.image) -}}
+{{- $containers = append $containers (dict "name" $slug "image" $v.image) -}}
 {{- end -}}
-{{- if and $v.serverImage (not (hasKey $seen $v.serverImage)) -}}
+{{- if $v.serverImage -}}
 {{- $_ := set $seen $v.serverImage true -}}
-{{- $containers = append $containers (dict "name" (printf "server-%s" $slug) "image" $v.serverImage) -}}
+{{- $containers = append $containers (dict "name" (printf "%s-server" $slug) "image" $v.serverImage) -}}
 {{- end -}}
 {{- end -}}
 {{- $cdpImage := (default dict $cfg.cdp).image -}}
-{{- if and $cdpImage (not (hasKey $seen $cdpImage)) -}}
+{{- if $cdpImage -}}
 {{- $_ := set $seen $cdpImage true -}}
 {{- $containers = append $containers (dict "name" "cdp-chromium" "image" $cdpImage) -}}
 {{- end -}}

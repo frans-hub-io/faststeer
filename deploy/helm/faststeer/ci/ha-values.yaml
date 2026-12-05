@@ -32,3 +32,5 @@ teams:
 
 tokens:
   existingSecret: faststeer-tokens
+rbac:
+  nodeRead: true

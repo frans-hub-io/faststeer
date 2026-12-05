@@ -84,6 +84,8 @@ jobs:
         run: FASTSTEER_SLICE_DRY_RUN=1 FASTSTEER_OUT_DIR="$RUNNER_TEMP/out" bash tests/kind/slice.sh
       - name: dry run of the e2e install
         run: FASTSTEER_DRY_RUN=1 FASTSTEER_OUT_DIR="$RUNNER_TEMP/out-e2e" bash tests/kind/e2e.sh
+      - name: dry run of the cluster tests
+        run: FASTSTEER_DRY_RUN=1 bash tests/kind/cluster.sh
 
   rust:
     name: fmt, clippy, test
@@ -238,6 +240,45 @@ jobs:
           FASTSTEER_CNI: cilium
           FASTSTEER_NETPOL_FQDN: "1"
         run: bash tests/kind/netpol.sh
+
+  kind-cluster-tests:
+    name: kind cluster tests of the Kubernetes backend (Cilium, egress probe enforced)
+    needs: [detect, rust]
+    if: needs.detect.outputs.workspace == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: rust-cluster
+      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: install kind
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/fetch.sh" sha256 "$KIND_SHA256" "$RUNNER_TEMP/kind" \
+            "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          sudo install -m 0755 "$RUNNER_TEMP/kind" /usr/local/bin/kind
+      - name: build the broker image
+        env:
+          DOCKER_BUILDKIT: "1"
+        run: |
+          docker build \
+            --build-arg VERSION="0.0.0-ci.${GITHUB_RUN_NUMBER}" \
+            --build-arg REVISION="$GITHUB_SHA" \
+            -t faststeer:cluster .
+      - name: run the cluster tests
+        env:
+          FASTSTEER_CNI: cilium
+        run: bash tests/kind/cluster.sh
 
   kind-e2e:
     name: kind e2e, CDP clients and security suites (Cilium, needs the merged night 2 code, advisory)
