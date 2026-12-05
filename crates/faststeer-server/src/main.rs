@@ -1,9 +1,5 @@
 //! The `faststeer` binary.
 
-fn main() {
-    eprintln!(
-        "faststeer {}: the server is not implemented yet",
-        faststeer_server::VERSION
-    );
-    std::process::exit(2);
+fn main() -> std::process::ExitCode {
+    faststeer_server::cli::main()
 }

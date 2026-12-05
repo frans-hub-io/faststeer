@@ -1,0 +1,502 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "FastSteer",
+    "description": "Kubernetes-native browser session broker for Playwright tests and AI agents",
+    "license": {
+      "name": "Apache-2.0"
+    },
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/api/v1/info": {
+      "get": {
+        "tags": [
+          "info"
+        ],
+        "summary": "`GET /api/v1/info`.",
+        "operationId": "get_info",
+        "responses": {
+          "200": {
+            "description": "Versions and features; egress, pre-pull and limits with settings:read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Info"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/playwright": {
+      "get": {
+        "tags": [
+          "playwright"
+        ],
+        "summary": "`GET /playwright`: Playwright `browserType.connect` endpoint.",
+        "description": "WebSocket endpoint for Playwright's browserType.connect. Starts a fresh browser session for the connection and ends it when the connection closes. The Playwright version comes from the client's User-Agent. Team: X-FastSteer-Team header or team query parameter; ref: X-FastSteer-Ref or ref; labels: X-FastSteer-Label key=value (repeatable); max TTL: X-FastSteer-Max-Seconds. Refusals before the upgrade are text/plain bodies starting with `FastSteer:`.",
+        "operationId": "playwright_doc",
+        "responses": {
+          "101": {
+            "description": "Switching protocols: the connection is proxied to the browser"
+          },
+          "400": {
+            "description": "Not a WebSocket request, unreadable Playwright version, invalid header or launch options",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid Authorization header",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "No sessions:create in the team, browser not allowed, exposeNetwork not allowed",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "Playwright version not supported; the body lists the supported versions",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "The team is at its session limit",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The browser failed to start or refused the connection",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Shutting down, no cluster capacity, or egress not enforced",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/playwright/{minor}": {
+      "get": {
+        "tags": [
+          "playwright"
+        ],
+        "summary": "`GET /playwright/{minor}`: the same with the Playwright version in the path.",
+        "description": "As /playwright, with the Playwright version in the path; it must match the client's User-Agent when that names a Playwright version.",
+        "operationId": "playwright_minor_doc",
+        "parameters": [
+          {
+            "name": "minor",
+            "in": "path",
+            "description": "Playwright major.minor, such as 1.65",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching protocols: the connection is proxied to the browser"
+          },
+          "400": {
+            "description": "Invalid version, or it differs from the User-Agent",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid Authorization header",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "Playwright version not supported",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ApiErrorBody": {
+        "type": "object",
+        "description": "The uniform API error body.",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Error code (`unauthorized`, `forbidden`, ...)."
+          },
+          "details": {
+            "description": "Details, such as `{\"field\": \"team\"}`."
+          },
+          "message": {
+            "type": "string",
+            "description": "Message."
+          }
+        }
+      },
+      "AuthInfo": {
+        "type": "object",
+        "description": "Sign-in methods.",
+        "required": [
+          "oidc",
+          "managedTokens",
+          "auditQuery"
+        ],
+        "properties": {
+          "auditQuery": {
+            "type": "boolean",
+            "description": "`/api/v1/audit` answers (PostgreSQL store)."
+          },
+          "managedTokens": {
+            "type": "boolean",
+            "description": "Managed API tokens."
+          },
+          "oidc": {
+            "type": "boolean",
+            "description": "OIDC sign-in."
+          }
+        }
+      },
+      "CdpInfo": {
+        "type": "object",
+        "description": "The CDP browser.",
+        "required": [
+          "browser",
+          "version"
+        ],
+        "properties": {
+          "browser": {
+            "type": "string",
+            "description": "Always `chromium`."
+          },
+          "version": {
+            "type": "string",
+            "description": "Chrome major version."
+          }
+        }
+      },
+      "EgressInfo": {
+        "type": "object",
+        "description": "Egress probe result.",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "checkedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the probe ran."
+          },
+          "reachable": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Targets the probe reached."
+          },
+          "status": {
+            "type": "string",
+            "description": "`unknown`, `enforced`, `notEnforced` or `skipped`."
+          }
+        }
+      },
+      "Info": {
+        "type": "object",
+        "description": "What the installation offers.",
+        "required": [
+          "version",
+          "playwright",
+          "cdp",
+          "liveView",
+          "auth"
+        ],
+        "properties": {
+          "auth": {
+            "$ref": "#/components/schemas/AuthInfo",
+            "description": "Sign-in methods."
+          },
+          "cdp": {
+            "$ref": "#/components/schemas/CdpInfo",
+            "description": "The CDP browser."
+          },
+          "egress": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EgressInfo",
+                "description": "Egress probe result (`settings:read`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "limits": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LimitsInfo",
+                "description": "Request limits (`settings:read`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "liveView": {
+            "$ref": "#/components/schemas/LiveViewInfo",
+            "description": "Live view availability."
+          },
+          "playwright": {
+            "$ref": "#/components/schemas/PlaywrightInfo",
+            "description": "Playwright versions."
+          },
+          "prepull": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/PrepullInfo"
+            },
+            "description": "Pre-pull state per image (`settings:read`)."
+          },
+          "version": {
+            "type": "string",
+            "description": "FastSteer version."
+          }
+        }
+      },
+      "LimitsInfo": {
+        "type": "object",
+        "description": "Request limits.",
+        "required": [
+          "createsPerSecond",
+          "createsBurst",
+          "tokenFailuresPerMinute",
+          "listMax",
+          "startupTimeoutSeconds"
+        ],
+        "properties": {
+          "createsBurst": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Burst of new sessions.",
+            "minimum": 0
+          },
+          "createsPerSecond": {
+            "type": "integer",
+            "format": "int32",
+            "description": "New sessions per second per replica.",
+            "minimum": 0
+          },
+          "listMax": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Largest list page.",
+            "minimum": 0
+          },
+          "startupTimeoutSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seconds a session may take to start.",
+            "minimum": 0
+          },
+          "tokenFailuresPerMinute": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Failed session-token checks per minute and client before 429.",
+            "minimum": 0
+          }
+        }
+      },
+      "LiveViewInfo": {
+        "type": "object",
+        "description": "Live view availability per session kind.",
+        "required": [
+          "cdp",
+          "playwright"
+        ],
+        "properties": {
+          "cdp": {
+            "type": "boolean",
+            "description": "CDP sessions."
+          },
+          "playwright": {
+            "type": "boolean",
+            "description": "Playwright sessions (Chromium)."
+          }
+        }
+      },
+      "PlaywrightInfo": {
+        "type": "object",
+        "description": "Supported Playwright versions.",
+        "required": [
+          "supported",
+          "browsers"
+        ],
+        "properties": {
+          "browsers": {
+            "type": "object",
+            "description": "Browsers of each minor.",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "supported": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Supported minors, ascending (`1.65`)."
+          }
+        }
+      },
+      "PrepullInfo": {
+        "type": "object",
+        "description": "Pre-pull state of one image.",
+        "required": [
+          "key",
+          "ready",
+          "nodesReady",
+          "nodesDesired"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "Image key (`playwright-1.65`, `cdp-chromium`)."
+          },
+          "nodesDesired": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Nodes it should be on.",
+            "minimum": 0
+          },
+          "nodesReady": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Nodes where it is pulled.",
+            "minimum": 0
+          },
+          "ready": {
+            "type": "boolean",
+            "description": "Pulled on every desired node."
+          }
+        }
+      }
+    },
+    "securitySchemes": {
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "A static token, a managed API token or an OIDC access token"
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "info",
+      "description": "Installation features"
+    },
+    {
+      "name": "playwright",
+      "description": "Playwright connections"
+    }
+  ]
+}
