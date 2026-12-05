@@ -192,8 +192,6 @@ jobs:
             -t faststeer:slice .
       - name: build the Playwright server image
         run: docker build -t faststeer-playwright-server:1.65.1 --build-arg PLAYWRIGHT_VERSION=1.65.1 images/playwright-server
-      - name: pull the Playwright browser image
-        run: bash .github/scripts/retry.sh docker pull mcr.microsoft.com/playwright:v1.65.1-noble
       - name: run the slice
         env:
           FASTSTEER_OUT_DIR: ${{ runner.temp }}/slice-out

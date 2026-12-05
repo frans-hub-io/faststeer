@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-here=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-repo=$(CDPATH= cd -- "$here/../.." && pwd)
+here=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo=$(CDPATH='' cd -- "$here/../.." && pwd)
 
 CLUSTER=${FASTSTEER_KIND_CLUSTER:-faststeer-slice}
 NAMESPACE=${FASTSTEER_NAMESPACE:-faststeer}
@@ -10,7 +10,7 @@ RELEASE=${FASTSTEER_RELEASE:-faststeer}
 LOCAL_PORT=${FASTSTEER_LOCAL_PORT:-18080}
 BROKER_IMAGE=${FASTSTEER_BROKER_IMAGE:-faststeer:slice}
 SERVER_IMAGE=${FASTSTEER_SERVER_IMAGE:-faststeer-playwright-server:1.65.1}
-PLAYWRIGHT_IMAGE=${FASTSTEER_PLAYWRIGHT_IMAGE:-mcr.microsoft.com/playwright:v1.65.1-noble}
+PLAYWRIGHT_IMAGE=${FASTSTEER_PLAYWRIGHT_IMAGE:-mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579}
 KIND_CONFIG=${FASTSTEER_KIND_CONFIG:-$here/kind-kindnet.yaml}
 KEEP_CLUSTER=${FASTSTEER_KEEP_CLUSTER:-0}
 DRY_RUN=${FASTSTEER_SLICE_DRY_RUN:-0}
@@ -85,7 +85,6 @@ if [ "$DRY_RUN" != "1" ]; then
   for image in "$BROKER_IMAGE" "$SERVER_IMAGE"; do
     docker image inspect "$image" >/dev/null 2>&1 || die "image $image is not built locally"
   done
-  docker image inspect "$PLAYWRIGHT_IMAGE" >/dev/null 2>&1 || docker pull "$PLAYWRIGHT_IMAGE"
 fi
 
 log "kind cluster $CLUSTER"
@@ -96,8 +95,11 @@ fi
 run kubectl config use-context "kind-$CLUSTER"
 run kubectl wait --for=condition=Ready node --all --timeout=120s
 
-for image in "$BROKER_IMAGE" "$SERVER_IMAGE" "$PLAYWRIGHT_IMAGE"; do
+for image in "$BROKER_IMAGE" "$SERVER_IMAGE"; do
   run kind load docker-image "$image" --name "$CLUSTER"
+done
+for node in $(kind get nodes --name "$CLUSTER"); do
+  run bash "$repo/.github/scripts/retry.sh" docker exec "$node" crictl pull "$PLAYWRIGHT_IMAGE"
 done
 
 log "token"
