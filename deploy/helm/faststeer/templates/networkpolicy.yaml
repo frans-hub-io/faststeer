@@ -2,7 +2,6 @@
 {{- $np := .Values.networkPolicy -}}
 {{- if $np.sessions.enabled }}
 {{- $s := $np.sessions -}}
-{{- $except := concat $s.deniedCIDRs $s.clusterCIDRs $s.serviceCIDRs $s.nodeCIDRs -}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -44,25 +43,6 @@ spec:
           protocol: UDP
         - port: 53
           protocol: TCP
-    {{- if $s.egress.internet }}
-    - to:
-        - ipBlock:
-            cidr: 0.0.0.0/0
-            {{- if $except }}
-            except:
-              {{- range $except }}
-              - {{ . }}
-              {{- end }}
-            {{- end }}
-        {{- if $s.ipv6 }}
-        - ipBlock:
-            cidr: ::/0
-            except:
-              - fc00::/7
-              - fe80::/10
-              - ::1/128
-        {{- end }}
-    {{- end }}
 {{- end }}
 {{- if $np.broker.enabled }}
 ---

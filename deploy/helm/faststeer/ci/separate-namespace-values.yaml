@@ -53,6 +53,10 @@ teams:
       allow:
         - cidr: 198.51.100.0/24
           ports: [443]
+        - namespace: tools
+          podSelector:
+            app: mock-api
+          ports: [8080]
   - name: agents
     maxSessions: 10
     kinds: [cdp]

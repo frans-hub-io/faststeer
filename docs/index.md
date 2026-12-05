@@ -10,6 +10,8 @@ fresh browser pod inside your own cluster, behind single sign-on, with team quot
 
 - [Install](install.md): run the broker in a cluster with Helm.
 - [Security model](security-model.md): what FastSteer protects and how.
+- [Egress and pre-pull](egress.md): team network policies, Cilium FQDN rules and image pre-pulling.
+- [CDP clients](clients.md): connect Puppeteer, Playwright, browser-use and Playwright MCP to a CDP session.
 
 ## Planned sections
 

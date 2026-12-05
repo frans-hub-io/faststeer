@@ -116,3 +116,56 @@ app.kubernetes.io/component: broker
 {{- $p := default dict .Values.config.platform -}}
 {{- if eq (default "kube" $p.store) "kube" -}}true{{- end -}}
 {{- end -}}
+
+{{- define "faststeer.teamInternet" -}}
+{{- $e := default dict .team.egress -}}
+{{- if hasKey $e "internet" -}}
+{{- if $e.internet -}}true{{- end -}}
+{{- else if .root.Values.networkPolicy.sessions.egress.internet -}}true{{- end -}}
+{{- end -}}
+
+{{- define "faststeer.teamPolicyName" -}}
+{{- printf "%s-t-%s" (.root | include "faststeer.fullname" | trunc 28 | trimSuffix "-") .team.name -}}
+{{- end -}}
+
+{{- define "faststeer.teamSelector" -}}
+faststeer.franshub.io/session: "true"
+faststeer.franshub.io/instance: {{ include "faststeer.sessionInstance" .root | quote }}
+faststeer.franshub.io/team: {{ .team.name | quote }}
+{{- end -}}
+
+{{- define "faststeer.netPorts" -}}
+{{- if . -}}
+ports:
+  {{- range . }}
+  - port: {{ . }}
+    protocol: TCP
+  {{- end }}
+{{- end }}
+{{- end -}}
+
+{{- define "faststeer.ruleKind" -}}
+{{- $n := 0 -}}
+{{- $k := "" -}}
+{{- range $key := list "cidr" "fqdn" "namespace" -}}
+{{- if get $.rule $key -}}{{- $n = add $n 1 -}}{{- $k = $key -}}{{- end -}}
+{{- end -}}
+{{- if ne (int $n) 1 -}}
+{{- fail (printf "teams[%s].egress.allow entries need exactly one of cidr, fqdn or namespace" $.team.name) -}}
+{{- end -}}
+{{- if and (hasKey $.rule "podSelector") (ne $k "namespace") -}}
+{{- fail (printf "teams[%s].egress.allow: podSelector is only valid with namespace" $.team.name) -}}
+{{- end -}}
+{{- if and (eq $k "fqdn") (not $.root.Values.networkPolicy.cilium.enabled) -}}
+{{- fail (printf "teams[%s].egress.allow: fqdn rules need networkPolicy.cilium.enabled" $.team.name) -}}
+{{- end -}}
+{{- $k -}}
+{{- end -}}
+
+{{- define "faststeer.hasFqdn" -}}
+{{- $found := "" -}}
+{{- range (default dict .team.egress).allow -}}
+{{- if .fqdn -}}{{- $found = "true" -}}{{- end -}}
+{{- end -}}
+{{- $found -}}
+{{- end -}}

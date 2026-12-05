@@ -1,0 +1,72 @@
+suite: ingress and HTTPRoute
+templates:
+  - templates/routes.yaml
+release:
+  name: fs
+  namespace: qa
+values:
+  - ../ci/minimal-values.yaml
+tests:
+  - it: renders no route by default
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders an Ingress for every host
+    set:
+      ingress.enabled: true
+      ingress.className: example
+      ingress.hosts: [faststeer.example.com, steer.example.com]
+      ingress.tls:
+        - secretName: tls
+          hosts: [faststeer.example.com]
+    asserts:
+      - isKind:
+          of: Ingress
+      - equal:
+          path: spec.ingressClassName
+          value: example
+      - lengthEqual:
+          path: spec.rules
+          count: 2
+      - equal:
+          path: spec.rules[0].http.paths[0].backend.service
+          value:
+            name: fs-faststeer
+            port:
+              name: http
+
+  - it: renders an HTTPRoute to the broker Service
+    set:
+      httpRoute.enabled: true
+      httpRoute.hostnames: [faststeer.example.com]
+      httpRoute.parentRefs:
+        - name: public
+          namespace: gateway
+    asserts:
+      - isKind:
+          of: HTTPRoute
+      - equal:
+          path: spec.parentRefs
+          value:
+            - name: public
+              namespace: gateway
+      - equal:
+          path: spec.hostnames
+          value: [faststeer.example.com]
+      - equal:
+          path: spec.rules[0].backendRefs
+          value:
+            - name: fs-faststeer
+              port: 8080
+
+  - it: renders both when both are enabled
+    set:
+      ingress.enabled: true
+      ingress.hosts: [faststeer.example.com]
+      httpRoute.enabled: true
+      httpRoute.parentRefs:
+        - name: public
+    asserts:
+      - hasDocuments:
+          count: 2

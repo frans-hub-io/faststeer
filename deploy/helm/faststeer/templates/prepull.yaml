@@ -1,0 +1,145 @@
+{{- if .Values.prepull.enabled }}
+{{- $cfg := .Values.config -}}
+{{- $sessions := default dict $cfg.sessions -}}
+{{- $instance := include "faststeer.sessionInstance" . -}}
+{{- $name := printf "%s-prepull" $instance -}}
+{{- $ns := include "faststeer.sessionsNamespace" . -}}
+{{- $seen := dict -}}
+{{- $containers := list -}}
+{{- range $v := (default dict $cfg.playwright).versions -}}
+{{- $slug := replace "." "-" (toString $v.minor) -}}
+{{- if and $v.image (not (hasKey $seen $v.image)) -}}
+{{- $_ := set $seen $v.image true -}}
+{{- $containers = append $containers (dict "name" (printf "playwright-%s" $slug) "image" $v.image) -}}
+{{- end -}}
+{{- if and $v.serverImage (not (hasKey $seen $v.serverImage)) -}}
+{{- $_ := set $seen $v.serverImage true -}}
+{{- $containers = append $containers (dict "name" (printf "server-%s" $slug) "image" $v.serverImage) -}}
+{{- end -}}
+{{- end -}}
+{{- $cdpImage := (default dict $cfg.cdp).image -}}
+{{- if and $cdpImage (not (hasKey $seen $cdpImage)) -}}
+{{- $_ := set $seen $cdpImage true -}}
+{{- $containers = append $containers (dict "name" "cdp-chromium" "image" $cdpImage) -}}
+{{- end -}}
+{{- range $i, $image := .Values.prepull.extraImages -}}
+{{- if not (hasKey $seen $image) -}}
+{{- $_ := set $seen $image true -}}
+{{- $containers = append $containers (dict "name" (printf "extra-%d" $i) "image" $image) -}}
+{{- end -}}
+{{- end -}}
+{{- $busybox := "/pause/busybox" -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "faststeer.labels" . | nindent 4 }}
+    app.kubernetes.io/component: prepull
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "faststeer.labels" . | nindent 4 }}
+    app.kubernetes.io/component: prepull
+    faststeer.franshub.io/prepull: "true"
+    faststeer.franshub.io/instance: {{ $instance | quote }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: prepull
+      faststeer.franshub.io/prepull: "true"
+      faststeer.franshub.io/instance: {{ $instance | quote }}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: {{ .Values.prepull.maxUnavailable }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "faststeer.name" . }}
+        app.kubernetes.io/component: prepull
+        faststeer.franshub.io/prepull: "true"
+        faststeer.franshub.io/instance: {{ $instance | quote }}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 1
+      {{- with $sessions.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $sessions.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $sessions.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: sleep-binary
+          image: {{ .Values.prepull.toolImage }}
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/busybox", "cp", "/bin/busybox", "{{ $busybox }}"]
+          resources:
+            requests:
+              cpu: 1m
+              memory: 8Mi
+            limits:
+              cpu: 10m
+              memory: 16Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: pause
+              mountPath: /pause
+      containers:
+        {{- range $containers }}
+        - name: {{ .name }}
+          image: {{ .image }}
+          imagePullPolicy: IfNotPresent
+          command: ["{{ $busybox }}", "sleep", "2147483647"]
+          readinessProbe:
+            exec:
+              command: ["{{ $busybox }}", "true"]
+            periodSeconds: 30
+          livenessProbe:
+            exec:
+              command: ["{{ $busybox }}", "true"]
+            periodSeconds: 60
+          resources:
+            {{- toYaml $.Values.prepull.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: pause
+              mountPath: /pause
+              readOnly: true
+        {{- end }}
+      volumes:
+        - name: pause
+          emptyDir:
+            sizeLimit: 16Mi
+{{- end }}

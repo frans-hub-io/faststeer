@@ -125,12 +125,21 @@
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": [
-              "cidr"
-            ],
             "properties": {
               "cidr": {
                 "$ref": "#/definitions/cidr"
+              },
+              "fqdn": {
+                "type": "string",
+                "pattern": "^(\\*\\.)?[a-zA-Z0-9]([-a-zA-Z0-9.]{0,251}[a-zA-Z0-9])?$"
+              },
+              "namespace": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 63
+              },
+              "podSelector": {
+                "$ref": "#/definitions/stringMap"
               },
               "ports": {
                 "type": "array",
@@ -138,7 +147,24 @@
                   "$ref": "#/definitions/port"
                 }
               }
-            }
+            },
+            "oneOf": [
+              {
+                "required": [
+                  "cidr"
+                ]
+              },
+              {
+                "required": [
+                  "fqdn"
+                ]
+              },
+              {
+                "required": [
+                  "namespace"
+                ]
+              }
+            ]
           }
         }
       }
@@ -597,6 +623,18 @@
     },
     "secretRef": {
       "type": "string"
+    },
+    "podResources": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "requests": {
+          "type": "object"
+        },
+        "limits": {
+          "type": "object"
+        }
+      }
     }
   },
   "properties": {
@@ -896,6 +934,15 @@
               "$ref": "#/definitions/peerSelectors"
             }
           }
+        },
+        "cilium": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
         }
       }
     },
@@ -1025,6 +1072,35 @@
         "secretKey": {
           "type": "string",
           "minLength": 1
+        }
+      }
+    },
+    "prepull": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "toolImage": {
+          "type": "string",
+          "minLength": 1
+        },
+        "extraImages": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "maxUnavailable": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "resources": {
+          "$ref": "#/definitions/podResources"
         }
       }
     }

@@ -1,0 +1,16 @@
+{
+  "name": "faststeer-e2e-cdp-clients",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "CDP client checks against a FastSteer broker",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@playwright/mcp": "0.0.86",
+    "playwright-core": "1.65.1",
+    "puppeteer-core": "26.0.0"
+  }
+}

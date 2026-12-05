@@ -1,0 +1,14 @@
+{
+  "name": "faststeer-e2e-security",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Security suites FS-N1 to FS-N15 against a FastSteer broker",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "dependencies": {
+    "playwright-core": "1.65.1",
+    "ws": "8.23.1"
+  }
+}

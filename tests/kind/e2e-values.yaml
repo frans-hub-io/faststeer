@@ -1,0 +1,56 @@
+image:
+  repository: faststeer
+  tag: e2e
+  pullPolicy: Never
+
+replicaCount: 2
+
+terminationGracePeriodSeconds: 15
+
+logLevel: info,faststeer_core=trace,faststeer_k8s=trace,faststeer_proxy=trace,faststeer_server=trace
+
+sessions:
+  namespace: faststeer-sessions
+  createNamespace: true
+
+config:
+  server:
+    publicUrl: http://127.0.0.1:18080
+    allowedHosts:
+      - 127.0.0.1:18080
+      - 127.0.0.1:18081
+      - 127.0.0.1:18082
+      - 127.0.0.1
+      - localhost:18080
+      - localhost
+    shutdownGraceSeconds: 5
+  sessions:
+    startupTimeoutSeconds: 120
+  playwright:
+    liveView: false
+    versions:
+      - minor: "1.65"
+        image: mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579
+        serverImage: faststeer-playwright-server:1.65.1
+        browsers: [chromium, firefox, webkit]
+        channels: [chromium, chromium-headless-shell]
+        runAsUser: 1001
+  egress:
+    verify: required
+  platform:
+    store: kube
+
+teams:
+  - name: web
+    maxSessions: 8
+    kinds: [playwright, cdp]
+    egress:
+      internet: true
+  - name: locked
+    maxSessions: 2
+    kinds: [cdp]
+    egress:
+      internet: false
+
+tokens:
+  existingSecret: faststeer-e2e-tokens

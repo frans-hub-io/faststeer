@@ -1,0 +1,53 @@
+suite: sessions namespace and quota
+templates:
+  - templates/namespace.yaml
+release:
+  name: fs
+  namespace: qa
+values:
+  - ../ci/separate-namespace-values.yaml
+tests:
+  - it: creates the sessions namespace with Pod Security restricted
+    documentIndex: 0
+    asserts:
+      - isKind:
+          of: Namespace
+      - equal:
+          path: metadata.name
+          value: faststeer-sessions
+      - equal:
+          path: metadata.labels["pod-security.kubernetes.io/enforce"]
+          value: restricted
+      - equal:
+          path: metadata.labels["pod-security.kubernetes.io/audit"]
+          value: restricted
+      - equal:
+          path: metadata.labels["pod-security.kubernetes.io/warn"]
+          value: restricted
+
+  - it: renders the resource quota in the sessions namespace
+    documentIndex: 1
+    asserts:
+      - isKind:
+          of: ResourceQuota
+      - equal:
+          path: metadata.namespace
+          value: faststeer-sessions
+      - equal:
+          path: spec.hard.pods
+          value: "50"
+
+  - it: renders no quota unless enabled
+    set:
+      sessions.resourceQuota.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 1
+
+  - it: renders nothing without createNamespace and quota
+    set:
+      sessions.createNamespace: false
+      sessions.resourceQuota.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0

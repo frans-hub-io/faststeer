@@ -1,0 +1,44 @@
+suite: pod disruption budget
+templates:
+  - templates/pdb.yaml
+release:
+  name: fs
+  namespace: qa
+values:
+  - ../ci/ha-values.yaml
+tests:
+  - it: keeps one broker available during voluntary disruptions
+    asserts:
+      - isKind:
+          of: PodDisruptionBudget
+      - equal:
+          path: spec.minAvailable
+          value: 1
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            app.kubernetes.io/name: faststeer
+            app.kubernetes.io/instance: fs
+            app.kubernetes.io/component: broker
+
+  - it: is absent with one replica in auto mode
+    set:
+      replicaCount: 1
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: can be forced on or off
+    set:
+      replicaCount: 1
+      podDisruptionBudget.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 1
+
+  - it: can be switched off with several replicas
+    set:
+      podDisruptionBudget.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0

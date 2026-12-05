@@ -1,0 +1,258 @@
+suite: team network policies
+templates:
+  - templates/networkpolicy-teams.yaml
+release:
+  name: fs
+  namespace: qa
+values:
+  - ../ci/minimal-values.yaml
+tests:
+  - it: renders one policy per team that has an egress rule
+    set:
+      teams:
+        - name: web
+          egress: {internet: true}
+        - name: agents
+          egress: {internet: false}
+        - name: data
+          egress:
+            internet: false
+            allow:
+              - cidr: 198.51.100.0/24
+                ports: [443]
+    asserts:
+      - hasDocuments:
+          count: 2
+      - equal:
+          path: metadata.name
+          value: fs-faststeer-t-web
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: fs-faststeer-t-data
+        documentIndex: 1
+
+  - it: selects the pods of one team of this installation
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.podSelector.matchLabels
+          value:
+            faststeer.franshub.io/session: "true"
+            faststeer.franshub.io/instance: fs
+            faststeer.franshub.io/team: web
+      - equal:
+          path: spec.policyTypes
+          value: [Egress]
+
+  - it: grants the internet minus private, link-local and metadata ranges
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.egress[0].to[0].ipBlock.cidr
+          value: 0.0.0.0/0
+      - equal:
+          path: spec.egress[0].to[0].ipBlock.except
+          value:
+            - 10.0.0.0/8
+            - 172.16.0.0/12
+            - 192.168.0.0/16
+            - 100.64.0.0/10
+            - 169.254.0.0/16
+            - 127.0.0.0/8
+      - lengthEqual:
+          path: spec.egress[0].to
+          count: 1
+
+  - it: adds cluster, service and node ranges to the denied list
+    documentIndex: 0
+    set:
+      networkPolicy.sessions.clusterCIDRs: [198.51.100.0/24]
+      networkPolicy.sessions.serviceCIDRs: [203.0.113.0/24]
+      networkPolicy.sessions.nodeCIDRs: [198.51.100.128/25]
+    asserts:
+      - contains:
+          path: spec.egress[0].to[0].ipBlock.except
+          content: 198.51.100.0/24
+      - contains:
+          path: spec.egress[0].to[0].ipBlock.except
+          content: 203.0.113.0/24
+      - contains:
+          path: spec.egress[0].to[0].ipBlock.except
+          content: 198.51.100.128/25
+
+  - it: adds an IPv6 block with ULA, link-local and loopback excluded
+    documentIndex: 0
+    set:
+      networkPolicy.sessions.ipv6: true
+    asserts:
+      - equal:
+          path: spec.egress[0].to[1].ipBlock
+          value:
+            cidr: ::/0
+            except:
+              - fc00::/7
+              - fe80::/10
+              - ::1/128
+
+  - it: renders no policy for a team without internet and without rules
+    set:
+      teams:
+        - name: agents
+          egress: {internet: false}
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: follows the global internet default when the team does not say
+    set:
+      networkPolicy.sessions.egress.internet: false
+      teams:
+        - name: web
+        - name: open
+          egress: {internet: true}
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: metadata.name
+          value: fs-faststeer-t-open
+
+  - it: renders CIDR rules with their ports and without ports for every port
+    set:
+      teams:
+        - name: data
+          egress:
+            internet: false
+            allow:
+              - cidr: 198.51.100.0/24
+                ports: [443, 8443]
+              - cidr: 203.0.113.7/32
+    asserts:
+      - equal:
+          path: spec.egress[0]
+          value:
+            to:
+              - ipBlock:
+                  cidr: 198.51.100.0/24
+            ports:
+              - port: 443
+                protocol: TCP
+              - port: 8443
+                protocol: TCP
+      - equal:
+          path: spec.egress[1]
+          value:
+            to:
+              - ipBlock:
+                  cidr: 203.0.113.7/32
+
+  - it: renders in-cluster selectors with namespace and pod labels
+    set:
+      teams:
+        - name: data
+          egress:
+            internet: false
+            allow:
+              - namespace: tools
+                podSelector:
+                  app: mock-api
+                ports: [8080]
+              - namespace: databases
+    asserts:
+      - equal:
+          path: spec.egress[0]
+          value:
+            to:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: tools
+                podSelector:
+                  matchLabels:
+                    app: mock-api
+            ports:
+              - port: 8080
+                protocol: TCP
+      - equal:
+          path: spec.egress[1]
+          value:
+            to:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: databases
+
+  - it: leaves FQDN rules to the Cilium policy
+    set:
+      networkPolicy.cilium.enabled: true
+      teams:
+        - name: data
+          egress:
+            internet: false
+            allow:
+              - fqdn: api.example.com
+                ports: [443]
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: places the policies in the sessions namespace
+    documentIndex: 0
+    set:
+      sessions.namespace: faststeer-sessions
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: faststeer-sessions
+
+  - it: renders nothing when session policies are disabled
+    set:
+      networkPolicy.sessions.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: rejects FQDN rules without Cilium
+    set:
+      teams:
+        - name: data
+          egress:
+            allow:
+              - fqdn: api.example.com
+    asserts:
+      - failedTemplate:
+          errorPattern: fqdn rules need networkPolicy.cilium.enabled
+
+  - it: rejects, by schema, rules that name no destination
+    set:
+      teams:
+        - name: data
+          egress:
+            allow:
+              - ports: [443]
+    asserts:
+      - failedTemplate:
+          errorPattern: "'oneOf' failed"
+
+  - it: rejects, by schema, a destination that mixes kinds
+    set:
+      teams:
+        - name: data
+          egress:
+            allow:
+              - cidr: 198.51.100.0/24
+                namespace: tools
+    asserts:
+      - failedTemplate:
+          errorPattern: "'oneOf' failed"
+
+  - it: rejects a pod selector without a namespace
+    set:
+      teams:
+        - name: data
+          egress:
+            allow:
+              - cidr: 198.51.100.0/24
+                podSelector: {app: x}
+    asserts:
+      - failedTemplate:
+          errorPattern: podSelector is only valid with namespace
