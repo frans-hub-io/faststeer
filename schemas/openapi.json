@@ -45,6 +45,769 @@
         ]
       }
     },
+    "/api/v1/sessions": {
+      "get": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "`GET /api/v1/sessions`.",
+        "description": "Sessions of the teams where the caller has sessions:read, newest first. Sessions waiting in a queue are not listed.",
+        "operationId": "list_sessions_doc",
+        "parameters": [
+          {
+            "name": "team",
+            "in": "query",
+            "description": "Only this team (403 without sessions:read there)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "owner",
+            "in": "query",
+            "description": "me: only the caller's sessions",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "description": "starting, ready, ending (ended with ended=true)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "description": "playwright or cdp",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, default 50, clamped to 1..limits.listMax (at most 200)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "The next value of the previous page",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "ended",
+            "in": "query",
+            "description": "true: recently ended sessions seen by this replica",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of sessions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameter (details.field)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "No sessions:read in the team or in any team",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "`POST /api/v1/sessions`.",
+        "description": "Creates an explicit CDP session and returns its session token once. With wait (default true) the answer comes when the browser is ready (201); with wait false it comes at once (202, state queued) and the session starts in the background. The request waits in the team's queue when the team is at its limit, at most the team's queue.maxWaitSeconds or waitSeconds.",
+        "operationId": "create_session_doc",
+        "parameters": [
+          {
+            "name": "traceparent",
+            "in": "header",
+            "description": "W3C trace context stored on the session",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "At most 16384 bytes",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSession"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Ready",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatedSession"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted (wait false)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatedSession"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid field (details.field), or team_required (details.teams)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "No sessions:create in the team, kind_not_allowed, browser_not_allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Body above the limit (details.limit in bytes)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "queue_full, user_limit or rate_limited, with Retry-After",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "startup_failed (details.reason, details.message)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "queue_timeout, egress_not_enforced or unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/sessions/{id}": {
+      "get": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "`GET /api/v1/sessions/{id}`.",
+        "description": "One session, for its owner, a holder of its session token, or a member of its team with sessions:read. A session token failure is always the same 401; a session the caller may not see is 404.",
+        "operationId": "get_session_doc",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Session id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid credentials or session token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such session visible to the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many failed session token checks, with Retry-After",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "sessionToken": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "`DELETE /api/v1/sessions/{id}`.",
+        "description": "Ends a session: its owner, a holder of its session token, or a member of its team with sessions:end.",
+        "operationId": "delete_session_doc",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Session id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Ending"
+          },
+          "204": {
+            "description": "Already ended"
+          },
+          "401": {
+            "description": "No valid credentials or session token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Visible but not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such session visible to the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "sessionToken": []
+          }
+        ]
+      }
+    },
+    "/api/v1/sessions/{id}/token": {
+      "post": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "`POST /api/v1/sessions/{id}/token`.",
+        "description": "Issues a new session token; the old one stops working. For the owner or a member of the team with sessions:end, not for token holders.",
+        "operationId": "rotate_token_doc",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Session id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The new token and its URLs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenRotated"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The session has no token (implicit session)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Visible but not allowed (session tokens cannot rotate themselves)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such session visible to the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/teams": {
+      "get": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "`GET /api/v1/teams`.",
+        "description": "Usage and policy of the teams where the caller may read or create sessions. queued counts requests waiting on this replica.",
+        "operationId": "teams_doc",
+        "responses": {
+          "200": {
+            "description": "Teams",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TeamList"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/cdp": {
+      "get": {
+        "tags": [
+          "cdp"
+        ],
+        "summary": "`GET /cdp`.",
+        "description": "WebSocket endpoint for an implicit CDP session (Puppeteer browserWSEndpoint, Playwright connectOverCDP): starts a fresh Chromium for the connection, proxies its browser socket and ends the session when the connection closes. Authorization header only. Team: X-FastSteer-Team or team; ref: X-FastSteer-Ref or ref; labels: X-FastSteer-Label; max TTL: X-FastSteer-Max-Seconds. Refusals before the upgrade are text/plain bodies starting with `FastSteer:`.",
+        "operationId": "cdp_implicit_doc",
+        "responses": {
+          "101": {
+            "description": "Switching protocols: the connection is proxied to the browser"
+          },
+          "400": {
+            "description": "Not a WebSocket request, invalid header",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid Authorization header",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "No sessions:create in the team, kind not allowed, foreign Origin",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "queue_full, user_limit or rate_limited",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The browser failed to start",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "queue_timeout, shutting down, egress not enforced",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/cdp/{id}/devtools/browser": {
+      "get": {
+        "tags": [
+          "cdp"
+        ],
+        "summary": "`GET /cdp/{id}/devtools/browser`.",
+        "description": "WebSocket to the browser of an explicit CDP session; /cdp/{id}/devtools/page/{target} for a page, and the same under /cdp/{id}/t/{token}/. Client messages pass the FastSteer CDP filter. At most cdp.maxControlConnections connections per session.",
+        "operationId": "cdp_browser_doc",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Session id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching protocols"
+          },
+          "401": {
+            "description": "No valid session token or credentials",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Visible but not the owner, or a foreign Origin",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such session visible to the caller",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Not ready yet, or too many control connections",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Ended",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "sessionToken": []
+          },
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/cdp/{id}/json/version": {
+      "get": {
+        "tags": [
+          "cdp"
+        ],
+        "summary": "`GET /cdp/{id}/json/version`.",
+        "description": "DevTools /json/version of an explicit CDP session, with webSocketDebuggerUrl rewritten to the broker. The same works for /json/list, /json, /json/protocol, PUT /json/new?<url>, /json/activate/{target} and /json/close/{target}, and under /cdp/{id}/t/{token}/ with the session token in the path. Authentication: the session token (X-FastSteer-Session-Token or Authorization: Bearer fss_...) or the owner's Authorization. Every session token failure is the same 401.",
+        "operationId": "cdp_json_doc",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Session id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The browser's answer, URLs rewritten"
+          },
+          "401": {
+            "description": "No valid session token or credentials",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Visible but not the owner, or a foreign Origin",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such session visible to the caller, or no such endpoint",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Not ready yet",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Ended",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many failed session token checks",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "sessionToken": []
+          },
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/playwright": {
       "get": {
         "tags": [
@@ -261,6 +1024,103 @@
           }
         }
       },
+      "CreateSession": {
+        "type": "object",
+        "description": "`CreateSession`.",
+        "properties": {
+          "browser": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`chromium` (default)."
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`cdp` (default; the API creates CDP sessions only)."
+          },
+          "labels": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Labels; keys from the team's userLabels.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "ref": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Client ref: 1-64 of A-Z, a-z, 0-9, `.`, `_`, `-`."
+          },
+          "team": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Team; required when the caller may create in several."
+          },
+          "ttl": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Ttl",
+                "description": "Requested TTLs, at most the team's maximums."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "wait": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Wait until ready (default true)."
+          },
+          "waitSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Longest wait for a free slot, 1-600 seconds, at most the team's queue.maxWaitSeconds.",
+            "minimum": 0
+          }
+        }
+      },
+      "CreatedSession": {
+        "type": "object",
+        "description": "A created session with its session token (shown once).",
+        "required": [
+          "session",
+          "token",
+          "urls"
+        ],
+        "properties": {
+          "session": {
+            "$ref": "#/components/schemas/SessionView",
+            "description": "The session."
+          },
+          "token": {
+            "type": "string",
+            "description": "The session token (`fss_` and 43 characters)."
+          },
+          "urls": {
+            "$ref": "#/components/schemas/SessionUrls",
+            "description": "URLs."
+          }
+        }
+      },
       "EgressInfo": {
         "type": "object",
         "description": "Egress probe result.",
@@ -289,6 +1149,58 @@
           "status": {
             "type": "string",
             "description": "`unknown`, `enforced`, `notEnforced` or `skipped`."
+          }
+        }
+      },
+      "EgressRule": {
+        "type": "object",
+        "description": "An egress allow rule.",
+        "required": [
+          "ports"
+        ],
+        "properties": {
+          "cidr": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Destination CIDR."
+          },
+          "fqdn": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Destination host name (Cilium only)."
+          },
+          "namespace": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "In-cluster namespace."
+          },
+          "podSelector": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "In-cluster pod labels.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Ports."
           }
         }
       },
@@ -418,6 +1330,24 @@
           }
         }
       },
+      "Owner": {
+        "type": "object",
+        "description": "The owner of a session.",
+        "required": [
+          "name",
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`user`, `token` or `apiToken`."
+          },
+          "name": {
+            "type": "string",
+            "description": "Principal name."
+          }
+        }
+      },
       "PlaywrightInfo": {
         "type": "object",
         "description": "Supported Playwright versions.",
@@ -479,6 +1409,426 @@
             "description": "Pulled on every desired node."
           }
         }
+      },
+      "SessionLinks": {
+        "type": "object",
+        "description": "Links of a session.",
+        "required": [
+          "self"
+        ],
+        "properties": {
+          "self": {
+            "type": "string",
+            "description": "The session page."
+          }
+        }
+      },
+      "SessionList": {
+        "type": "object",
+        "description": "A page of sessions.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionView"
+            },
+            "description": "Sessions."
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The after value of the next page; null on the last page."
+          }
+        }
+      },
+      "SessionUrls": {
+        "type": "object",
+        "description": "URLs of a CDP session; the first two carry the session token.",
+        "required": [
+          "cdpWebSocket",
+          "cdpHttp",
+          "cdpWebSocketHeaderAuth",
+          "view"
+        ],
+        "properties": {
+          "cdpHttp": {
+            "type": "string",
+            "description": "DevTools HTTP base with the token in the path."
+          },
+          "cdpWebSocket": {
+            "type": "string",
+            "description": "Browser WebSocket with the token in the path."
+          },
+          "cdpWebSocketHeaderAuth": {
+            "type": "string",
+            "description": "Browser WebSocket for clients that send the token in a header."
+          },
+          "view": {
+            "type": "string",
+            "description": "The session page."
+          }
+        }
+      },
+      "SessionView": {
+        "type": "object",
+        "description": "A session.",
+        "required": [
+          "id",
+          "kind",
+          "browser",
+          "team",
+          "owner",
+          "state",
+          "version",
+          "image",
+          "labels",
+          "createdAt",
+          "ttl",
+          "expiresAt",
+          "attached",
+          "liveView",
+          "links"
+        ],
+        "properties": {
+          "attached": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Open control connections.",
+            "minimum": 0
+          },
+          "browser": {
+            "type": "string",
+            "description": "`chromium`, `firefox` or `webkit`."
+          },
+          "client": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The client's User-Agent, sanitized."
+          },
+          "createdAt": {
+            "type": "string",
+            "description": "Creation time."
+          },
+          "endMessage": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "End message from the pod status."
+          },
+          "endReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "End reason."
+          },
+          "endedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "End time."
+          },
+          "expiresAt": {
+            "type": "string",
+            "description": "createdAt + ttl.maxSeconds."
+          },
+          "id": {
+            "type": "string",
+            "description": "Session id (26 characters of a-z and 2-7)."
+          },
+          "idleSince": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Since when nothing is attached."
+          },
+          "image": {
+            "type": "string",
+            "description": "Image reference."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`playwright` or `cdp`."
+          },
+          "labels": {
+            "type": "object",
+            "description": "Labels.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "links": {
+            "$ref": "#/components/schemas/SessionLinks",
+            "description": "Links."
+          },
+          "liveView": {
+            "type": "boolean",
+            "description": "A live view is available."
+          },
+          "owner": {
+            "$ref": "#/components/schemas/Owner",
+            "description": "Owner."
+          },
+          "readyAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Ready time."
+          },
+          "ref": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Client ref."
+          },
+          "state": {
+            "type": "string",
+            "description": "`queued`, `starting`, `ready`, `ending` or `ended`."
+          },
+          "team": {
+            "type": "string",
+            "description": "Team."
+          },
+          "ttl": {
+            "$ref": "#/components/schemas/Ttl",
+            "description": "TTLs."
+          },
+          "version": {
+            "type": "string",
+            "description": "Playwright minor or Chrome major."
+          }
+        }
+      },
+      "TeamEgress": {
+        "type": "object",
+        "description": "Egress of a team (enforced by NetworkPolicy).",
+        "required": [
+          "internet",
+          "allow"
+        ],
+        "properties": {
+          "allow": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EgressRule"
+            },
+            "description": "Extra destinations."
+          },
+          "internet": {
+            "type": "boolean",
+            "description": "Public internet allowed."
+          }
+        }
+      },
+      "TeamInfo": {
+        "type": "object",
+        "description": "A team's usage and policy.",
+        "required": [
+          "name",
+          "active",
+          "starting",
+          "limit",
+          "queued",
+          "maxSessionsPerUser",
+          "queue",
+          "kinds",
+          "browsers",
+          "ttl",
+          "egress"
+        ],
+        "properties": {
+          "active": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Sessions ready or ending.",
+            "minimum": 0
+          },
+          "browsers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Allowed browsers."
+          },
+          "egress": {
+            "$ref": "#/components/schemas/TeamEgress",
+            "description": "Egress."
+          },
+          "kinds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Allowed kinds."
+          },
+          "limit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The team's session limit.",
+            "minimum": 0
+          },
+          "maxSessionsPerUser": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Per-user soft limit.",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string",
+            "description": "Team name."
+          },
+          "queue": {
+            "$ref": "#/components/schemas/TeamQueue",
+            "description": "Queue settings."
+          },
+          "queued": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Requests waiting on this replica.",
+            "minimum": 0
+          },
+          "starting": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Sessions starting.",
+            "minimum": 0
+          },
+          "ttl": {
+            "$ref": "#/components/schemas/TeamTtl",
+            "description": "TTL settings."
+          }
+        }
+      },
+      "TeamList": {
+        "type": "object",
+        "description": "Teams.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TeamInfo"
+            },
+            "description": "Teams."
+          }
+        }
+      },
+      "TeamQueue": {
+        "type": "object",
+        "description": "Queue settings of a team.",
+        "required": [
+          "maxLength",
+          "maxWaitSeconds"
+        ],
+        "properties": {
+          "maxLength": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Waiting requests per replica.",
+            "minimum": 0
+          },
+          "maxWaitSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Longest wait.",
+            "minimum": 0
+          }
+        }
+      },
+      "TeamTtl": {
+        "type": "object",
+        "description": "TTL settings of a team.",
+        "required": [
+          "idleDefaultSeconds",
+          "idleMaxSeconds",
+          "maxDefaultSeconds",
+          "maxMaxSeconds"
+        ],
+        "properties": {
+          "idleDefaultSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Idle TTL when none is asked for.",
+            "minimum": 0
+          },
+          "idleMaxSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Largest idle TTL.",
+            "minimum": 0
+          },
+          "maxDefaultSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Max TTL when none is asked for.",
+            "minimum": 0
+          },
+          "maxMaxSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Largest max TTL.",
+            "minimum": 0
+          }
+        }
+      },
+      "TokenRotated": {
+        "type": "object",
+        "description": "A new session token.",
+        "required": [
+          "token",
+          "urls"
+        ],
+        "properties": {
+          "token": {
+            "type": "string",
+            "description": "The new session token."
+          },
+          "urls": {
+            "$ref": "#/components/schemas/SessionUrls",
+            "description": "URLs with the new token."
+          }
+        }
+      },
+      "Ttl": {
+        "type": "object",
+        "description": "TTLs in seconds.",
+        "properties": {
+          "idleSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Idle TTL (CDP sessions: time without an attached connection).",
+            "minimum": 0
+          },
+          "maxSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Max TTL.",
+            "minimum": 0
+          }
+        }
       }
     },
     "securitySchemes": {
@@ -486,6 +1836,12 @@
         "type": "http",
         "scheme": "bearer",
         "description": "A static token, a managed API token or an OIDC access token"
+      },
+      "sessionToken": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "x-faststeer-session-token",
+        "description": "The session token (fss_...) of one session; also accepted as Authorization: Bearer or in the path /cdp/{id}/t/{token}/"
       }
     }
   },
@@ -495,8 +1851,16 @@
       "description": "Installation features"
     },
     {
+      "name": "sessions",
+      "description": "Sessions and teams"
+    },
+    {
       "name": "playwright",
       "description": "Playwright connections"
+    },
+    {
+      "name": "cdp",
+      "description": "Chrome DevTools Protocol connections"
     }
   ]
 }

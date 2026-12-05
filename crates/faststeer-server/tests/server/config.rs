@@ -75,7 +75,7 @@ fn valid_configuration_is_summarised() {
     assert_eq!(
         out,
         format!(
-            "{}: the configuration is valid\n  teams: web\n  Playwright versions: 1.65\n  static tokens: 3\n  platform store: memory\n",
+            "{}: the configuration is valid\n  teams: web\n  Playwright versions: 1.65\n  static tokens: 5\n  platform store: memory\n  OIDC: off\n",
             f.path("config.yaml")
         )
     );
@@ -86,16 +86,37 @@ fn kube_store_is_noted() {
     let f = with_config(&config_yaml().replace("store: memory", "store: kube"));
     let out = f.check().unwrap();
     assert!(
-        out.contains(
-            "platform store: kube\nnote: platform.store: kube is not wired in this build yet"
-        ),
+        out.contains("platform store: kube\n  OIDC: off\nnote: platform.store: kube is not wired in this build yet"),
         "{out}"
     );
     let f = with_config(&config_yaml().replace("store: memory", "store: postgres"));
     assert_eq!(
         f.check().unwrap_err(),
-        "platform.store: postgres is not available in this build yet; use memory"
+        "platform.store: postgres is not available in this build yet; use kube or memory"
     );
+}
+
+#[test]
+fn oidc_settings_come_from_the_environment() {
+    let f = Files::valid();
+    let mut env = f.env();
+    env.insert("FASTSTEER_OIDC_CLIENT_ID".into(), "faststeer".into());
+    let err = check_config(|k| env.get(k).cloned()).unwrap_err();
+    assert_eq!(
+        err,
+        "FASTSTEER_OIDC_CLIENT_ID is set but FASTSTEER_OIDC_ISSUER is not: OIDC needs an issuer"
+    );
+    env.insert(
+        "FASTSTEER_OIDC_ISSUER".into(),
+        "https://idp.example.com/realms/test".into(),
+    );
+    env.insert(
+        "FASTSTEER_OIDC_CLIENT_SECRET".into(),
+        "s3cret-value-0123".into(),
+    );
+    let out = check_config(|k| env.get(k).cloned()).unwrap();
+    assert!(out.contains("  OIDC: on\n"), "{out}");
+    assert!(!out.contains("s3cret"));
 }
 
 #[test]

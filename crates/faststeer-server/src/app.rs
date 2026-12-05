@@ -9,7 +9,7 @@ use axum::Router;
 use axum::http::{HeaderValue, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{any, get, post};
 use faststeer_core::config::Config;
 use faststeer_core::metrics as m;
 use faststeer_core::model::EndReason;
@@ -19,7 +19,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::state::{AppState, Wiring};
-use crate::{info, openapi, ops, playwright};
+use crate::{cdp, guard, info, openapi, ops, playwright, redact, sessions};
 
 /// Longest wait for session ends and audit writes once the connections are closed.
 pub const FINAL_FLUSH: Duration = Duration::from_secs(5);
@@ -39,7 +39,12 @@ async fn not_found() -> ApiError {
     ApiError::not_found("route")
 }
 
-/// The main router: Playwright, `/api/v1/info`, the platform routes, the OpenAPI document.
+/// The main router: Playwright, CDP, the REST API, the platform routes, the OpenAPI document.
+///
+/// Outermost first: [`redact::strip_path_token`] (before routing, so the path token never
+/// reaches the router, extractors or `OriginalUri`), [`redact::request_span`] (route templates in
+/// logs and traces), the `Host` allow-list, then the routes with the security headers and the
+/// HTTP metrics (by matched route template).
 pub fn router(state: AppState) -> Router {
     let https = state
         .cfg
@@ -52,18 +57,35 @@ pub fn router(state: AppState) -> Router {
         ..SecurityHeaders::default()
     });
     let oidc = state.platform.oidc_router::<AppState>();
-    Router::new()
+    let hosts = state.hosts.clone();
+    let routes = Router::new()
         .route(playwright::ROUTE, get(playwright::connect_latest))
         .route(playwright::ROUTE_MINOR, get(playwright::connect_minor))
+        .route(cdp::ROUTE, get(cdp::implicit))
+        .route(cdp::ROUTE_SESSION, any(cdp::session_route))
         .route("/api/v1/info", get(info::get_info))
+        .route(sessions::ROUTE, get(sessions::list).post(sessions::create))
+        .route(
+            sessions::ROUTE_ONE,
+            get(sessions::get_one).delete(sessions::delete_one),
+        )
+        .route(sessions::ROUTE_TOKEN, post(sessions::rotate_token))
+        .route(sessions::ROUTE_TEAMS, get(sessions::teams))
         .route("/api/openapi.json", get(openapi_json))
         .merge(franshub_auth::routes::<AppState>())
         .merge(oidc)
         .fallback(not_found)
         .with_state(state)
         .layer(middleware::from_fn_with_state(headers, security_headers))
-        .layer(middleware::from_fn(franshub_observe::http_metrics))
-        .layer(middleware::from_fn(franshub_observe::request_id))
+        .layer(middleware::from_fn(franshub_observe::http_metrics));
+    Router::new()
+        .fallback_service(routes)
+        .layer(middleware::from_fn_with_state(
+            hosts,
+            guard::host_allow_list,
+        ))
+        .layer(middleware::from_fn(redact::request_span))
+        .layer(middleware::from_fn(redact::strip_path_token))
 }
 
 /// Serves until `shutdown` completes, then drains: `/readyz` fails, no new connections are
@@ -77,9 +99,6 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send,
 ) -> anyhow::Result<()> {
     let state = AppState::new(cfg.clone(), platform, wiring);
-    state
-        .hooks
-        .follow_ends(state.backend.subscribe(), state.shutdown.clone());
     for t in &state.teams {
         metrics::gauge!(m::TEAM_LIMIT, "team" => t.name.as_str().to_string())
             .set(f64::from(t.max_sessions));

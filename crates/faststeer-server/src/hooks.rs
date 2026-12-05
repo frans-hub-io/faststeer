@@ -12,7 +12,7 @@ use faststeer_core::config::NavigationAudit;
 use faststeer_core::hooks::{CloseCause, ConnInfo, ConnKind, ConnStats, ProxyHooks};
 use faststeer_core::ids::{SessionId, TeamName};
 use faststeer_core::metrics::{self as m, direction};
-use faststeer_core::model::{EndReason, Owner, SessionEvent, SessionKind};
+use faststeer_core::model::{EndReason, Owner, SessionEvent, SessionKind, SessionState};
 use franshub_auth::Platform;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -83,6 +83,7 @@ pub struct ServerHooks {
     replica: String,
     navigation_audit: NavigationAudit,
     sessions: Mutex<HashMap<SessionId, SessionMeta>>,
+    watched: Mutex<HashMap<SessionId, CancellationToken>>,
     tasks: TaskTracker,
     open: AtomicUsize,
     me: Weak<ServerHooks>,
@@ -126,6 +127,7 @@ impl ServerHooks {
             replica,
             navigation_audit,
             sessions: Mutex::new(HashMap::new()),
+            watched: Mutex::new(HashMap::new()),
             tasks: TaskTracker::new(),
             open: AtomicUsize::new(0),
             me: me.clone(),
@@ -159,16 +161,74 @@ impl ServerHooks {
                 match ev {
                     Ok(SessionEvent::Ended(r)) => {
                         let Some(h) = me.upgrade() else { return };
-                        if let Some(m) = h.lock().get(&r.spec.id) {
-                            m.cancel.cancel();
-                        }
+                        h.session_gone(&r.spec.id, true);
                     }
-                    Ok(SessionEvent::Upserted(_)) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                    Ok(SessionEvent::Upserted(r)) if r.state == SessionState::Ending => {
+                        let Some(h) = me.upgrade() else { return };
+                        h.session_gone(&r.spec.id, false);
                     }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let Some(h) = me.upgrade() else { return };
+                        h.sweep_watched();
+                    }
+                    Ok(SessionEvent::Upserted(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => return,
                 }
             }
         });
+    }
+
+    fn session_gone(&self, id: &SessionId, ended: bool) {
+        if let Some(m) = self.lock().get(id) {
+            m.cancel.cancel();
+        }
+        let mut w = self.watched.lock().unwrap_or_else(|e| e.into_inner());
+        let t = if ended {
+            w.remove(id)
+        } else {
+            w.get(id).cloned()
+        };
+        if let Some(t) = t {
+            t.cancel();
+        }
+    }
+
+    /// After missed events: cancels and forgets the watches of sessions the backend no longer
+    /// knows as live.
+    fn sweep_watched(&self) {
+        let mut w = self.watched.lock().unwrap_or_else(|e| e.into_inner());
+        w.retain(|id, t| {
+            let live = self
+                .backend
+                .get(id)
+                .is_some_and(|r| r.state != SessionState::Ending && r.state != SessionState::Ended);
+            if !live {
+                t.cancel();
+            }
+            live
+        });
+    }
+
+    /// A token cancelled when the session starts ending (API, reaper, pod failure): the
+    /// `session_ended` signal of connections to explicit sessions. Already cancelled when the
+    /// backend no longer knows the session.
+    pub fn watch_session(&self, id: &SessionId) -> CancellationToken {
+        let t = {
+            let mut w = self.watched.lock().unwrap_or_else(|e| e.into_inner());
+            w.entry(id.clone()).or_default().clone()
+        };
+        let live = self
+            .backend
+            .get(id)
+            .is_some_and(|r| r.state != SessionState::Ending && r.state != SessionState::Ended);
+        if !live {
+            self.watched
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
+            t.cancel();
+        }
+        t
     }
 
     /// Gives up a registered session unless the proxy reported its connection open (then

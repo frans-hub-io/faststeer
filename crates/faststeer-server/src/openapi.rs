@@ -1,7 +1,9 @@
 //! The OpenAPI document (`faststeer openapi`, `GET /api/openapi.json`).
 
-use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
-use utoipa::{Modify, OpenApi};
+use std::collections::BTreeMap;
+
+use utoipa::openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder, SecurityScheme};
+use utoipa::{Modify, OpenApi, ToSchema};
 
 use crate::info::{
     ApiErrorBody, AuthInfo, CdpInfo, EgressInfo, Info, LimitsInfo, LiveViewInfo, PlaywrightInfo,
@@ -23,6 +25,13 @@ impl Modify for Bearer {
                     ))
                     .build(),
             ),
+        );
+        c.add_security_scheme(
+            "sessionToken",
+            SecurityScheme::ApiKey(ApiKey::Header(ApiKeyValue::with_description(
+                crate::session_auth::SESSION_TOKEN_HEADER,
+                "The session token (fss_...) of one session; also accepted as Authorization: Bearer or in the path /cdp/{id}/t/{token}/",
+            ))),
         );
     }
 }
@@ -64,16 +73,457 @@ pub fn playwright_doc() {}
 )]
 pub fn playwright_minor_doc() {}
 
+/// `POST /api/v1/sessions`.
+#[utoipa::path(
+    post,
+    path = "/api/v1/sessions",
+    tag = "sessions",
+    description = "Creates an explicit CDP session and returns its session token once. With wait (default true) the answer comes when the browser is ready (201); with wait false it comes at once (202, state queued) and the session starts in the background. The request waits in the team's queue when the team is at its limit, at most the team's queue.maxWaitSeconds or waitSeconds.",
+    request_body(content = CreateSessionDoc, description = "At most 16384 bytes", content_type = "application/json"),
+    params(("traceparent" = Option<String>, Header, description = "W3C trace context stored on the session")),
+    responses(
+        (status = 201, description = "Ready", body = CreatedSessionDoc),
+        (status = 202, description = "Accepted (wait false)", body = CreatedSessionDoc),
+        (status = 400, description = "Invalid field (details.field), or team_required (details.teams)", body = ApiErrorBody),
+        (status = 401, description = "No valid credentials", body = ApiErrorBody),
+        (status = 403, description = "No sessions:create in the team, kind_not_allowed, browser_not_allowed", body = ApiErrorBody),
+        (status = 413, description = "Body above the limit (details.limit in bytes)", body = ApiErrorBody),
+        (status = 429, description = "queue_full, user_limit or rate_limited, with Retry-After", body = ApiErrorBody),
+        (status = 502, description = "startup_failed (details.reason, details.message)", body = ApiErrorBody),
+        (status = 503, description = "queue_timeout, egress_not_enforced or unavailable", body = ApiErrorBody),
+    ),
+    security(("bearer" = []))
+)]
+pub fn create_session_doc() {}
+
+/// `GET /api/v1/sessions`.
+#[utoipa::path(
+    get,
+    path = "/api/v1/sessions",
+    tag = "sessions",
+    description = "Sessions of the teams where the caller has sessions:read, newest first. Sessions waiting in a queue are not listed.",
+    params(
+        ("team" = Option<String>, Query, description = "Only this team (403 without sessions:read there)"),
+        ("owner" = Option<String>, Query, description = "me: only the caller's sessions"),
+        ("state" = Option<String>, Query, description = "starting, ready, ending (ended with ended=true)"),
+        ("kind" = Option<String>, Query, description = "playwright or cdp"),
+        ("limit" = Option<u32>, Query, description = "Page size, default 50, clamped to 1..limits.listMax (at most 200)"),
+        ("after" = Option<String>, Query, description = "The next value of the previous page"),
+        ("ended" = Option<bool>, Query, description = "true: recently ended sessions seen by this replica"),
+    ),
+    responses(
+        (status = 200, description = "A page of sessions", body = SessionListDoc),
+        (status = 400, description = "Invalid query parameter (details.field)", body = ApiErrorBody),
+        (status = 401, description = "No valid credentials", body = ApiErrorBody),
+        (status = 403, description = "No sessions:read in the team or in any team", body = ApiErrorBody),
+    ),
+    security(("bearer" = []))
+)]
+pub fn list_sessions_doc() {}
+
+/// `GET /api/v1/sessions/{id}`.
+#[utoipa::path(
+    get,
+    path = "/api/v1/sessions/{id}",
+    tag = "sessions",
+    description = "One session, for its owner, a holder of its session token, or a member of its team with sessions:read. A session token failure is always the same 401; a session the caller may not see is 404.",
+    params(("id" = String, Path, description = "Session id")),
+    responses(
+        (status = 200, description = "The session", body = SessionViewDoc),
+        (status = 401, description = "No valid credentials or session token", body = ApiErrorBody),
+        (status = 404, description = "No such session visible to the caller", body = ApiErrorBody),
+        (status = 429, description = "Too many failed session token checks, with Retry-After", body = ApiErrorBody),
+    ),
+    security(("bearer" = []), ("sessionToken" = []))
+)]
+pub fn get_session_doc() {}
+
+/// `DELETE /api/v1/sessions/{id}`.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/sessions/{id}",
+    tag = "sessions",
+    description = "Ends a session: its owner, a holder of its session token, or a member of its team with sessions:end.",
+    params(("id" = String, Path, description = "Session id")),
+    responses(
+        (status = 202, description = "Ending"),
+        (status = 204, description = "Already ended"),
+        (status = 401, description = "No valid credentials or session token", body = ApiErrorBody),
+        (status = 403, description = "Visible but not allowed", body = ApiErrorBody),
+        (status = 404, description = "No such session visible to the caller", body = ApiErrorBody),
+    ),
+    security(("bearer" = []), ("sessionToken" = []))
+)]
+pub fn delete_session_doc() {}
+
+/// `POST /api/v1/sessions/{id}/token`.
+#[utoipa::path(
+    post,
+    path = "/api/v1/sessions/{id}/token",
+    tag = "sessions",
+    description = "Issues a new session token; the old one stops working. For the owner or a member of the team with sessions:end, not for token holders.",
+    params(("id" = String, Path, description = "Session id")),
+    responses(
+        (status = 200, description = "The new token and its URLs", body = TokenRotatedDoc),
+        (status = 400, description = "The session has no token (implicit session)", body = ApiErrorBody),
+        (status = 401, description = "No valid credentials", body = ApiErrorBody),
+        (status = 403, description = "Visible but not allowed (session tokens cannot rotate themselves)", body = ApiErrorBody),
+        (status = 404, description = "No such session visible to the caller", body = ApiErrorBody),
+    ),
+    security(("bearer" = []))
+)]
+pub fn rotate_token_doc() {}
+
+/// `GET /api/v1/teams`.
+#[utoipa::path(
+    get,
+    path = "/api/v1/teams",
+    tag = "sessions",
+    description = "Usage and policy of the teams where the caller may read or create sessions. queued counts requests waiting on this replica.",
+    responses(
+        (status = 200, description = "Teams", body = TeamListDoc),
+        (status = 401, description = "No valid credentials", body = ApiErrorBody),
+    ),
+    security(("bearer" = []))
+)]
+pub fn teams_doc() {}
+
+/// `GET /cdp`.
+#[utoipa::path(
+    get,
+    path = "/cdp",
+    tag = "cdp",
+    description = "WebSocket endpoint for an implicit CDP session (Puppeteer browserWSEndpoint, Playwright connectOverCDP): starts a fresh Chromium for the connection, proxies its browser socket and ends the session when the connection closes. Authorization header only. Team: X-FastSteer-Team or team; ref: X-FastSteer-Ref or ref; labels: X-FastSteer-Label; max TTL: X-FastSteer-Max-Seconds. Refusals before the upgrade are text/plain bodies starting with `FastSteer:`.",
+    responses(
+        (status = 101, description = "Switching protocols: the connection is proxied to the browser"),
+        (status = 400, description = "Not a WebSocket request, invalid header", body = String, content_type = "text/plain"),
+        (status = 401, description = "No valid Authorization header", body = String, content_type = "text/plain"),
+        (status = 403, description = "No sessions:create in the team, kind not allowed, foreign Origin", body = String, content_type = "text/plain"),
+        (status = 429, description = "queue_full, user_limit or rate_limited", body = String, content_type = "text/plain"),
+        (status = 502, description = "The browser failed to start", body = String, content_type = "text/plain"),
+        (status = 503, description = "queue_timeout, shutting down, egress not enforced", body = String, content_type = "text/plain"),
+    ),
+    security(("bearer" = []))
+)]
+pub fn cdp_implicit_doc() {}
+
+/// `GET /cdp/{id}/json/version`.
+#[utoipa::path(
+    get,
+    path = "/cdp/{id}/json/version",
+    tag = "cdp",
+    description = "DevTools /json/version of an explicit CDP session, with webSocketDebuggerUrl rewritten to the broker. The same works for /json/list, /json, /json/protocol, PUT /json/new?<url>, /json/activate/{target} and /json/close/{target}, and under /cdp/{id}/t/{token}/ with the session token in the path. Authentication: the session token (X-FastSteer-Session-Token or Authorization: Bearer fss_...) or the owner's Authorization. Every session token failure is the same 401.",
+    params(("id" = String, Path, description = "Session id")),
+    responses(
+        (status = 200, description = "The browser's answer, URLs rewritten"),
+        (status = 401, description = "No valid session token or credentials", body = String, content_type = "text/plain"),
+        (status = 403, description = "Visible but not the owner, or a foreign Origin", body = String, content_type = "text/plain"),
+        (status = 404, description = "No such session visible to the caller, or no such endpoint", body = String, content_type = "text/plain"),
+        (status = 409, description = "Not ready yet", body = String, content_type = "text/plain"),
+        (status = 410, description = "Ended", body = String, content_type = "text/plain"),
+        (status = 429, description = "Too many failed session token checks", body = String, content_type = "text/plain"),
+    ),
+    security(("sessionToken" = []), ("bearer" = []))
+)]
+pub fn cdp_json_doc() {}
+
+/// `GET /cdp/{id}/devtools/browser`.
+#[utoipa::path(
+    get,
+    path = "/cdp/{id}/devtools/browser",
+    tag = "cdp",
+    description = "WebSocket to the browser of an explicit CDP session; /cdp/{id}/devtools/page/{target} for a page, and the same under /cdp/{id}/t/{token}/. Client messages pass the FastSteer CDP filter. At most cdp.maxControlConnections connections per session.",
+    params(("id" = String, Path, description = "Session id")),
+    responses(
+        (status = 101, description = "Switching protocols"),
+        (status = 401, description = "No valid session token or credentials", body = String, content_type = "text/plain"),
+        (status = 403, description = "Visible but not the owner, or a foreign Origin", body = String, content_type = "text/plain"),
+        (status = 404, description = "No such session visible to the caller", body = String, content_type = "text/plain"),
+        (status = 409, description = "Not ready yet, or too many control connections", body = String, content_type = "text/plain"),
+        (status = 410, description = "Ended", body = String, content_type = "text/plain"),
+    ),
+    security(("sessionToken" = []), ("bearer" = []))
+)]
+pub fn cdp_browser_doc() {}
+
+/// `CreateSession`.
+#[derive(ToSchema)]
+#[schema(as = CreateSession)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct CreateSessionDoc {
+    /// `cdp` (default; the API creates CDP sessions only).
+    kind: Option<String>,
+    /// Team; required when the caller may create in several.
+    team: Option<String>,
+    /// `chromium` (default).
+    browser: Option<String>,
+    /// Requested TTLs, at most the team's maximums.
+    ttl: Option<TtlDoc>,
+    /// Client ref: 1-64 of A-Z, a-z, 0-9, `.`, `_`, `-`.
+    #[serde(rename = "ref")]
+    client_ref: Option<String>,
+    /// Labels; keys from the team's userLabels.
+    labels: Option<BTreeMap<String, String>>,
+    /// Wait until ready (default true).
+    wait: Option<bool>,
+    /// Longest wait for a free slot, 1-600 seconds, at most the team's queue.maxWaitSeconds.
+    wait_seconds: Option<u64>,
+}
+
+/// TTLs in seconds.
+#[derive(ToSchema)]
+#[schema(as = Ttl)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct TtlDoc {
+    /// Idle TTL (CDP sessions: time without an attached connection).
+    idle_seconds: Option<u64>,
+    /// Max TTL.
+    max_seconds: Option<u64>,
+}
+
+/// The owner of a session.
+#[derive(ToSchema)]
+#[schema(as = Owner)]
+#[allow(dead_code)]
+pub struct OwnerDoc {
+    /// Principal name.
+    name: String,
+    /// `user`, `token` or `apiToken`.
+    kind: String,
+}
+
+/// Links of a session.
+#[derive(ToSchema)]
+#[schema(as = SessionLinks)]
+#[allow(dead_code)]
+pub struct LinksDoc {
+    /// The session page.
+    #[serde(rename = "self")]
+    self_: String,
+}
+
+/// A session.
+#[derive(ToSchema)]
+#[schema(as = SessionView)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct SessionViewDoc {
+    /// Session id (26 characters of a-z and 2-7).
+    id: String,
+    /// `playwright` or `cdp`.
+    kind: String,
+    /// `chromium`, `firefox` or `webkit`.
+    browser: String,
+    /// Team.
+    team: String,
+    /// Owner.
+    owner: OwnerDoc,
+    /// `queued`, `starting`, `ready`, `ending` or `ended`.
+    state: String,
+    /// Playwright minor or Chrome major.
+    version: String,
+    /// Image reference.
+    image: String,
+    /// The client's User-Agent, sanitized.
+    client: Option<String>,
+    /// Client ref.
+    #[serde(rename = "ref")]
+    client_ref: Option<String>,
+    /// Labels.
+    labels: BTreeMap<String, String>,
+    /// Creation time.
+    created_at: String,
+    /// Ready time.
+    ready_at: Option<String>,
+    /// End time.
+    ended_at: Option<String>,
+    /// TTLs.
+    ttl: TtlDoc,
+    /// createdAt + ttl.maxSeconds.
+    expires_at: String,
+    /// Open control connections.
+    attached: u32,
+    /// Since when nothing is attached.
+    idle_since: Option<String>,
+    /// End reason.
+    end_reason: Option<String>,
+    /// End message from the pod status.
+    end_message: Option<String>,
+    /// A live view is available.
+    live_view: bool,
+    /// Links.
+    links: LinksDoc,
+}
+
+/// URLs of a CDP session; the first two carry the session token.
+#[derive(ToSchema)]
+#[schema(as = SessionUrls)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct SessionUrlsDoc {
+    /// Browser WebSocket with the token in the path.
+    cdp_web_socket: String,
+    /// DevTools HTTP base with the token in the path.
+    cdp_http: String,
+    /// Browser WebSocket for clients that send the token in a header.
+    cdp_web_socket_header_auth: String,
+    /// The session page.
+    view: String,
+}
+
+/// A created session with its session token (shown once).
+#[derive(ToSchema)]
+#[schema(as = CreatedSession)]
+#[allow(dead_code)]
+pub struct CreatedSessionDoc {
+    /// The session.
+    session: SessionViewDoc,
+    /// The session token (`fss_` and 43 characters).
+    token: String,
+    /// URLs.
+    urls: SessionUrlsDoc,
+}
+
+/// A new session token.
+#[derive(ToSchema)]
+#[schema(as = TokenRotated)]
+#[allow(dead_code)]
+pub struct TokenRotatedDoc {
+    /// The new session token.
+    token: String,
+    /// URLs with the new token.
+    urls: SessionUrlsDoc,
+}
+
+/// A page of sessions.
+#[derive(ToSchema)]
+#[schema(as = SessionList)]
+#[allow(dead_code)]
+pub struct SessionListDoc {
+    /// Sessions.
+    items: Vec<SessionViewDoc>,
+    /// The after value of the next page; null on the last page.
+    next: Option<String>,
+}
+
+/// Queue settings of a team.
+#[derive(ToSchema)]
+#[schema(as = TeamQueue)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct TeamQueueDoc {
+    /// Waiting requests per replica.
+    max_length: u32,
+    /// Longest wait.
+    max_wait_seconds: u64,
+}
+
+/// TTL settings of a team.
+#[derive(ToSchema)]
+#[schema(as = TeamTtl)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct TeamTtlDoc {
+    /// Idle TTL when none is asked for.
+    idle_default_seconds: u64,
+    /// Largest idle TTL.
+    idle_max_seconds: u64,
+    /// Max TTL when none is asked for.
+    max_default_seconds: u64,
+    /// Largest max TTL.
+    max_max_seconds: u64,
+}
+
+/// An egress allow rule.
+#[derive(ToSchema)]
+#[schema(as = EgressRule)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct EgressRuleDoc {
+    /// Destination CIDR.
+    cidr: Option<String>,
+    /// Destination host name (Cilium only).
+    fqdn: Option<String>,
+    /// In-cluster namespace.
+    namespace: Option<String>,
+    /// In-cluster pod labels.
+    pod_selector: Option<BTreeMap<String, String>>,
+    /// Ports.
+    ports: Vec<u16>,
+}
+
+/// Egress of a team (enforced by NetworkPolicy).
+#[derive(ToSchema)]
+#[schema(as = TeamEgress)]
+#[allow(dead_code)]
+pub struct TeamEgressDoc {
+    /// Public internet allowed.
+    internet: bool,
+    /// Extra destinations.
+    allow: Vec<EgressRuleDoc>,
+}
+
+/// A team's usage and policy.
+#[derive(ToSchema)]
+#[schema(as = TeamInfo)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct TeamInfoDoc {
+    /// Team name.
+    name: String,
+    /// Sessions ready or ending.
+    active: u32,
+    /// Sessions starting.
+    starting: u32,
+    /// The team's session limit.
+    limit: u32,
+    /// Requests waiting on this replica.
+    queued: u32,
+    /// Per-user soft limit.
+    max_sessions_per_user: u32,
+    /// Queue settings.
+    queue: TeamQueueDoc,
+    /// Allowed kinds.
+    kinds: Vec<String>,
+    /// Allowed browsers.
+    browsers: Vec<String>,
+    /// TTL settings.
+    ttl: TeamTtlDoc,
+    /// Egress.
+    egress: TeamEgressDoc,
+}
+
+/// Teams.
+#[derive(ToSchema)]
+#[schema(as = TeamList)]
+#[allow(dead_code)]
+pub struct TeamListDoc {
+    /// Teams.
+    items: Vec<TeamInfoDoc>,
+}
+
 /// The API description.
 #[derive(OpenApi)]
 #[openapi(
     info(title = "FastSteer", description = "Kubernetes-native browser session broker for Playwright tests and AI agents", license(name = "Apache-2.0")),
-    paths(crate::info::get_info, playwright_doc, playwright_minor_doc),
-    components(schemas(Info, PlaywrightInfo, CdpInfo, LiveViewInfo, EgressInfo, PrepullInfo, LimitsInfo, AuthInfo, ApiErrorBody)),
+    paths(
+        crate::info::get_info, playwright_doc, playwright_minor_doc,
+        create_session_doc, list_sessions_doc, get_session_doc, delete_session_doc, rotate_token_doc, teams_doc,
+        cdp_implicit_doc, cdp_json_doc, cdp_browser_doc,
+    ),
+    components(schemas(
+        Info, PlaywrightInfo, CdpInfo, LiveViewInfo, EgressInfo, PrepullInfo, LimitsInfo, AuthInfo, ApiErrorBody,
+        CreateSessionDoc, TtlDoc, OwnerDoc, LinksDoc, SessionViewDoc, SessionUrlsDoc, CreatedSessionDoc, TokenRotatedDoc,
+        SessionListDoc, TeamQueueDoc, TeamTtlDoc, EgressRuleDoc, TeamEgressDoc, TeamInfoDoc, TeamListDoc,
+    )),
     modifiers(&Bearer),
     tags(
         (name = "info", description = "Installation features"),
+        (name = "sessions", description = "Sessions and teams"),
         (name = "playwright", description = "Playwright connections"),
+        (name = "cdp", description = "Chrome DevTools Protocol connections"),
     )
 )]
 pub struct ApiDoc;
@@ -104,12 +554,79 @@ mod tests {
     #[test]
     fn document_lists_routes() {
         let v: serde_json::Value = serde_json::from_str(&json()).unwrap();
-        for p in ["/api/v1/info", "/playwright", "/playwright/{minor}"] {
+        for p in [
+            "/api/v1/info",
+            "/playwright",
+            "/playwright/{minor}",
+            "/api/v1/sessions",
+            "/api/v1/sessions/{id}",
+            "/api/v1/sessions/{id}/token",
+            "/api/v1/teams",
+            "/cdp",
+            "/cdp/{id}/json/version",
+            "/cdp/{id}/devtools/browser",
+        ] {
             assert!(v["paths"].get(p).is_some(), "{p}");
         }
         assert_eq!(
             v["components"]["securitySchemes"]["bearer"]["scheme"],
             "bearer"
+        );
+    }
+
+    fn props(v: &serde_json::Value, schema: &str) -> Vec<String> {
+        let mut k: Vec<String> = v["components"]["schemas"][schema]["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("schema {schema}"))
+            .keys()
+            .cloned()
+            .collect();
+        k.sort();
+        k
+    }
+
+    fn keys(v: &serde_json::Value) -> Vec<String> {
+        let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        k.sort();
+        k
+    }
+
+    #[test]
+    fn schemas_match_the_serialized_shapes() {
+        use faststeer_core::ids::SessionToken;
+        use faststeer_core::model::{SessionUrls, SessionView};
+        use faststeer_core::policy::TeamPolicy;
+        let doc: serde_json::Value = serde_json::from_str(&json()).unwrap();
+        let spec = faststeer_core::testing::fixtures::cdp_spec("web", "alice@example.com");
+        let rec = crate::scheduler::queued_record(&spec);
+        let url = url::Url::parse("https://faststeer.example.com").unwrap();
+        let view = serde_json::to_value(SessionView::from_record(&rec, &url)).unwrap();
+        assert_eq!(props(&doc, "SessionView"), keys(&view));
+        assert_eq!(props(&doc, "Owner"), keys(&view["owner"]));
+        assert_eq!(props(&doc, "Ttl"), keys(&view["ttl"]));
+        assert_eq!(props(&doc, "SessionLinks"), keys(&view["links"]));
+        let urls = serde_json::to_value(SessionUrls::for_cdp(
+            &url,
+            &spec.id,
+            &SessionToken::generate(),
+        ))
+        .unwrap();
+        assert_eq!(props(&doc, "SessionUrls"), keys(&urls));
+        let team = TeamPolicy::builtin(faststeer_core::ids::TeamName::parse("web").unwrap());
+        let egress = serde_json::to_value(&team.egress).unwrap();
+        assert_eq!(props(&doc, "TeamEgress"), keys(&egress));
+        assert_eq!(
+            props(&doc, "CreateSession"),
+            [
+                "browser",
+                "kind",
+                "labels",
+                "ref",
+                "team",
+                "ttl",
+                "wait",
+                "waitSeconds"
+            ]
         );
     }
 }
