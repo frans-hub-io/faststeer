@@ -8,7 +8,10 @@ use std::sync::Arc;
 use faststeer_core::access::{PERMISSIONS, PermissionScope, ROLES};
 use faststeer_core::config::{self, Config, ConfigError, StoreKind};
 use franshub_access::{AccessPolicy, AuditStore, Catalog};
-use franshub_auth::{MemoryTokenStore, Platform, PlatformSettings, StaticScopes, StaticTokens};
+use franshub_auth::{Platform, PlatformSettings, StaticScopes, StaticTokens};
+use franshub_oidc::{CALLBACK_PATH, Oidc, OidcConfig, OidcRuntime, OidcSettings};
+
+use crate::stores::Stores;
 
 /// A start-up error: one line naming its source.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +70,31 @@ pub struct Loaded {
     pub policy: Arc<AccessPolicy>,
     /// Static tokens.
     pub static_tokens: StaticTokens,
+    /// OIDC settings from `FASTSTEER_OIDC_*`, when the issuer is set.
+    pub oidc: Option<OidcConfig>,
+}
+
+/// Reads `FASTSTEER_OIDC_*`; the redirect URL defaults to `server.publicUrl` + `/auth/callback`.
+pub fn oidc_config(
+    lookup: &impl Fn(&str) -> Option<String>,
+    cfg: &Config,
+) -> Result<Option<OidcConfig>, SetupError> {
+    let env = |k: &str| lookup(k);
+    let Some(mut c) = OidcConfig::from_env(config::env::OIDC_PREFIX, &env)
+        .map_err(|e| SetupError(format!("{e:#}")))?
+    else {
+        return Ok(None);
+    };
+    if c.redirect_url.is_empty() {
+        let Some(base) = &cfg.server.public_url else {
+            return Err(SetupError(
+                "server.publicUrl: required with OIDC (FASTSTEER_OIDC_ISSUER is set)".into(),
+            ));
+        };
+        c.redirect_url = format!("{}{CALLBACK_PATH}", base.as_str().trim_end_matches('/'));
+    }
+    OidcSettings::new(c.clone()).map_err(|e| SetupError(format!("FASTSTEER_OIDC_*: {e:#}")))?;
+    Ok(Some(c))
 }
 
 /// Loads the configuration (`FASTSTEER_CONFIG` and the other overrides read through `lookup`),
@@ -80,11 +108,13 @@ pub fn load(lookup: impl Fn(&str) -> Option<String>) -> Result<Loaded, SetupErro
         .map_err(|e| SetupError(format!("platform.accessFile: {e}")))?;
     let tokens_file = cfg.platform.static_tokens_file.clone();
     let static_tokens = load_static_tokens(&tokens_file, &policy)?;
+    let oidc = oidc_config(&lookup, &cfg)?;
     Ok(Loaded {
         config_file,
         cfg: Arc::new(cfg),
         policy: Arc::new(policy),
         static_tokens,
+        oidc,
     })
 }
 
@@ -103,31 +133,38 @@ fn load_static_tokens(path: &Path, policy: &AccessPolicy) -> Result<StaticTokens
 pub struct BuiltPlatform {
     /// The platform.
     pub platform: Arc<Platform>,
+    /// The OIDC runtime, when OIDC is configured; `serve` starts it (discovery) before
+    /// listening.
+    pub oidc: Option<Arc<OidcRuntime>>,
     /// One line per remark, for the log and `check-config`.
     pub notes: Vec<String>,
 }
 
-/// Builds the platform: static tokens, managed tokens in memory, audit to `audit`, the teams
-/// as scopes and the allowed origins.
+/// Builds the platform: static tokens, managed tokens and OIDC sign-ins in `stores`, OIDC from
+/// `FASTSTEER_OIDC_*`, audit to `audit`, the teams as scopes and the allowed origins. The OIDC
+/// runtime is built but not started (no network here).
 pub fn platform(
     loaded: Loaded,
     audit: Arc<dyn AuditStore>,
+    stores: Stores,
 ) -> Result<(BuiltPlatform, Arc<Config>), SetupError> {
     let Loaded {
         cfg,
         policy,
         static_tokens,
+        oidc,
         ..
     } = loaded;
     let mut notes = Vec::new();
     match cfg.platform.store {
         StoreKind::Memory => {}
-        StoreKind::Kube => notes.push(
-            "platform.store: kube is not wired in this build yet; managed tokens are kept in memory and lost on restart".into(),
+        StoreKind::Kube if !stores.shared => notes.push(
+            "platform.store: kube is not wired in this build yet; managed tokens and sign-ins are kept in memory, lost on restart and not shared between replicas".into(),
         ),
+        StoreKind::Kube => {}
         StoreKind::Postgres => {
             return Err(SetupError(
-                "platform.store: postgres is not available in this build yet; use memory".into(),
+                "platform.store: postgres is not available in this build yet; use kube or memory".into(),
             ));
         }
     }
@@ -136,23 +173,40 @@ pub fn platform(
         .iter()
         .map(|t| t.as_str().to_string())
         .collect();
-    let platform = Platform::builder(policy)
+    let origins = cfg.effective_allowed_origins();
+    let rt = match oidc {
+        None => None,
+        Some(c) => {
+            let settings =
+                OidcSettings::new(c).map_err(|e| SetupError(format!("FASTSTEER_OIDC_*: {e:#}")))?;
+            let client =
+                Oidc::new(settings).map_err(|e| SetupError(format!("FASTSTEER_OIDC_*: {e:#}")))?;
+            Some(Arc::new(
+                OidcRuntime::new(client, stores.sessions.clone(), policy.clone())
+                    .with_audit(audit.clone())
+                    .with_allowed_origins(origins.clone()),
+            ))
+        }
+    };
+    let mut b = Platform::builder(policy)
         .static_tokens(static_tokens)
-        .managed_tokens(
-            Arc::new(MemoryTokenStore::default()),
-            &cfg.platform.token_prefix,
-        )
+        .managed_tokens(stores.tokens.clone(), &cfg.platform.token_prefix)
         .audit(audit)
         .scopes(Arc::new(StaticScopes(teams)))
         .settings(PlatformSettings {
-            allowed_origins: cfg.effective_allowed_origins(),
+            allowed_origins: origins,
             ..PlatformSettings::default()
-        })
+        });
+    if let Some(rt) = &rt {
+        b = b.oidc(rt.clone());
+    }
+    let platform = b
         .build()
         .map_err(|e| SetupError(format!("platform: {e:#}")))?;
     Ok((
         BuiltPlatform {
             platform: Arc::new(platform),
+            oidc: rt,
             notes,
         },
         cfg,

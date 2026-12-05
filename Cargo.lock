@@ -791,6 +791,8 @@ dependencies = [
  "franshub-auth",
  "franshub-http",
  "franshub-observe",
+ "franshub-oidc",
+ "franshub-redact",
  "futures",
  "http-body-util",
  "hyper",
@@ -804,8 +806,10 @@ dependencies = [
  "tokio-util",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "url",
  "utoipa",
+ "uuid",
 ]
 
 [[package]]
@@ -946,6 +950,16 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "franshub-redact"
+version = "0.1.0"
+source = "git+https://github.com/frans-hub-io/franshub-platform?rev=7d774e8684fd8c2afe8062988ca53ac8e9ebdaab#7d774e8684fd8c2afe8062988ca53ac8e9ebdaab"
+dependencies = [
+ "aho-corasick",
+ "regex",
+ "serde_json",
 ]
 
 [[package]]

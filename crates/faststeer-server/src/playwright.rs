@@ -12,7 +12,7 @@ use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, Response, header};
-use faststeer_core::audit::{AttachAuth, AuditRecord};
+use faststeer_core::audit::{AttachAuth, AuditRecord, DenyReason};
 use faststeer_core::error::{ErrorCode, ErrorReply};
 use faststeer_core::hooks::{ConnInfo, ConnKind, ProxyHooks};
 use faststeer_core::ids::{ClientRef, SessionId, TeamName};
@@ -23,15 +23,15 @@ use faststeer_core::model::{
 use faststeer_core::playwright::{
     ImageMap, UaVersion, parse_user_agent, request_version_label, sanitize_client,
 };
-use faststeer_core::policy::{self, TtlRequest};
+use faststeer_core::policy::{self, TeamPolicy, TtlRequest};
 use tokio_util::sync::CancellationToken;
 
 use crate::audit::Actor;
 use crate::hooks::{Release, SessionMeta, close_reason};
 use crate::proxy::{self, PlaywrightTarget, Stop, UpgradeOutcome};
-use crate::refusal;
 use crate::scheduler::{Admission, EndGuard};
 use crate::state::AppState;
+use crate::{guard, refusal};
 
 /// Route template of the plain route (logs and metrics).
 pub const ROUTE: &str = "/playwright";
@@ -76,7 +76,7 @@ struct Prepared {
     spec: SessionSpec,
     actor: Actor,
     dropped: Vec<&'static str>,
-    limit: u32,
+    team: TeamPolicy,
     launch_options: Option<String>,
     expose_network: Option<String>,
 }
@@ -108,7 +108,7 @@ fn early_version_label(images: &ImageMap, ua: &UaVersion, path: Option<Playwrigh
     }
 }
 
-fn query_pairs(req: &Parts) -> Vec<(String, String)> {
+pub(crate) fn query_pairs(req: &Parts) -> Vec<(String, String)> {
     req.uri
         .query()
         .map(|q| {
@@ -123,7 +123,7 @@ fn query_value<'a>(q: &'a [(String, String)], key: &str) -> Option<&'a str> {
     q.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
 }
 
-fn header_text(h: &HeaderMap, name: &str) -> Result<Option<String>, ErrorReply> {
+pub(crate) fn header_text(h: &HeaderMap, name: &str) -> Result<Option<String>, ErrorReply> {
     match h.get(name) {
         None => Ok(None),
         Some(v) => v.to_str().map(|s| Some(s.trim().to_string())).map_err(|_| {
@@ -132,7 +132,7 @@ fn header_text(h: &HeaderMap, name: &str) -> Result<Option<String>, ErrorReply> 
     }
 }
 
-fn header_or_query(
+pub(crate) fn header_or_query(
     h: &HeaderMap,
     name: &str,
     q: &[(String, String)],
@@ -151,7 +151,7 @@ fn header_or_query(
     }
 }
 
-fn is_websocket_upgrade(h: &HeaderMap) -> bool {
+pub(crate) fn is_websocket_upgrade(h: &HeaderMap) -> bool {
     let upgrade = h
         .get(header::UPGRADE)
         .and_then(|v| v.to_str().ok())
@@ -302,7 +302,7 @@ async fn prepare(
         spec,
         actor: Actor::from_principal(principal),
         dropped: filtered.dropped,
-        limit: team_policy.max_sessions,
+        team: team_policy.clone(),
         launch_options: filtered.header,
         expose_network,
     })
@@ -325,15 +325,26 @@ async fn connect(s: AppState, path_minor: Option<String>, req: Request) -> Respo
         );
     }
     let (parts, body) = req.into_parts();
-    let p = match prepare(&s, &ua, path_minor.as_deref(), &parts, &mut labels).await {
-        Ok(p) => p,
-        Err(r) => return refuse(&labels, r),
-    };
     let remote = parts
         .extensions
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0.ip())
         .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    if !guard::ws_origin_allowed(&parts.headers, &s.ws_origins) {
+        s.hooks.audit(
+            Actor {
+                name: "anonymous".into(),
+                kind: "none".into(),
+                roles: String::new(),
+            },
+            AuditRecord::session_denied(None, None, ROUTE, DenyReason::Origin, remote),
+        );
+        return refuse(&labels, guard::foreign_origin());
+    }
+    let p = match prepare(&s, &ua, path_minor.as_deref(), &parts, &mut labels).await {
+        Ok(p) => p,
+        Err(r) => return refuse(&labels, r),
+    };
     let spec = &p.spec;
     let mut guard = EndGuard::new(s.hooks.clone());
     let started = Instant::now();
@@ -344,7 +355,8 @@ async fn connect(s: AppState, path_minor: Option<String>, req: Request) -> Respo
                 spec,
                 actor: &p.actor,
                 dropped: &p.dropped,
-                limit: p.limit,
+                team: &p.team,
+                max_wait: None,
             },
             &mut guard,
         )

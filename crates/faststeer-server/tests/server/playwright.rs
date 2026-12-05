@@ -177,6 +177,7 @@ async fn plain_http_is_400() {
     let (_, app) = accept();
     let req = axum::http::Request::builder()
         .uri("/playwright")
+        .header(header::HOST, "faststeer.example.com")
         .header(header::AUTHORIZATION, format!("Bearer {CI_TOKEN}"))
         .header(header::USER_AGENT, UA_165)
         .body(Body::empty())
@@ -362,11 +363,15 @@ async fn upstream_rejection_is_passed_through_and_ends_the_session() {
 }
 
 #[tokio::test]
-async fn team_at_its_limit_is_429_queue_full() {
+async fn team_at_its_limit_without_a_queue_is_429_queue_full() {
     let proxy = FakeProxy::new(Mode::Accept);
     let mut knobs = FakeKnobs::default();
     knobs.slots.insert(TeamName::parse("web").unwrap(), 0);
-    let app = TestApp::new(knobs, proxy.clone());
+    let app = TestApp::with_config(
+        &yaml_with("    queue: {maxLength: 0}\n"),
+        knobs,
+        proxy.clone(),
+    );
     let (status, headers, body) = app
         .send(authed("/playwright", CI_TOKEN).body(Body::empty()).unwrap())
         .await;

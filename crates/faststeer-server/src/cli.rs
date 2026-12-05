@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use faststeer_core::config::{LogFormat, ReplicaEnv};
+use faststeer_core::config::{Config, LogFormat, ReplicaEnv};
 use faststeer_core::metrics as m;
 use franshub_observe::{LONG_DURATION_BUCKETS, TelemetryConfig};
 
@@ -14,8 +14,10 @@ use faststeer_k8s::KubeBackend;
 use tokio_util::sync::CancellationToken;
 
 use crate::audit::{AuditOut, LineAudit};
+use crate::cdp_proxy::Unwired;
 use crate::proxy::Proxy;
 use crate::state::Wiring;
+use crate::stores::Stores;
 use crate::{app, openapi, setup};
 
 /// Kubernetes-native browser session broker for Playwright tests and AI agents.
@@ -105,8 +107,13 @@ pub fn check_config(lookup: impl Fn(&str) -> Option<String>) -> Result<String, S
         .collect();
     let tokens = loaded.static_tokens.len();
     let store = format!("{:?}", loaded.cfg.platform.store).to_lowercase();
-    let (built, _) = setup::platform(loaded, Arc::new(LineAudit::new(AuditOut::Off)))
-        .map_err(|e| e.to_string())?;
+    let oidc = if loaded.oidc.is_some() { "on" } else { "off" };
+    let (built, _) = setup::platform(
+        loaded,
+        Arc::new(LineAudit::new(AuditOut::Off)),
+        Stores::memory(),
+    )
+    .map_err(|e| e.to_string())?;
     let list = |v: &[String]| {
         if v.is_empty() {
             "none".to_string()
@@ -115,7 +122,7 @@ pub fn check_config(lookup: impl Fn(&str) -> Option<String>) -> Result<String, S
         }
     };
     let mut out = format!(
-        "{file}: the configuration is valid\n  teams: {}\n  Playwright versions: {}\n  static tokens: {tokens}\n  platform store: {store}\n",
+        "{file}: the configuration is valid\n  teams: {}\n  Playwright versions: {}\n  static tokens: {tokens}\n  platform store: {store}\n  OIDC: {oidc}\n",
         list(&teams),
         list(&versions),
     );
@@ -176,14 +183,22 @@ async fn run(loaded: setup::Loaded, replica: ReplicaEnv) -> anyhow::Result<()> {
     } else {
         AuditOut::Off
     };
-    let (built, cfg) = setup::platform(loaded, Arc::new(LineAudit::new(out)))?;
-    for n in &built.notes {
-        tracing::warn!("{n}");
-    }
     let stop = CancellationToken::new();
     let client = kube::Client::try_default()
         .await
         .context("connecting to the Kubernetes API (in-cluster service account or kubeconfig)")?;
+    let stores = platform_stores(&client, &replica, &loaded.cfg);
+    let (built, cfg) = setup::platform(loaded, Arc::new(LineAudit::new(out)), stores.clone())?;
+    for n in &built.notes {
+        tracing::warn!("{n}");
+    }
+    if let Some(rt) = &built.oidc {
+        rt.start()
+            .await
+            .context("FASTSTEER_OIDC_ISSUER: OIDC discovery failed")?;
+    }
+    stores.spawn_maintenance(stop.clone());
+    spawn_token_maintenance(built.platform.clone(), stop.clone());
     let backend =
         KubeBackend::start(client, cfg.clone(), replica.replica.clone(), stop.clone()).await?;
     if !backend.wait_synced(CACHE_SYNC_TIMEOUT).await {
@@ -197,6 +212,7 @@ async fn run(loaded: setup::Loaded, replica: ReplicaEnv) -> anyhow::Result<()> {
     let wiring = Wiring {
         backend,
         proxy: Arc::new(Proxy::default()),
+        cdp: Arc::new(Unwired),
         replica: replica.replica,
     };
     let metrics = franshub_observe::metrics_router(telemetry.prometheus.clone());
@@ -211,4 +227,23 @@ async fn run(loaded: setup::Loaded, replica: ReplicaEnv) -> anyhow::Result<()> {
     stop.cancel();
     telemetry.shutdown();
     result
+}
+
+/// The platform stores for `platform.store`. `kube` needs agent K's `KubeSecretStore`; until it
+/// is merged this answers the in-memory stores and `setup::platform` logs a note.
+fn platform_stores(_client: &kube::Client, _replica: &ReplicaEnv, _cfg: &Config) -> Stores {
+    Stores::memory()
+}
+
+/// Deletes old revoked and expired managed tokens hourly (`Platform::maintain`).
+fn spawn_token_maintenance(platform: Arc<franshub_auth::Platform>, stop: CancellationToken) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+        loop {
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = tick.tick() => platform.maintain().await,
+            }
+        }
+    });
 }
