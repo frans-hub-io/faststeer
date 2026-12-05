@@ -1,0 +1,9 @@
+image:
+  pullPolicy: IfNotPresent
+ipam:
+  mode: kubernetes
+operator:
+  replicas: 1
+hubble:
+  enabled: false
+policyEnforcementMode: default

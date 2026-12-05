@@ -1,0 +1,68 @@
+{{- $root := . -}}
+{{- $s := .Values.networkPolicy.sessions -}}
+{{- if $s.enabled }}
+{{- $except := concat $s.deniedCIDRs $s.clusterCIDRs $s.serviceCIDRs $s.nodeCIDRs -}}
+{{- range $team := .Values.teams }}
+{{- $egress := default dict $team.egress -}}
+{{- $internet := include "faststeer.teamInternet" (dict "root" $root "team" $team) -}}
+{{- $rules := list -}}
+{{- range $rule := default (list) $egress.allow -}}
+{{- $kind := include "faststeer.ruleKind" (dict "root" $root "team" $team "rule" $rule) -}}
+{{- if ne $kind "fqdn" -}}{{- $rules = append $rules (set (deepCopy $rule) "kind" $kind) -}}{{- end -}}
+{{- end -}}
+{{- if or $internet $rules }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "faststeer.teamPolicyName" (dict "root" $root "team" $team) }}
+  namespace: {{ include "faststeer.sessionsNamespace" $root }}
+  labels:
+    {{- include "faststeer.labels" $root | nindent 4 }}
+    faststeer.franshub.io/team: {{ $team.name | quote }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "faststeer.teamSelector" (dict "root" $root "team" $team) | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    {{- if $internet }}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            {{- if $except }}
+            except:
+              {{- range $except }}
+              - {{ . }}
+              {{- end }}
+            {{- end }}
+        {{- if $s.ipv6 }}
+        - ipBlock:
+            cidr: ::/0
+            except:
+              - fc00::/7
+              - fe80::/10
+              - ::1/128
+        {{- end }}
+    {{- end }}
+    {{- range $rule := $rules }}
+    - to:
+        {{- if eq $rule.kind "cidr" }}
+        - ipBlock:
+            cidr: {{ $rule.cidr }}
+        {{- else }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $rule.namespace }}
+          {{- with $rule.podSelector }}
+          podSelector:
+            matchLabels:
+              {{- toYaml . | nindent 14 }}
+          {{- end }}
+        {{- end }}
+      {{- include "faststeer.netPorts" $rule.ports | nindent 6 }}
+    {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

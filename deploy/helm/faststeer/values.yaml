@@ -91,6 +91,21 @@ networkPolicy:
     enabled: true
     ingressFrom: []
     metricsFrom: []
+  cilium:
+    enabled: false
+
+prepull:
+  enabled: true
+  toolImage: docker.io/library/busybox:1.38.0-musl@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6
+  extraImages: []
+  maxUnavailable: 100%
+  resources:
+    requests:
+      cpu: 1m
+      memory: 8Mi
+    limits:
+      cpu: 10m
+      memory: 16Mi
 
 config:
   server:

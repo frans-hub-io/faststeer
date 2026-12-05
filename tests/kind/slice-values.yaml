@@ -39,3 +39,6 @@ teams:
 
 tokens:
   existingSecret: faststeer-slice-tokens
+
+prepull:
+  enabled: false

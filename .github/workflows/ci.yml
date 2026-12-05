@@ -24,6 +24,8 @@ env:
   HELM_UNITTEST_VERSION: v1.2.1
   KUBECONFORM_VERSION: v0.8.0
   KUBECONFORM_SHA256: 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883
+  CILIUM_VERSION: 1.20.5
+  PYTHON_VERSION: "3.13"
   KIND_VERSION: v0.33.0
   KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
   KUBERNETES_SCHEMA_VERSIONS: 1.36.0
@@ -67,11 +69,21 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
       - name: shellcheck
         run: |
-          shellcheck tests/kind/slice.sh images/playwright-server/make-browsers-path.sh .github/scripts/*.sh
+          shellcheck -x tests/kind/*.sh tests/e2e/cdp-clients/run.sh tests/e2e/security/run.sh images/playwright-server/make-browsers-path.sh .github/scripts/*.sh
       - name: node syntax
-        run: node --check tests/e2e/playwright-matrix/slice.mjs
+        run: |
+          for f in tests/e2e/playwright-matrix/slice.mjs tests/e2e/common/*.mjs tests/e2e/cdp-clients/*.mjs tests/e2e/security/*.mjs tests/e2e/security/suites/*.mjs; do
+            node --check "$f"
+          done
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: python syntax
+        run: python -I -m py_compile tests/e2e/cdp-clients/browser_use_cdp.py
       - name: dry run of the slice
         run: FASTSTEER_SLICE_DRY_RUN=1 FASTSTEER_OUT_DIR="$RUNNER_TEMP/out" bash tests/kind/slice.sh
+      - name: dry run of the e2e install
+        run: FASTSTEER_DRY_RUN=1 FASTSTEER_OUT_DIR="$RUNNER_TEMP/out-e2e" bash tests/kind/e2e.sh
 
   rust:
     name: fmt, clippy, test
@@ -201,5 +213,76 @@ jobs:
         with:
           name: slice-out
           path: ${{ runner.temp }}/slice-out
+          if-no-files-found: ignore
+          retention-days: 7
+
+  kind-netpol:
+    name: kind network policies (Cilium, chart only)
+    needs: [helm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: install kind
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/fetch.sh" sha256 "$KIND_SHA256" "$RUNNER_TEMP/kind" \
+            "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          sudo install -m 0755 "$RUNNER_TEMP/kind" /usr/local/bin/kind
+      - name: enforce and verify the team policies
+        env:
+          FASTSTEER_CNI: cilium
+          FASTSTEER_NETPOL_FQDN: "1"
+        run: bash tests/kind/netpol.sh
+
+  kind-e2e:
+    name: kind e2e, CDP clients and security suites (Cilium, needs the merged night 2 code, advisory)
+    needs: [detect, rust, helm]
+    if: needs.detect.outputs.workspace == 'true'
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: install kind
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/fetch.sh" sha256 "$KIND_SHA256" "$RUNNER_TEMP/kind" \
+            "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          sudo install -m 0755 "$RUNNER_TEMP/kind" /usr/local/bin/kind
+      - name: build the broker image
+        env:
+          DOCKER_BUILDKIT: "1"
+        run: |
+          docker build \
+            --build-arg VERSION="0.0.0-ci.${GITHUB_RUN_NUMBER}" \
+            --build-arg REVISION="$GITHUB_SHA" \
+            -t faststeer:e2e .
+      - name: build the Playwright server image
+        run: docker build -t faststeer-playwright-server:1.65.1 --build-arg PLAYWRIGHT_VERSION=1.65.1 images/playwright-server
+      - name: install, then run the CDP client and security suites
+        env:
+          FASTSTEER_CNI: cilium
+          FASTSTEER_OUT_DIR: ${{ runner.temp }}/e2e-out
+        run: bash tests/kind/e2e.sh
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: e2e-out
+          path: ${{ runner.temp }}/e2e-out
           if-no-files-found: ignore
           retention-days: 7

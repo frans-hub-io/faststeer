@@ -1,0 +1,42 @@
+config:
+  server:
+    publicUrl: https://faststeer.example.com
+    allowedHosts:
+      - faststeer.example.com
+  egress:
+    verify: required
+
+networkPolicy:
+  cilium:
+    enabled: true
+  sessions:
+    dns:
+      namespace: kube-system
+      podLabels:
+        k8s-app: kube-dns
+
+teams:
+  - name: web
+    maxSessions: 10
+    egress:
+      internet: true
+      allow:
+        - fqdn: "*.example.com"
+          ports: [443]
+  - name: agents
+    maxSessions: 5
+    kinds: [cdp]
+    egress:
+      internet: false
+      allow:
+        - fqdn: api.example.com
+          ports: [443]
+        - cidr: 203.0.113.0/24
+          ports: [8443]
+        - namespace: tools
+          podSelector:
+            app: mock-api
+          ports: [8080]
+
+tokens:
+  existingSecret: faststeer-tokens

@@ -1,0 +1,34 @@
+replicaCount: 2
+
+podDisruptionBudget:
+  enabled: auto
+
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/name: faststeer
+        app.kubernetes.io/instance: faststeer
+        app.kubernetes.io/component: broker
+
+priorityClassName: system-cluster-critical
+
+config:
+  server:
+    publicUrl: https://faststeer.example.com
+    allowedHosts:
+      - faststeer.example.com
+  platform:
+    store: kube
+
+teams:
+  - name: web
+    maxSessions: 20
+    egress:
+      internet: true
+      allow: []
+
+tokens:
+  existingSecret: faststeer-tokens

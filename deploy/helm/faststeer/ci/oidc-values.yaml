@@ -1,0 +1,34 @@
+config:
+  server:
+    publicUrl: https://faststeer.example.com
+    allowedHosts:
+      - faststeer.example.com
+  platform:
+    store: kube
+
+teams:
+  - name: web
+    maxSessions: 10
+    egress:
+      internet: true
+      allow: []
+
+access:
+  bindings:
+    - subject: group:qa
+      role: user
+      scopes: [web]
+
+oidc:
+  enabled: true
+  issuer: https://idp.example.com/realms/test
+  clientId: faststeer
+  existingSecret: faststeer-oidc
+  redirectUrl: https://faststeer.example.com/auth/callback
+  scopes: [openid, profile, groups]
+  usernameClaim: preferred_username
+  groupsClaim: groups
+  apiAudience: faststeer-api
+
+tokens:
+  existingSecret: faststeer-tokens

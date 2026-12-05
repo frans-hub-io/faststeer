@@ -1,0 +1,214 @@
+suite: pre-pull DaemonSet
+templates:
+  - templates/prepull.yaml
+release:
+  name: fs
+  namespace: qa
+values:
+  - ../ci/minimal-values.yaml
+tests:
+  - it: renders a ServiceAccount without a token and a DaemonSet in the sessions namespace
+    asserts:
+      - hasDocuments:
+          count: 2
+      - isKind:
+          of: ServiceAccount
+        documentIndex: 0
+      - equal:
+          path: automountServiceAccountToken
+          value: false
+        documentIndex: 0
+      - isKind:
+          of: DaemonSet
+        documentIndex: 1
+      - equal:
+          path: metadata.name
+          value: fs-prepull
+        documentIndex: 1
+      - equal:
+          path: metadata.namespace
+          value: qa
+        documentIndex: 1
+
+  - it: renders nothing when disabled
+    set:
+      prepull.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: uses the separate sessions namespace
+    documentIndex: 1
+    set:
+      sessions.namespace: faststeer-sessions
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: faststeer-sessions
+
+  - it: runs one container per configured image
+    documentIndex: 1
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.containers
+          count: 3
+      - equal:
+          path: spec.template.spec.containers[0].name
+          value: playwright-1-65
+      - equal:
+          path: spec.template.spec.containers[1].name
+          value: server-1-65
+      - equal:
+          path: spec.template.spec.containers[2].name
+          value: cdp-chromium
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579
+      - equal:
+          path: spec.template.spec.containers[1].image
+          value: docker.io/franshub/faststeer-playwright-server:1.65.1
+      - equal:
+          path: spec.template.spec.containers[2].image
+          value: docker.io/chromedp/headless-shell:159.0.8154.59@sha256:61b560cea3966a0a935563cc1c4a17b92541bde7b75901301aef75576644d496
+
+  - it: needs no shell in the image because the sleep binary comes from a volume
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[0].command
+          value: [/bin/busybox, cp, /bin/busybox, /pause/busybox]
+      - equal:
+          path: spec.template.spec.containers[0].command
+          value: [/pause/busybox, sleep, "2147483647"]
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.exec.command
+          value: [/pause/busybox, "true"]
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.exec.command
+          value: [/pause/busybox, "true"]
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts[0]
+          value:
+            name: pause
+            mountPath: /pause
+            readOnly: true
+
+  - it: pins the tool image by digest
+    documentIndex: 1
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.initContainers[0].image
+          pattern: '@sha256:[0-9a-f]{64}$'
+
+  - it: deduplicates identical images
+    documentIndex: 1
+    set:
+      config.playwright.versions:
+        - minor: "1.65"
+          image: example.com/pw:1
+          serverImage: example.com/server:1
+          browsers: [chromium]
+        - minor: "1.64"
+          image: example.com/pw:1
+          serverImage: example.com/server:1
+          browsers: [chromium]
+      config.cdp.image: example.com/pw:1
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.containers
+          count: 2
+
+  - it: appends extra images
+    documentIndex: 1
+    set:
+      prepull.extraImages: [example.com/extra:1]
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[3].name
+          value: extra-0
+      - equal:
+          path: spec.template.spec.containers[3].image
+          value: example.com/extra:1
+
+  - it: applies the restricted security context to every container
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext
+          value:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            seccompProfile:
+              type: RuntimeDefault
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+      - equal:
+          path: spec.template.spec.initContainers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+
+  - it: requests almost nothing
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests:
+              cpu: 1m
+              memory: 8Mi
+            limits:
+              cpu: 10m
+              memory: 16Mi
+
+  - it: follows the node selector, tolerations and priority class of sessions
+    documentIndex: 1
+    set:
+      config.sessions.nodeSelector:
+        pool: browsers
+      config.sessions.tolerations:
+        - key: browsers
+          operator: Exists
+      config.sessions.priorityClassName: sessions
+    asserts:
+      - equal:
+          path: spec.template.spec.nodeSelector
+          value:
+            pool: browsers
+      - equal:
+          path: spec.template.spec.tolerations[0].key
+          value: browsers
+      - equal:
+          path: spec.template.spec.priorityClassName
+          value: sessions
+
+  - it: is never selected by the session policies
+    documentIndex: 1
+    asserts:
+      - notExists:
+          path: spec.template.metadata.labels["faststeer.franshub.io/session"]
+      - equal:
+          path: spec.template.metadata.labels["faststeer.franshub.io/prepull"]
+          value: "true"
+
+  - it: passes the pull secrets through
+    documentIndex: 1
+    set:
+      imagePullSecrets:
+        - name: registry
+    asserts:
+      - equal:
+          path: spec.template.spec.imagePullSecrets
+          value:
+            - name: registry

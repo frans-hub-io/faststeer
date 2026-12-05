@@ -78,4 +78,6 @@ validation:
 nav:
   - Home: index.md
   - Install: install.md
+  - Egress and pre-pull: egress.md
+  - CDP clients: clients.md
   - Security model: security-model.md

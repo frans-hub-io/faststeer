@@ -112,3 +112,42 @@ tests:
       - equal:
           path: metadata.name
           value: faststeer-session
+
+  - it: lets the broker create, read and delete session and egress probe pods in the sessions namespace only
+    template: templates/rbac.yaml
+    documentIndex: 0
+    set:
+      sessions.namespace: faststeer-sessions
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: faststeer-sessions
+      - contains:
+          path: rules[0].verbs
+          content: create
+      - contains:
+          path: rules[0].verbs
+          content: get
+      - contains:
+          path: rules[0].verbs
+          content: delete
+      - notContains:
+          path: rules[0].resources
+          content: pods/exec
+      - notContains:
+          path: rules[0].resources
+          content: secrets
+
+  - it: keeps secrets out of the sessions namespace
+    template: templates/rbac.yaml
+    documentIndex: 0
+    set:
+      config.platform.store: kube
+      sessions.namespace: faststeer-sessions
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]

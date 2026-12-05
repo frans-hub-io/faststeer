@@ -1,0 +1,55 @@
+{{- $root := . -}}
+{{- $s := .Values.networkPolicy.sessions -}}
+{{- if and $s.enabled .Values.networkPolicy.cilium.enabled }}
+{{- range $team := .Values.teams }}
+{{- $egress := default dict $team.egress -}}
+{{- $rules := list -}}
+{{- range $rule := default (list) $egress.allow -}}
+{{- $kind := include "faststeer.ruleKind" (dict "root" $root "team" $team "rule" $rule) -}}
+{{- if eq $kind "fqdn" -}}{{- $rules = append $rules $rule -}}{{- end -}}
+{{- end -}}
+{{- if $rules }}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ include "faststeer.teamPolicyName" (dict "root" $root "team" $team) }}-fqdn
+  namespace: {{ include "faststeer.sessionsNamespace" $root }}
+  labels:
+    {{- include "faststeer.labels" $root | nindent 4 }}
+    faststeer.franshub.io/team: {{ $team.name | quote }}
+spec:
+  endpointSelector:
+    matchLabels:
+      {{- include "faststeer.teamSelector" (dict "root" $root "team" $team) | nindent 6 }}
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: {{ $s.dns.namespace }}
+            {{- toYaml $s.dns.podLabels | nindent 12 }}
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: ANY
+          rules:
+            dns:
+              - matchPattern: "*"
+    {{- range $rule := $rules }}
+    - toFQDNs:
+        {{- if hasPrefix "*" $rule.fqdn }}
+        - matchPattern: {{ $rule.fqdn | quote }}
+        {{- else }}
+        - matchName: {{ $rule.fqdn | quote }}
+        {{- end }}
+      {{- if $rule.ports }}
+      toPorts:
+        - ports:
+            {{- range $rule.ports }}
+            - port: {{ . | toString | quote }}
+              protocol: TCP
+            {{- end }}
+      {{- end }}
+    {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
