@@ -1,0 +1,41 @@
+image:
+  repository: faststeer
+  tag: slice
+  pullPolicy: Never
+
+terminationGracePeriodSeconds: 15
+
+config:
+  server:
+    publicUrl: http://127.0.0.1:18080
+    allowedHosts:
+      - 127.0.0.1:18080
+      - 127.0.0.1
+      - localhost:18080
+      - localhost
+    shutdownGraceSeconds: 5
+  sessions:
+    startupTimeoutSeconds: 120
+  playwright:
+    liveView: false
+    versions:
+      - minor: "1.65"
+        image: mcr.microsoft.com/playwright:v1.65.1-noble
+        serverImage: faststeer-playwright-server:1.65.1
+        browsers: [chromium, firefox, webkit]
+        channels: [chromium, chromium-headless-shell]
+        runAsUser: 1001
+  egress:
+    verify: "off"
+  platform:
+    store: memory
+
+teams:
+  - name: web
+    maxSessions: 3
+    egress:
+      internet: true
+      allow: []
+
+tokens:
+  existingSecret: faststeer-slice-tokens

@@ -1,0 +1,17 @@
+{{- $enabled := .Values.podDisruptionBudget.enabled -}}
+{{- if eq (toString $enabled) "auto" -}}
+{{- $enabled = gt (int .Values.replicaCount) 1 -}}
+{{- end -}}
+{{- if $enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "faststeer.fullname" . }}
+  labels:
+    {{- include "faststeer.labels" . | nindent 4 }}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      {{- include "faststeer.selector" . | nindent 6 }}
+{{- end }}

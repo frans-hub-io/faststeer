@@ -1,0 +1,76 @@
+replicaCount: 2
+
+sessions:
+  namespace: faststeer-sessions
+  createNamespace: true
+  resourceQuota:
+    enabled: true
+    hard:
+      pods: "50"
+      requests.cpu: "20"
+      requests.memory: 40Gi
+
+networkPolicy:
+  sessions:
+    clusterCIDRs:
+      - 198.51.100.0/24
+    serviceCIDRs:
+      - 203.0.113.0/24
+    nodeCIDRs:
+      - 198.51.100.128/25
+    ipv6: true
+  broker:
+    ingressFrom:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: ingress
+    metricsFrom:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: monitoring
+
+httpRoute:
+  enabled: true
+  hostnames:
+    - faststeer.example.com
+  parentRefs:
+    - name: public
+      namespace: gateway
+
+config:
+  server:
+    publicUrl: https://faststeer.example.com
+    allowedHosts:
+      - faststeer.example.com
+  platform:
+    store: kube
+
+teams:
+  - name: web
+    maxSessions: 20
+    egress:
+      internet: true
+      allow:
+        - cidr: 198.51.100.0/24
+          ports: [443]
+  - name: agents
+    maxSessions: 10
+    kinds: [cdp]
+    egress:
+      internet: false
+      allow: []
+
+access:
+  bindings:
+    - subject: group:qa
+      role: user
+      scopes: [web]
+
+oidc:
+  enabled: true
+  issuer: https://idp.example.com/realms/test
+  clientId: faststeer
+  existingSecret: faststeer-oidc
+
+tokens:
+  existingSecret: faststeer-tokens

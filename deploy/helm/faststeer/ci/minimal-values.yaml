@@ -1,0 +1,18 @@
+config:
+  server:
+    publicUrl: https://faststeer.example.com
+    allowedHosts:
+      - faststeer.example.com
+  platform:
+    store: memory
+
+teams:
+  - name: web
+    maxSessions: 5
+    egress:
+      internet: true
+      allow: []
+
+tokens:
+  static:
+    - ci:admin:sha256:5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8

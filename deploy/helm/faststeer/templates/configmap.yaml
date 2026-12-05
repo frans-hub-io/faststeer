@@ -1,0 +1,26 @@
+{{- $cfg := deepCopy .Values.config -}}
+{{- $sessions := default dict $cfg.sessions -}}
+{{- $_ := set $sessions "namespace" (include "faststeer.sessionsNamespace" .) -}}
+{{- $_ := set $sessions "instance" (include "faststeer.sessionInstance" .) -}}
+{{- $_ := set $sessions "serviceAccountName" (include "faststeer.sessionServiceAccountName" .) -}}
+{{- $_ := set $cfg "sessions" $sessions -}}
+{{- $_ := set $cfg "teams" (deepCopy .Values.teams) -}}
+{{- if .Values.fastproof.url -}}
+{{- $fp := default dict $cfg.fastproof -}}
+{{- $_ := set $fp "url" .Values.fastproof.url -}}
+{{- if .Values.fastproof.existingSecret -}}
+{{- $_ := set $fp "tokenFile" "/etc/faststeer/fastproof/token" -}}
+{{- end -}}
+{{- $_ := set $cfg "fastproof" $fp -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "faststeer.fullname" . }}
+  labels:
+    {{- include "faststeer.labels" . | nindent 4 }}
+data:
+  config.yaml: |
+    {{- toYaml $cfg | nindent 4 }}
+  access.yaml: |
+    {{- toYaml (dict "roles" .Values.access.roles "bindings" .Values.access.bindings) | nindent 4 }}

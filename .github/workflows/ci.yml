@@ -1,0 +1,218 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  RUST_TOOLCHAIN: 1.99.1
+  NODE_VERSION: 24.22.3
+  HELM_VERSION: v3.22.1
+  HELM_UNITTEST_VERSION: v1.2.1
+  KUBECONFORM_VERSION: v0.8.0
+  KUBECONFORM_SHA256: 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883
+  KIND_VERSION: v0.33.0
+  KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+  KUBERNETES_SCHEMA_VERSIONS: 1.36.0
+  MKDOCS_MATERIAL_VERSION: 9.8.1
+  NO_MKDOCS_2_WARNING: "1"
+  npm_config_fetch_retries: "5"
+  npm_config_fetch_retry_mintimeout: "20000"
+  npm_config_fetch_retry_maxtimeout: "120000"
+  PIP_RETRIES: "10"
+
+jobs:
+  detect:
+    name: detect the Rust workspace
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      workspace: ${{ steps.detect.outputs.workspace }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: detect
+        run: |
+          if [ -f Cargo.toml ] && [ -d crates ]; then
+            echo "workspace=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "workspace=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::no Rust workspace yet, Rust and slice jobs are skipped"
+          fi
+
+  scripts:
+    name: shell and Node scripts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: shellcheck
+        run: |
+          shellcheck tests/kind/slice.sh images/playwright-server/make-browsers-path.sh .github/scripts/*.sh
+      - name: node syntax
+        run: node --check tests/e2e/playwright-matrix/slice.mjs
+      - name: dry run of the slice
+        run: FASTSTEER_SLICE_DRY_RUN=1 FASTSTEER_OUT_DIR="$RUNNER_TEMP/out" bash tests/kind/slice.sh
+
+  rust:
+    name: fmt, clippy, test
+    needs: detect
+    if: needs.detect.outputs.workspace == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: platform access
+        env:
+          PLATFORM_TOKEN: ${{ secrets.PLATFORM_TOKEN }}
+        run: |
+          if [ -n "$PLATFORM_TOKEN" ]; then
+            git config --global url."https://x-access-token:${PLATFORM_TOKEN}@github.com/frans-hub-io/".insteadOf "https://github.com/frans-hub-io/"
+          fi
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: rust
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: test
+        run: cargo test --workspace --locked --no-fail-fast
+
+  helm:
+    name: helm lint, unittest, kubeconform
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: deploy/helm/faststeer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: lint
+        run: |
+          for f in ci/*.yaml; do
+            echo "::group::helm lint $f"
+            helm lint --strict . -f "$f"
+            echo "::endgroup::"
+          done
+      - name: unit tests
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/retry.sh" helm plugin install https://github.com/helm-unittest/helm-unittest.git --version "$HELM_UNITTEST_VERSION"
+          helm unittest .
+      - name: install kubeconform
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/fetch.sh" sha256 "$KUBECONFORM_SHA256" "$RUNNER_TEMP/kubeconform.tar.gz" \
+            "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+          tar -xzf "$RUNNER_TEMP/kubeconform.tar.gz" -C "$RUNNER_TEMP" kubeconform
+      - name: render and validate
+        run: |
+          mkdir -p "$RUNNER_TEMP/render"
+          for f in ci/*.yaml; do
+            out="$RUNNER_TEMP/render/$(basename "$f")"
+            helm template faststeer . --namespace qa -f "$f" \
+              --kube-version 1.36.0 \
+              --api-versions gateway.networking.k8s.io/v1 > "$out"
+            for k in $KUBERNETES_SCHEMA_VERSIONS; do
+              echo "::group::kubeconform $f kubernetes $k"
+              "$RUNNER_TEMP/kubeconform" -strict -summary -kubernetes-version "$k" \
+                -schema-location default \
+                -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+                "$out"
+              echo "::endgroup::"
+            done
+          done
+
+  docs:
+    name: docs build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.13"
+      - run: bash .github/scripts/retry.sh pip install "mkdocs-material==${MKDOCS_MATERIAL_VERSION}"
+      - run: mkdocs build --strict
+
+  kind-slice:
+    name: kind slice (kindnet, Kubernetes 1.36, Playwright 1.65)
+    needs: [detect, rust, helm]
+    if: needs.detect.outputs.workspace == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: install kind
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/fetch.sh" sha256 "$KIND_SHA256" "$RUNNER_TEMP/kind" \
+            "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          sudo install -m 0755 "$RUNNER_TEMP/kind" /usr/local/bin/kind
+      - name: build the broker image
+        env:
+          PLATFORM_TOKEN: ${{ secrets.PLATFORM_TOKEN }}
+          DOCKER_BUILDKIT: "1"
+        run: |
+          printf '%s' "$PLATFORM_TOKEN" > "$RUNNER_TEMP/platform_token"
+          docker build \
+            --secret id=platform_token,src="$RUNNER_TEMP/platform_token" \
+            --build-arg VERSION="0.0.0-ci.${GITHUB_RUN_NUMBER}" \
+            --build-arg REVISION="$GITHUB_SHA" \
+            -t faststeer:slice .
+          rm -f "$RUNNER_TEMP/platform_token"
+      - name: build the Playwright server image
+        run: docker build -t faststeer-playwright-server:1.65.1 --build-arg PLAYWRIGHT_VERSION=1.65.1 images/playwright-server
+      - name: pull the Playwright browser image
+        run: bash .github/scripts/retry.sh docker pull mcr.microsoft.com/playwright:v1.65.1-noble
+      - name: run the slice
+        env:
+          FASTSTEER_OUT_DIR: ${{ runner.temp }}/slice-out
+        run: bash tests/kind/slice.sh
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: slice-out
+          path: ${{ runner.temp }}/slice-out
+          if-no-files-found: ignore
+          retention-days: 7

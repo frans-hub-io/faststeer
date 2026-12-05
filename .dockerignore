@@ -1,0 +1,13 @@
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+**/target
+**/node_modules
+**/dist
+**/.vite
+**/coverage
+**/*.swp
+**/.DS_Store
+**/.env
+**/.env.*

@@ -1,0 +1,96 @@
+{{- $fullname := include "faststeer.fullname" . -}}
+{{- $np := .Values.networkPolicy -}}
+{{- if $np.sessions.enabled }}
+{{- $s := $np.sessions -}}
+{{- $except := concat $s.deniedCIDRs $s.clusterCIDRs $s.serviceCIDRs $s.nodeCIDRs -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-sessions
+  namespace: {{ include "faststeer.sessionsNamespace" . }}
+  labels:
+    {{- include "faststeer.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      faststeer.franshub.io/session: "true"
+      faststeer.franshub.io/instance: {{ include "faststeer.sessionInstance" . | quote }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              {{- include "faststeer.selector" . | nindent 14 }}
+      ports:
+        {{- range $s.ports }}
+        - port: {{ . }}
+          protocol: TCP
+        {{- end }}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $s.dns.namespace }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $s.dns.podLabels | nindent 14 }}
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    {{- if $s.egress.internet }}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            {{- if $except }}
+            except:
+              {{- range $except }}
+              - {{ . }}
+              {{- end }}
+            {{- end }}
+        {{- if $s.ipv6 }}
+        - ipBlock:
+            cidr: ::/0
+            except:
+              - fc00::/7
+              - fe80::/10
+              - ::1/128
+        {{- end }}
+    {{- end }}
+{{- end }}
+{{- if $np.broker.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-broker
+  labels:
+    {{- include "faststeer.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "faststeer.selector" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - port: http
+          protocol: TCP
+      {{- with $np.broker.ingressFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    - ports:
+        - port: metrics
+          protocol: TCP
+      {{- with $np.broker.metricsFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

@@ -1,0 +1,242 @@
+{{- $fullname := include "faststeer.fullname" . -}}
+{{- $httpPort := include "faststeer.httpPort" . | int -}}
+{{- $metricsPort := include "faststeer.metricsPort" . | int -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "faststeer.labels" . | nindent 4 }}
+    app.kubernetes.io/component: broker
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "faststeer.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "faststeer.labels" . | nindent 8 }}
+        app.kubernetes.io/component: broker
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "faststeer.serviceAccountName" . }}
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ include "faststeer.terminationGrace" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.priorityClassName }}
+      priorityClassName: {{ .Values.priorityClassName }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: faststeer
+          image: {{ include "faststeer.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["serve"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: {{ $httpPort }}
+              protocol: TCP
+            - name: metrics
+              containerPort: {{ $metricsPort }}
+              protocol: TCP
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: FASTSTEER_CONFIG
+              value: /etc/faststeer/config.yaml
+            - name: FASTSTEER_ACCESS_FILE
+              value: /etc/faststeer/access.yaml
+            {{- if include "faststeer.tokensEnabled" . }}
+            - name: FASTSTEER_STATIC_TOKENS_FILE
+              value: {{ printf "/etc/faststeer/tokens/%s" .Values.tokens.key | quote }}
+            {{- end }}
+            {{- if .Values.logLevel }}
+            - name: RUST_LOG
+              value: {{ .Values.logLevel | quote }}
+            {{- end }}
+            {{- if .Values.otel.endpoint }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ .Values.otel.endpoint | quote }}
+            {{- end }}
+            {{- if or .Values.postgres.url .Values.postgres.existingSecret }}
+            - name: FASTSTEER_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-postgres" $fullname) .Values.postgres.existingSecret }}
+                  key: {{ .Values.postgres.secretKey }}
+            {{- end }}
+            {{- if .Values.fastproof.existingSecret }}
+            - name: FASTSTEER_FASTPROOF_TOKEN_FILE
+              value: /etc/faststeer/fastproof/token
+            {{- end }}
+            {{- if .Values.oidc.enabled }}
+            - name: FASTSTEER_OIDC_ISSUER
+              value: {{ .Values.oidc.issuer | quote }}
+            - name: FASTSTEER_OIDC_CLIENT_ID
+              value: {{ .Values.oidc.clientId | quote }}
+            - name: FASTSTEER_OIDC_CLIENT_SECRET_FILE
+              value: /etc/faststeer/oidc/client-secret
+            - name: FASTSTEER_OIDC_REDIRECT_URL
+              value: {{ default (printf "%s/auth/callback" (trimSuffix "/" .Values.config.server.publicUrl)) .Values.oidc.redirectUrl | quote }}
+            {{- with .Values.oidc.scopes }}
+            - name: FASTSTEER_OIDC_SCOPES
+              value: {{ join " " . | quote }}
+            {{- end }}
+            {{- with .Values.oidc.usernameClaim }}
+            - name: FASTSTEER_OIDC_USERNAME_CLAIM
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.oidc.groupsClaim }}
+            - name: FASTSTEER_OIDC_GROUPS_CLAIM
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.oidc.apiAudience }}
+            - name: FASTSTEER_OIDC_API_AUDIENCE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            periodSeconds: 2
+            failureThreshold: 60
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: config
+              mountPath: /etc/faststeer/config.yaml
+              subPath: config.yaml
+              readOnly: true
+            - name: config
+              mountPath: /etc/faststeer/access.yaml
+              subPath: access.yaml
+              readOnly: true
+            {{- if include "faststeer.tokensEnabled" . }}
+            - name: tokens
+              mountPath: /etc/faststeer/tokens
+              readOnly: true
+            {{- end }}
+            {{- if .Values.oidc.enabled }}
+            - name: oidc
+              mountPath: /etc/faststeer/oidc
+              readOnly: true
+            {{- end }}
+            {{- if .Values.fastproof.existingSecret }}
+            - name: fastproof
+              mountPath: /etc/faststeer/fastproof
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: config
+          configMap:
+            name: {{ $fullname }}
+        {{- if include "faststeer.tokensEnabled" . }}
+        - name: tokens
+          secret:
+            secretName: {{ include "faststeer.tokensSecretName" . }}
+            defaultMode: 0440
+        {{- end }}
+        {{- if .Values.oidc.enabled }}
+        - name: oidc
+          secret:
+            secretName: {{ .Values.oidc.existingSecret }}
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.oidc.secretKey }}
+                path: client-secret
+        {{- end }}
+        {{- if .Values.fastproof.existingSecret }}
+        - name: fastproof
+          secret:
+            secretName: {{ .Values.fastproof.existingSecret }}
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.fastproof.secretKey }}
+                path: token
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml .Values.topologySpreadConstraints | nindent 8 }}
+      {{- else if gt (int .Values.replicaCount) 1 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "faststeer.selector" . | nindent 14 }}
+      {{- end }}
