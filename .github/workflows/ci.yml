@@ -85,13 +85,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: platform access
-        env:
-          PLATFORM_TOKEN: ${{ secrets.PLATFORM_TOKEN }}
-        run: |
-          if [ -n "$PLATFORM_TOKEN" ]; then
-            git config --global url."https://x-access-token:${PLATFORM_TOKEN}@github.com/frans-hub-io/".insteadOf "https://github.com/frans-hub-io/"
-          fi
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -191,16 +184,12 @@ jobs:
           sudo install -m 0755 "$RUNNER_TEMP/kind" /usr/local/bin/kind
       - name: build the broker image
         env:
-          PLATFORM_TOKEN: ${{ secrets.PLATFORM_TOKEN }}
           DOCKER_BUILDKIT: "1"
         run: |
-          printf '%s' "$PLATFORM_TOKEN" > "$RUNNER_TEMP/platform_token"
           docker build \
-            --secret id=platform_token,src="$RUNNER_TEMP/platform_token" \
             --build-arg VERSION="0.0.0-ci.${GITHUB_RUN_NUMBER}" \
             --build-arg REVISION="$GITHUB_SHA" \
             -t faststeer:slice .
-          rm -f "$RUNNER_TEMP/platform_token"
       - name: build the Playwright server image
         run: docker build -t faststeer-playwright-server:1.65.1 --build-arg PLAYWRIGHT_VERSION=1.65.1 images/playwright-server
       - name: pull the Playwright browser image

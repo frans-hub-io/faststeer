@@ -21,16 +21,10 @@ RUN mkdir -p ui/dist
 ENV CARGO_INCREMENTAL=0 \
     CARGO_PROFILE_RELEASE_DEBUG=0 \
     CARGO_TERM_COLOR=never
-RUN --mount=type=secret,id=platform_token,required=false \
-    if [ -s /run/secrets/platform_token ]; then \
-      git config --global url."https://x-access-token:$(cat /run/secrets/platform_token)@github.com/frans-hub-io/".insteadOf "https://github.com/frans-hub-io/"; \
-      export CARGO_NET_GIT_FETCH_WITH_CLI=true; \
-    fi \
- && triple="$(cat /target-triple)" \
+RUN triple="$(cat /target-triple)" \
  && FASTSTEER_BUILD_VERSION="${VERSION}" \
     RUSTFLAGS="--remap-path-prefix=${CARGO_HOME}=/cargo --remap-path-prefix=/src=/build -C target-feature=+crt-static" \
     cargo build --release --locked --target "${triple}" -p faststeer-server --bin faststeer \
- && rm -f /root/.gitconfig \
  && install -D -m 0755 "target/${triple}/release/faststeer" /out/usr/local/bin/faststeer
 
 FROM ${RUNTIME_IMAGE}
