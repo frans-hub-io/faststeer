@@ -8,6 +8,16 @@
 {{- $kind := include "faststeer.ruleKind" (dict "root" $root "team" $team "rule" $rule) -}}
 {{- if eq $kind "fqdn" -}}{{- $rules = append $rules $rule -}}{{- end -}}
 {{- end -}}
+{{- $teamCIDRs := list -}}
+{{- range $rule := default (list) $egress.allow -}}
+{{- if $rule.cidr -}}{{- $teamCIDRs = append $teamCIDRs $rule.cidr -}}{{- end -}}
+{{- end -}}
+{{- $team4 := (include "faststeer.splitCIDRs" $teamCIDRs | fromJson).v4 -}}
+{{- $team6 := (include "faststeer.splitCIDRs" $teamCIDRs | fromJson).v6 -}}
+{{- $deny := include "faststeer.egressExcept" $root | fromJson -}}
+{{- if and $rules $team6 -}}
+{{- fail (printf "teams[%s].egress.allow: IPv6 cidr rules cannot be combined with fqdn rules" $team.name) -}}
+{{- end -}}
 {{- if $rules }}
 ---
 apiVersion: cilium.io/v2
@@ -50,6 +60,51 @@ spec:
             {{- end }}
       {{- end }}
     {{- end }}
+  egressDeny:
+    {{- range $denied := concat $deny.v4 $deny.v6 }}
+    {{- $except := list }}
+    {{- $whole := false }}
+    {{- if not (contains ":" $denied) }}
+    {{- range $t := $team4 }}
+    {{- if eq $t $denied }}
+    {{- $whole = true }}
+    {{- else if include "faststeer.cidr4Within" (dict "parent" $denied "child" $t) }}
+    {{- $except = append $except $t }}
+    {{- end }}
+    {{- end }}
+    {{- end }}
+    {{- if not $whole }}
+    - toCIDRSet:
+        - cidr: {{ $denied }}
+          {{- if $except }}
+          except:
+            {{- range $except }}
+            - {{ . }}
+            {{- end }}
+          {{- end }}
+    {{- end }}
+    {{- end }}
 {{- end }}
 {{- end }}
+{{- end }}
+{{- $np := .Values.networkPolicy }}
+{{- if and $np.cilium.enabled $np.broker.enabled $np.broker.fromEntities }}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ include "faststeer.fullname" . }}-broker
+  labels:
+    {{- include "faststeer.labels" . | nindent 4 }}
+spec:
+  endpointSelector:
+    matchLabels:
+      {{- include "faststeer.selector" . | nindent 6 }}
+  ingress:
+    - fromEntities:
+        {{- toYaml $np.broker.fromEntities | nindent 8 }}
+      toPorts:
+        - ports:
+            - port: {{ include "faststeer.httpPort" . | quote }}
+              protocol: TCP
 {{- end }}

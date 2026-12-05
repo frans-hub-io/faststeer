@@ -5,6 +5,7 @@ templates:
   - templates/secrets.yaml
   - templates/namespace.yaml
   - templates/pdb.yaml
+  - templates/deployment.yaml
 release:
   name: fs
   namespace: qa
@@ -128,3 +129,78 @@ tests:
       - equal:
           path: spec.minAvailable
           value: 1
+
+  - it: refuses IPv6 without IPv6 cluster and service ranges
+    template: templates/validate.yaml
+    set:
+      networkPolicy.sessions.ipv6: true
+      networkPolicy.sessions.clusterCIDRs: [198.51.100.0/24]
+    asserts:
+      - failedTemplate:
+          errorPattern: needs IPv6 CIDRs in clusterCIDRs and serviceCIDRs
+
+  - it: accepts IPv6 with IPv6 cluster and service ranges
+    template: templates/validate.yaml
+    set:
+      networkPolicy.sessions.ipv6: true
+      networkPolicy.sessions.clusterCIDRs: ["2001:db8:1::/48"]
+      networkPolicy.sessions.serviceCIDRs: ["2001:db8:2::/112"]
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: can require a separate sessions namespace
+    template: templates/validate.yaml
+    set:
+      security.requireSeparateSessionsNamespace: true
+    asserts:
+      - failedTemplate:
+          errorPattern: needs sessions.namespace different from the release namespace
+
+  - it: accepts the required separate sessions namespace
+    template: templates/validate.yaml
+    set:
+      security.requireSeparateSessionsNamespace: true
+      sessions.namespace: faststeer-sessions
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: refuses an empty broker image digest when digests are required
+    template: templates/validate.yaml
+    set:
+      security.requireImageDigests: true
+    asserts:
+      - failedTemplate:
+          errorPattern: needs image.digest
+
+  - it: refuses a Playwright server image without a digest when digests are required
+    template: templates/validate.yaml
+    set:
+      security.requireImageDigests: true
+      image.digest: "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+    asserts:
+      - failedTemplate:
+          errorPattern: faststeer-playwright-server:1.65.1" has no @sha256 digest
+
+  - it: accepts digest-pinned images when digests are required
+    template: templates/validate.yaml
+    set:
+      security.requireImageDigests: true
+      image.digest: "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+      config.playwright.versions:
+        - minor: "1.65"
+          image: mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579
+          serverImage: docker.io/franshub/faststeer-playwright-server:1.65.1@sha256:0000000000000000000000000000000000000000000000000000000000000002
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders the broker image with tag and digest
+    template: templates/deployment.yaml
+    set:
+      image.digest: "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: docker.io/franshub/faststeer:0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000001

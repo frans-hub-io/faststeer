@@ -10,7 +10,9 @@ probe pod confirms that the cluster and metadata addresses are unreachable from 
 |---|---|---|
 | `<fullname>-sessions` NetworkPolicy | every session pod of the installation | ingress from broker pods on the browser ports, egress to cluster DNS |
 | `<fullname>-t-<team>` NetworkPolicy, one per team with rules | pods labelled with that team | the public internet minus private ranges when `internet` is true, plus the team's `allow` rules |
-| `<fullname>-t-<team>-fqdn` CiliumNetworkPolicy, opt-in | pods labelled with that team | the host names of `allow` entries with `fqdn` |
+| `<fullname>-t-<team>-fqdn` CiliumNetworkPolicy, opt-in | pods labelled with that team | the host names of `allow` entries with `fqdn`, and denies the private ranges to them |
+| `<fullname>-broker` NetworkPolicy | broker pods | the API port from `ingressFrom`, the metrics port from `metricsFrom` |
+| `<fullname>-broker` CiliumNetworkPolicy, opt-in | broker pods | the API port from `networkPolicy.broker.fromEntities` |
 
 A session pod that belongs to no team (an unclaimed warm pod or the egress probe) gets DNS only.
 
@@ -50,24 +52,62 @@ teams:
 ```
 
 - `internet` defaults to `networkPolicy.sessions.egress.internet` (true). The internet rule always excludes the
-  private, link-local, loopback and carrier-grade ranges in `networkPolicy.sessions.deniedCIDRs` and the cluster,
-  service and node ranges you list.
+  ranges in `networkPolicy.sessions.deniedCIDRs` (IPv4) and `deniedCIDRsV6`, and the cluster, service and node ranges
+  you list.
 - An `allow` entry has exactly one of `cidr`, `namespace` (with an optional `podSelector`) or `fqdn`. Empty `ports`
   means every port. Allow rules are exceptions to the deny list: they are not subject to it.
 - Some CNIs match in-cluster destinations only through selectors. Use `namespace` and `podSelector` for anything
   inside the cluster, and `cidr` for addresses outside it.
 
+## Denied ranges
+
+The defaults cover everything that must not be reachable from a browser.
+
+| Family | Ranges |
+|---|---|
+| IPv4 | `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16` (link-local, cloud metadata), `172.16.0.0/12`, `192.0.0.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `224.0.0.0/4`, `240.0.0.0/4` |
+| IPv6 | `::/128`, `::1/128`, `::ffff:0:0/96` (IPv4-mapped), `64:ff9b::/96` and `64:ff9b:1::/48` (NAT64), `100::/64`, `2001::/32`, `2002::/16`, `fc00::/7`, `fe80::/10`, `ff00::/8` |
+
+Both lists are values. If you override one, keep the entries you still need; Helm replaces lists instead of merging
+them. Entries of the other family put in `deniedCIDRs`, `clusterCIDRs`, `serviceCIDRs` or `nodeCIDRs` are sorted into
+the matching rule, so each address family gets its own `ipBlock` and the IPv4 rule never carries an IPv6 `except`.
+
+Pod and Service ranges differ per cluster, so the chart cannot know them. List them in `clusterCIDRs` and
+`serviceCIDRs`. List `nodeCIDRs` too when node addresses are public, otherwise the kubelet port on them is reachable
+through the internet rule.
+
+IPv6 is off by default, which blocks all IPv6 egress. With `networkPolicy.sessions.ipv6: true` the chart renders a
+`::/0` rule and requires at least one IPv6 range each in `clusterCIDRs` and `serviceCIDRs`.
+
+The DevTools port of the browser container must be reachable from the broker only. If you change it, set
+`networkPolicy.sessions.cdpPort` to the port the broker dials.
+
 ## FQDN rules with Cilium
 
 Set `networkPolicy.cilium.enabled: true` to render CiliumNetworkPolicy objects for `fqdn` entries. Exact names use
 `matchName`, names that start with `*` use `matchPattern`. The policy also lets the Cilium DNS proxy see the team's
-lookups so that it can learn the addresses of allowed names. A name that resolves to an address outside your
-expectations is reachable, so list only names you control or trust. Without Cilium, an `fqdn` entry fails the install.
+lookups so that it can learn the addresses of allowed names. Without Cilium, an `fqdn` entry fails the install.
+
+A wildcard needs at least two labels after it (`*.example.com`; `*.com` is refused). A name can still resolve to an
+address you did not expect, so for every team with `fqdn` entries the chart also renders `egressDeny` with the denied,
+cluster, service and node ranges. In Cilium a deny wins over an allow, so the team's own `cidr` allow entries inside
+those ranges are carved out of the deny (an IPv6 `cidr` entry next to an `fqdn` entry is refused). Cilium CIDR rules
+describe addresses outside the cluster. Pods and Services stay protected by the selector-based policies and by the
+fact that the team has no rule that allows them.
+
+## Operational notes
+
+- With NodeLocal DNSCache, pods resolve through a link-local address such as `169.254.20.10`, which the denied ranges
+  block. The egress probe then fails closed and sessions are refused. Allow the node-local DNS address for session
+  pods in a policy of your own, or point `networkPolicy.sessions.dns` at the cache.
+- Host-to-pod traffic of the kubelet (health probes) is not subject to NetworkPolicy in most CNIs, so closing the
+  metrics port to everyone does not break probes. Verify this with your CNI.
 
 ## Separate sessions namespace
 
 Set `sessions.namespace` to run session pods in their own namespace, and `sessions.createNamespace` to let the chart
-create it with the Pod Security `restricted` labels. The broker's Role in that namespace allows pods, leases and
+create it with the Pod Security `restricted` labels. This is the recommended production layout; see
+[Security model](security-model.md). The broker's Role in that namespace allows pods, leases and
 DaemonSet reads only. Secrets are never granted there. A second Role in the release namespace grants read access to
 the broker's own pod, which the egress probe needs when the two namespaces differ.
 
@@ -83,6 +123,9 @@ The chart renders namespaced Roles only, bound to the broker service account.
 | release | leases | `get`, `list`, `create`, `update`, `patch` |
 | release | secrets, with `config.platform.store: kube` | `get`, `list`, `create`, `update`, `delete` |
 | release | pods, only when the sessions namespace is separate | `get` |
+
+RBAC alone cannot confine the broker to the session pod shape or to its own Secrets, so the chart adds a
+`ValidatingAdmissionPolicy` for the broker service account; see [Security model](security-model.md).
 
 Set `rbac.nodeRead: true` to also render a ClusterRole that reads nodes (`get`). The broker uses it to notice that the
 node of a session pod is gone and to end that session early. It is off by default, so the chart creates no cluster

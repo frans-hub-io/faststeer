@@ -104,6 +104,20 @@ app.kubernetes.io/component: broker
 {{- if and .Values.sessions.createNamespace (eq (include "faststeer.sessionsNamespace" .) .Release.Namespace) -}}
 {{- fail "sessions.createNamespace needs sessions.namespace different from the release namespace" -}}
 {{- end -}}
+{{- if and .Values.security.requireSeparateSessionsNamespace (eq (include "faststeer.sessionsNamespace" .) .Release.Namespace) -}}
+{{- fail "security.requireSeparateSessionsNamespace needs sessions.namespace different from the release namespace" -}}
+{{- end -}}
+{{- if .Values.security.requireImageDigests -}}
+{{- include "faststeer.requireDigests" . -}}
+{{- end -}}
+{{- if .Values.networkPolicy.sessions.ipv6 -}}
+{{- $sp := .Values.networkPolicy.sessions -}}
+{{- $v6 := include "faststeer.splitCIDRs" (concat $sp.clusterCIDRs) | fromJson -}}
+{{- $sv6 := include "faststeer.splitCIDRs" (concat $sp.serviceCIDRs) | fromJson -}}
+{{- if or (empty $v6.v6) (empty $sv6.v6) -}}
+{{- fail "networkPolicy.sessions.ipv6 needs IPv6 CIDRs in clusterCIDRs and serviceCIDRs so that pods, services and sessions stay unreachable" -}}
+{{- end -}}
+{{- end -}}
 {{- if and .Values.oidc.enabled (or (empty .Values.oidc.issuer) (empty .Values.oidc.clientId) (empty .Values.oidc.existingSecret)) -}}
 {{- fail "oidc.issuer, oidc.clientId and oidc.existingSecret are required when oidc.enabled is true" -}}
 {{- end -}}
@@ -156,6 +170,9 @@ ports:
 {{- if and (hasKey $.rule "podSelector") (ne $k "namespace") -}}
 {{- fail (printf "teams[%s].egress.allow: podSelector is only valid with namespace" $.team.name) -}}
 {{- end -}}
+{{- if and (eq $k "fqdn") (hasPrefix "*" $.rule.fqdn) (not (contains "." (trimPrefix "*." $.rule.fqdn))) -}}
+{{- fail (printf "teams[%s].egress.allow: fqdn wildcard %q needs at least two labels after the wildcard" $.team.name $.rule.fqdn) -}}
+{{- end -}}
 {{- if and (eq $k "fqdn") (not $.root.Values.networkPolicy.cilium.enabled) -}}
 {{- fail (printf "teams[%s].egress.allow: fqdn rules need networkPolicy.cilium.enabled" $.team.name) -}}
 {{- end -}}
@@ -168,4 +185,69 @@ ports:
 {{- if .fqdn -}}{{- $found = "true" -}}{{- end -}}
 {{- end -}}
 {{- $found -}}
+{{- end -}}
+
+{{- define "faststeer.requireDigests" -}}
+{{- if not .Values.image.digest -}}
+{{- fail "security.requireImageDigests needs image.digest" -}}
+{{- end -}}
+{{- $images := list -}}
+{{- range .Values.config.playwright.versions -}}
+{{- $images = concat $images (list .image .serverImage) -}}
+{{- end -}}
+{{- $cdp := default dict .Values.config.cdp -}}
+{{- if $cdp.image -}}{{- $images = append $images $cdp.image -}}{{- end -}}
+{{- $images = append $images .Values.prepull.toolImage -}}
+{{- $images = concat $images .Values.prepull.extraImages -}}
+{{- range $images -}}
+{{- if not (contains "@sha256:" .) -}}
+{{- fail (printf "security.requireImageDigests: image %q has no @sha256 digest" .) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "faststeer.splitCIDRs" -}}
+{{- $v4 := list -}}
+{{- $v6 := list -}}
+{{- range . -}}
+{{- if contains ":" . -}}{{- $v6 = append $v6 . -}}{{- else -}}{{- $v4 = append $v4 . -}}{{- end -}}
+{{- end -}}
+{{- dict "v4" (uniq $v4) "v6" (uniq $v6) | toJson -}}
+{{- end -}}
+
+{{- define "faststeer.egressExcept" -}}
+{{- $sp := .Values.networkPolicy.sessions -}}
+{{- $all := concat (default (list) $sp.deniedCIDRs) (default (list) $sp.deniedCIDRsV6) (default (list) $sp.clusterCIDRs) (default (list) $sp.serviceCIDRs) (default (list) $sp.nodeCIDRs) -}}
+{{- include "faststeer.splitCIDRs" $all -}}
+{{- end -}}
+
+{{- define "faststeer.sessionPorts" -}}
+{{- $sp := .Values.networkPolicy.sessions -}}
+{{- toJson (uniq (append (default (list) $sp.ports) $sp.cdpPort)) -}}
+{{- end -}}
+
+{{- define "faststeer.ipv4Int" -}}
+{{- $o := splitList "." . -}}
+{{- add (mul (int64 (index $o 0)) 16777216) (mul (int64 (index $o 1)) 65536) (mul (int64 (index $o 2)) 256) (int64 (index $o 3)) -}}
+{{- end -}}
+
+{{- define "faststeer.cidr4Within" -}}
+{{- $p := splitList "/" .parent -}}
+{{- $c := splitList "/" .child -}}
+{{- $pl := int (index $p 1) -}}
+{{- $cl := int (index $c 1) -}}
+{{- if ge $cl $pl -}}
+{{- $block := int64 1 -}}
+{{- range until (sub 32 $pl | int) -}}{{- $block = mul $block 2 -}}{{- end -}}
+{{- $pi := include "faststeer.ipv4Int" (index $p 0) | int64 -}}
+{{- $ci := include "faststeer.ipv4Int" (index $c 0) | int64 -}}
+{{- if eq (div $pi $block) (div $ci $block) -}}true{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "faststeer.admissionEnabled" -}}
+{{- $e := toString .Values.security.admissionPolicy.enabled -}}
+{{- if eq $e "auto" -}}
+{{- if .Capabilities.APIVersions.Has "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy" -}}true{{- end -}}
+{{- else if eq $e "true" -}}true{{- end -}}
 {{- end -}}

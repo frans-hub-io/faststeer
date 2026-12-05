@@ -40,7 +40,9 @@ from browser_use import Browser
 browser = Browser(cdp_url=urls["cdpHttp"])
 ```
 
-browser-use cannot send headers on the WebSocket handshake, so it needs the path token.
+browser-use cannot send headers on the WebSocket handshake, so it needs the path token. A token in a URL is easy to
+leak through logs of the proxies in front of the broker: mask or drop the path from their access logs, or use the
+header form where the client allows it (see [Security model](security-model.md#logging-and-redaction)).
 
 ## Playwright MCP
 

@@ -11,3 +11,19 @@ Authorization: Bearer <token>.
 
 WARNING: networkPolicy.sessions.enabled is false. Session pods are not isolated by the chart.
 {{- end }}
+{{- if eq (include "faststeer.sessionsNamespace" .) .Release.Namespace }}
+
+WARNING: session pods run in the release namespace. A compromised broker then shares a namespace with
+every Secret and workload released here. Use a separate sessions namespace (see ci/separate-namespace-values.yaml)
+and label it pod-security.kubernetes.io/enforce=restricted.
+{{- end }}
+{{- if not (include "faststeer.admissionEnabled" .) }}
+
+WARNING: the session admission policy is not rendered (security.admissionPolicy.enabled is false, or the
+ValidatingAdmissionPolicy API is not served). The broker service account can then create arbitrary pods in the sessions namespace.
+{{- end }}
+{{- if not .Values.networkPolicy.broker.ingressFrom }}
+
+NOTE: networkPolicy.broker.ingressFrom is empty, so every pod in the cluster can reach the broker API port.
+List the ingress or gateway namespaces there.
+{{- end }}

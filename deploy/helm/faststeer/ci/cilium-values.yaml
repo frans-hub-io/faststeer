@@ -9,6 +9,8 @@ config:
 networkPolicy:
   cilium:
     enabled: true
+  broker:
+    fromEntities: [ingress]
   sessions:
     dns:
       namespace: kube-system

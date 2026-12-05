@@ -98,13 +98,33 @@ tests:
           path: metadata.name
           value: fs-faststeer-broker
 
-  - it: opens the broker ports to everyone unless sources are listed
+  - it: opens the API port to everyone unless sources are listed
     documentIndex: 1
     asserts:
       - notExists:
           path: spec.ingress[0].from
-      - notExists:
+
+  - it: limits the metrics port to the monitoring namespace by default
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: spec.ingress[1].ports[0].port
+          value: metrics
+      - equal:
           path: spec.ingress[1].from
+          value:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: monitoring
+
+  - it: closes the metrics port when no source is listed
+    documentIndex: 1
+    set:
+      networkPolicy.broker.metricsFrom: []
+    asserts:
+      - lengthEqual:
+          path: spec.ingress
+          count: 1
 
   - it: restricts the broker ports to the listed sources
     documentIndex: 1
@@ -123,3 +143,16 @@ tests:
       - equal:
           path: spec.ingress[1].from[0].podSelector.matchLabels.app
           value: prometheus
+
+  - it: follows a non-default DevTools port in the session ingress
+    documentIndex: 0
+    set:
+      networkPolicy.sessions.cdpPort: 6665
+    asserts:
+      - equal:
+          path: spec.ingress[0].ports
+          value:
+            - port: 3000
+              protocol: TCP
+            - port: 6665
+              protocol: TCP
