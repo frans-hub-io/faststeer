@@ -1,0 +1,24 @@
+{{- if .Values.sessions.createNamespace }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ include "faststeer.sessionsNamespace" . }}
+  labels:
+    {{- include "faststeer.labels" . | nindent 4 }}
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+{{- end }}
+{{- if .Values.sessions.resourceQuota.enabled }}
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: {{ include "faststeer.fullname" . }}-sessions
+  namespace: {{ include "faststeer.sessionsNamespace" . }}
+  labels:
+    {{- include "faststeer.labels" . | nindent 4 }}
+spec:
+  hard:
+    {{- toYaml .Values.sessions.resourceQuota.hard | nindent 4 }}
+{{- end }}

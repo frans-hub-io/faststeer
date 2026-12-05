@@ -1,0 +1,132 @@
+suite: network policies
+templates:
+  - templates/networkpolicy.yaml
+release:
+  name: fs
+  namespace: qa
+values:
+  - ../ci/minimal-values.yaml
+tests:
+  - it: selects session pods of this installation only
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.podSelector.matchLabels
+          value:
+            faststeer.franshub.io/session: "true"
+            faststeer.franshub.io/instance: fs
+
+  - it: admits ingress only from broker pods of the release namespace
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.ingress[0].from
+          value:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: qa
+              podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: faststeer
+                  app.kubernetes.io/instance: fs
+                  app.kubernetes.io/component: broker
+      - equal:
+          path: spec.ingress[0].ports
+          value:
+            - port: 3000
+              protocol: TCP
+            - port: 9222
+              protocol: TCP
+
+  - it: allows DNS and the internet minus private, link-local and metadata ranges
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.policyTypes
+          value: [Ingress, Egress]
+      - equal:
+          path: spec.egress[1].to[0].ipBlock.cidr
+          value: 0.0.0.0/0
+      - equal:
+          path: spec.egress[1].to[0].ipBlock.except
+          value:
+            - 10.0.0.0/8
+            - 172.16.0.0/12
+            - 192.168.0.0/16
+            - 100.64.0.0/10
+            - 169.254.0.0/16
+            - 127.0.0.0/8
+
+  - it: adds cluster, service and node ranges to the denied list
+    documentIndex: 0
+    set:
+      networkPolicy.sessions.clusterCIDRs: [198.51.100.0/24]
+      networkPolicy.sessions.serviceCIDRs: [203.0.113.0/24]
+      networkPolicy.sessions.nodeCIDRs: [198.51.100.128/25]
+    asserts:
+      - contains:
+          path: spec.egress[1].to[0].ipBlock.except
+          content: 198.51.100.0/24
+      - contains:
+          path: spec.egress[1].to[0].ipBlock.except
+          content: 203.0.113.0/24
+      - contains:
+          path: spec.egress[1].to[0].ipBlock.except
+          content: 198.51.100.128/25
+
+  - it: leaves only DNS when internet egress is off
+    documentIndex: 0
+    set:
+      networkPolicy.sessions.egress.internet: false
+    asserts:
+      - lengthEqual:
+          path: spec.egress
+          count: 1
+
+  - it: places the session policy in the sessions namespace
+    documentIndex: 0
+    set:
+      sessions.namespace: faststeer-sessions
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: faststeer-sessions
+      - equal:
+          path: spec.ingress[0].from[0].namespaceSelector.matchLabels["kubernetes.io/metadata.name"]
+          value: qa
+
+  - it: renders no session policy when disabled
+    set:
+      networkPolicy.sessions.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: metadata.name
+          value: fs-faststeer-broker
+
+  - it: opens the broker ports to everyone unless sources are listed
+    documentIndex: 1
+    asserts:
+      - notExists:
+          path: spec.ingress[0].from
+      - notExists:
+          path: spec.ingress[1].from
+
+  - it: restricts the broker ports to the listed sources
+    documentIndex: 1
+    set:
+      networkPolicy.broker.ingressFrom:
+        - ipBlock:
+            cidr: 198.51.100.0/24
+      networkPolicy.broker.metricsFrom:
+        - podSelector:
+            matchLabels:
+              app: prometheus
+    asserts:
+      - equal:
+          path: spec.ingress[0].from[0].ipBlock.cidr
+          value: 198.51.100.0/24
+      - equal:
+          path: spec.ingress[1].from[0].podSelector.matchLabels.app
+          value: prometheus

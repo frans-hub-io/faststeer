@@ -1,0 +1,17 @@
+apiVersion: v2
+name: faststeer
+description: FastSteer, a Kubernetes-native browser session broker for Playwright tests and AI agents
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.33.0-0"
+home: https://faststeer.franshub.io/
+sources:
+  - https://github.com/frans-hub-io/faststeer
+keywords:
+  - playwright
+  - browser
+  - testing
+  - cdp
+annotations:
+  artifacthub.io/license: Apache-2.0

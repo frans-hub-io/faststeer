@@ -1,0 +1,150 @@
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: docker.io/franshub/faststeer
+  tag: ""
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+replicaCount: 1
+podDisruptionBudget:
+  enabled: auto
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+service:
+  type: ClusterIP
+  port: 8080
+  metricsPort: 9090
+  annotations: {}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts: []
+  tls: []
+
+httpRoute:
+  enabled: false
+  parentRefs: []
+  hostnames: []
+  annotations: {}
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+priorityClassName: ""
+terminationGracePeriodSeconds: null
+logLevel: ""
+extraEnv: []
+
+sessions:
+  namespace: ""
+  createNamespace: false
+  serviceAccount:
+    name: faststeer-session
+  resourceQuota:
+    enabled: false
+    hard: {}
+
+networkPolicy:
+  sessions:
+    enabled: true
+    ports:
+      - 3000
+      - 9222
+    egress:
+      internet: true
+    deniedCIDRs:
+      - 10.0.0.0/8
+      - 172.16.0.0/12
+      - 192.168.0.0/16
+      - 100.64.0.0/10
+      - 169.254.0.0/16
+      - 127.0.0.0/8
+    clusterCIDRs: []
+    serviceCIDRs: []
+    nodeCIDRs: []
+    ipv6: false
+    dns:
+      namespace: kube-system
+      podLabels:
+        k8s-app: kube-dns
+  broker:
+    enabled: true
+    ingressFrom: []
+    metricsFrom: []
+
+config:
+  server:
+    publicUrl: ""
+    allowedHosts: []
+    logFormat: json
+  playwright:
+    versions:
+      - minor: "1.65"
+        image: mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579
+        serverImage: docker.io/franshub/faststeer-playwright-server:1.65.1
+        browsers: [chromium, firefox, webkit]
+        channels: [chromium, chromium-headless-shell]
+        runAsUser: 1001
+  cdp:
+    image: docker.io/chromedp/headless-shell:159.0.8154.59@sha256:61b560cea3966a0a935563cc1c4a17b92541bde7b75901301aef75576644d496
+    runAsUser: 65534
+  egress:
+    verify: required
+  platform:
+    store: kube
+
+teams: []
+
+access:
+  roles: []
+  bindings: []
+
+tokens:
+  existingSecret: ""
+  key: tokens
+  static: []
+
+oidc:
+  enabled: false
+  issuer: ""
+  clientId: ""
+  existingSecret: ""
+  secretKey: client-secret
+  redirectUrl: ""
+  scopes: []
+  usernameClaim: ""
+  groupsClaim: groups
+  apiAudience: ""
+
+postgres:
+  url: ""
+  existingSecret: ""
+  secretKey: url
+
+otel:
+  endpoint: ""
+
+fastproof:
+  url: ""
+  existingSecret: ""
+  secretKey: token

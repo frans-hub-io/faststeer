@@ -1,0 +1,130 @@
+suite: config and validation
+templates:
+  - templates/validate.yaml
+  - templates/configmap.yaml
+  - templates/secrets.yaml
+  - templates/namespace.yaml
+  - templates/pdb.yaml
+release:
+  name: fs
+  namespace: qa
+values:
+  - ../ci/minimal-values.yaml
+tests:
+  - it: defaults the sessions namespace to the release namespace
+    template: templates/configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "namespace: qa"
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "serviceAccountName: faststeer-session"
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "instance: fs"
+
+  - it: pins the Playwright 1.65 image with its digest
+    template: templates/configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579"
+
+  - it: renders teams into the config
+    template: templates/configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "name: web"
+
+  - it: fails without a public URL
+    template: templates/validate.yaml
+    set:
+      config.server.publicUrl: ""
+    asserts:
+      - failedTemplate: {}
+
+  - it: fails without teams
+    template: templates/validate.yaml
+    set:
+      teams: []
+    asserts:
+      - failedTemplate: {}
+
+  - it: fails without any authentication
+    template: templates/validate.yaml
+    set:
+      tokens.static: []
+    asserts:
+      - failedTemplate:
+          errorPattern: "authenticate clients"
+
+  - it: rejects a malformed static token line
+    template: templates/secrets.yaml
+    set:
+      tokens.static: ["ci:admin"]
+    asserts:
+      - failedTemplate: {}
+
+  - it: rejects an unknown top-level key
+    template: templates/validate.yaml
+    set:
+      unknownKey: true
+    asserts:
+      - failedTemplate: {}
+
+  - it: rejects an unknown config key
+    template: templates/validate.yaml
+    set:
+      config.sessions.unknown: 1
+    asserts:
+      - failedTemplate: {}
+
+  - it: renders the static token secret
+    template: templates/secrets.yaml
+    asserts:
+      - isKind:
+          of: Secret
+      - matchRegex:
+          path: stringData.tokens
+          pattern: "ci:admin:sha256:"
+
+  - it: renders no namespace by default
+    template: templates/namespace.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders a restricted namespace on request
+    template: templates/namespace.yaml
+    set:
+      sessions.namespace: faststeer-sessions
+      sessions.createNamespace: true
+    asserts:
+      - equal:
+          path: metadata.labels["pod-security.kubernetes.io/enforce"]
+          value: restricted
+
+  - it: refuses to create the release namespace as the sessions namespace
+    template: templates/validate.yaml
+    set:
+      sessions.createNamespace: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "different from the release namespace"
+
+  - it: adds a disruption budget only with several replicas
+    template: templates/pdb.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: adds a disruption budget with two replicas
+    template: templates/pdb.yaml
+    set:
+      replicaCount: 2
+    asserts:
+      - equal:
+          path: spec.minAvailable
+          value: 1

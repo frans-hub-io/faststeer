@@ -1,0 +1,150 @@
+suite: broker deployment
+templates:
+  - templates/deployment.yaml
+  - templates/configmap.yaml
+release:
+  name: fs
+  namespace: qa
+values:
+  - ../ci/minimal-values.yaml
+tests:
+  - it: runs the broker as non-root with a read-only root filesystem and no capabilities
+    template: templates/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext
+          value:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+
+  - it: passes the pod identity through the downward API
+    template: templates/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POD_UID
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.uid
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POD_NAMESPACE
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.namespace
+
+  - it: probes the metrics port and sets resources
+    template: templates/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet
+          value:
+            path: /healthz
+            port: metrics
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet
+          value:
+            path: /readyz
+            port: metrics
+      - equal:
+          path: spec.template.spec.containers[0].resources.limits.memory
+          value: 512Mi
+      - equal:
+          path: spec.template.spec.containers[0].resources.requests.cpu
+          value: 100m
+
+  - it: mounts the config, the access file and the token secret read-only
+    template: templates/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: tokens
+            mountPath: /etc/faststeer/tokens
+            readOnly: true
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FASTSTEER_STATIC_TOKENS_FILE
+            value: /etc/faststeer/tokens/tokens
+      - equal:
+          path: spec.template.spec.volumes[1].configMap.name
+          value: fs-faststeer
+
+  - it: uses the app version as the image tag and honours a digest
+    template: templates/deployment.yaml
+    set:
+      image.digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: docker.io/franshub/faststeer:0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+  - it: derives container ports from the configured listen addresses
+    template: templates/deployment.yaml
+    set:
+      config.server.listen: 0.0.0.0:8443
+      config.server.metricsListen: 0.0.0.0:9191
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].ports[0].containerPort
+          value: 8443
+      - equal:
+          path: spec.template.spec.containers[0].ports[1].containerPort
+          value: 9191
+
+  - it: gives shutdown a grace period longer than the broker's own
+    template: templates/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 330
+
+  - it: spreads replicas over nodes and lets the pod disruption budget apply
+    template: templates/deployment.yaml
+    set:
+      replicaCount: 2
+    asserts:
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints[0].topologyKey
+          value: kubernetes.io/hostname
+
+  - it: wires OIDC from a secret
+    template: templates/deployment.yaml
+    set:
+      oidc.enabled: true
+      oidc.issuer: https://idp.example.com/realms/test
+      oidc.clientId: faststeer
+      oidc.existingSecret: faststeer-oidc
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FASTSTEER_OIDC_CLIENT_SECRET_FILE
+            value: /etc/faststeer/oidc/client-secret
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FASTSTEER_OIDC_REDIRECT_URL
+            value: https://faststeer.example.com/auth/callback

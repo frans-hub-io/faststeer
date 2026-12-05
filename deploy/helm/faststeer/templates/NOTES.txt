@@ -1,0 +1,13 @@
+FastSteer {{ .Chart.AppVersion }} is installed in {{ .Release.Namespace }}.
+Session pods run in namespace {{ include "faststeer.sessionsNamespace" . }}.
+
+Reach the broker from your workstation:
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "faststeer.fullname" . }} 18080:{{ .Values.service.port }}
+
+Playwright clients connect to ws://127.0.0.1:18080/playwright with the header
+Authorization: Bearer <token>.
+{{- if not .Values.networkPolicy.sessions.enabled }}
+
+WARNING: networkPolicy.sessions.enabled is false. Session pods are not isolated by the chart.
+{{- end }}

@@ -1,0 +1,114 @@
+suite: namespaced RBAC only
+templates:
+  - templates/rbac.yaml
+  - templates/serviceaccounts.yaml
+release:
+  name: fs
+  namespace: qa
+values:
+  - ../ci/minimal-values.yaml
+tests:
+  - it: renders only Roles and RoleBindings, never a ClusterRole
+    template: templates/rbac.yaml
+    asserts:
+      - hasDocuments:
+          count: 4
+      - equal:
+          path: kind
+          value: Role
+        documentIndex: 0
+      - equal:
+          path: kind
+          value: RoleBinding
+        documentIndex: 1
+      - equal:
+          path: kind
+          value: Role
+        documentIndex: 2
+      - equal:
+          path: kind
+          value: RoleBinding
+        documentIndex: 3
+
+  - it: limits the sessions Role to pods, leases and daemonset reads
+    template: templates/rbac.yaml
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: qa
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: ["pods"]
+              verbs: ["get", "list", "watch", "create", "patch", "delete"]
+            - apiGroups: ["coordination.k8s.io"]
+              resources: ["leases"]
+              verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+            - apiGroups: ["apps"]
+              resources: ["daemonsets"]
+              verbs: ["get", "list", "watch"]
+
+  - it: grants only leases in the broker namespace with the memory store
+    template: templates/rbac.yaml
+    documentIndex: 2
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["coordination.k8s.io"]
+              resources: ["leases"]
+              verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+
+  - it: adds secrets in the broker namespace with the Kubernetes store
+    template: templates/rbac.yaml
+    documentIndex: 2
+    set:
+      config.platform.store: kube
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+
+  - it: places the sessions Role in the sessions namespace and binds the broker account
+    template: templates/rbac.yaml
+    documentIndex: 1
+    set:
+      sessions.namespace: faststeer-sessions
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: faststeer-sessions
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: fs-faststeer
+              namespace: qa
+
+  - it: never mounts a token into the session account
+    template: templates/serviceaccounts.yaml
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: metadata.name
+          value: faststeer-session
+      - equal:
+          path: automountServiceAccountToken
+          value: false
+
+  - it: skips the broker account when an existing one is used
+    template: templates/serviceaccounts.yaml
+    set:
+      serviceAccount.create: false
+      serviceAccount.name: custom
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: metadata.name
+          value: faststeer-session
