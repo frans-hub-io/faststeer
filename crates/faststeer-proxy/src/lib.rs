@@ -9,8 +9,16 @@ use tokio_util::sync::CancellationToken;
 
 pub use faststeer_core::hooks::{CloseCause, ConnInfo, ConnKind, ConnStats, NoopHooks, ProxyHooks};
 
+pub mod cdp;
+mod error;
 pub mod playwright;
+mod pod_http;
+pub mod screencast;
 mod tunnel;
+mod upgrade;
+
+pub use error::ProxyError;
+pub use upgrade::{UpgradeOutcome, accept_key};
 
 /// Timeouts of a proxied connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
