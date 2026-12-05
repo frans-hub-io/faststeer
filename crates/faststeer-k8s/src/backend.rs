@@ -1,0 +1,1010 @@
+//! [`KubeBackend`]: [`SessionBackend`] on session pods and slot Leases, with a watch cache.
+
+use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use faststeer_core::backend::DELETE_GRACE_SECONDS;
+use faststeer_core::config::EgressVerify;
+use faststeer_core::ids::is_sha256_hex;
+use faststeer_core::labels::{self, annotation, encode_end_message, label};
+use faststeer_core::metrics as m;
+use faststeer_core::{
+    BackendError, BackendStatus, ClientRef, Config, CreateOutcome, EgressStatus, EndReason, Owner,
+    ReplicaId, SessionBackend, SessionEvent, SessionFilter, SessionId, SessionRecord, SessionSpec,
+    SessionState, StartFailure, TeamName, TeamUsage,
+};
+use futures::StreamExt;
+use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
+use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams, Preconditions};
+use kube::core::Status;
+use kube::runtime::{WatchStreamExt, watcher};
+use kube::{Client, Resource};
+use serde_json::{Map, Value, json};
+use tokio::sync::{Notify, broadcast};
+use tokio_util::sync::CancellationToken;
+
+use crate::cache::{Cache, Slot, slot_from};
+use crate::pod::build_session_pod;
+use crate::record::{pod_failure, timeout_failure, try_record_from_pod};
+
+/// Slot Leases tried by one `create` before it answers `NoSlot`.
+pub const MAX_SLOT_ATTEMPTS: usize = 16;
+/// Compare-and-swap attempts of one annotation patch.
+const CAS_ATTEMPTS: usize = 5;
+/// Interval of the API reachability check that keeps `last_api_contact` fresh.
+const HEARTBEAT: Duration = Duration::from_secs(10);
+/// Capacity of the event broadcast channel.
+const EVENT_CAPACITY: usize = 1024;
+
+/// A change applied to every session pod before it is created (tests and stand-in images).
+pub type PodHook = Arc<dyn Fn(&mut Pod) + Send + Sync>;
+
+/// Options of [`KubeBackend::start_with`].
+#[derive(Clone)]
+pub struct StartOptions {
+    /// Applied to every session pod after [`build_session_pod`].
+    pub pod_hook: Option<PodHook>,
+    /// Timeout of each non-watch API call.
+    pub api_timeout: Duration,
+}
+
+impl Default for StartOptions {
+    fn default() -> Self {
+        Self {
+            pod_hook: None,
+            api_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+impl std::fmt::Debug for StartOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartOptions")
+            .field("pod_hook", &self.pod_hook.is_some())
+            .field("api_timeout", &self.api_timeout)
+            .finish()
+    }
+}
+
+/// A failed API call.
+#[derive(Debug)]
+enum CallError {
+    /// The API server answered with an error status.
+    Api(Box<Status>),
+    /// No answer (transport error or timeout); details are logged.
+    Unreachable,
+}
+
+impl CallError {
+    fn code(&self) -> Option<u16> {
+        match self {
+            CallError::Api(s) => Some(s.code),
+            CallError::Unreachable => None,
+        }
+    }
+
+    fn into_backend(self) -> BackendError {
+        match self {
+            CallError::Api(s) if s.is_forbidden() => BackendError::Forbidden(s.message),
+            CallError::Api(s) => BackendError::Unavailable(format!(
+                "the Kubernetes API refused the request ({} {}): {}",
+                s.code, s.reason, s.message
+            )),
+            CallError::Unreachable => {
+                BackendError::Unavailable("the Kubernetes API is unreachable".into())
+            }
+        }
+    }
+}
+
+/// The Kubernetes session backend (`30-interfaces.md` §10).
+pub struct KubeBackend {
+    cfg: Arc<Config>,
+    replica: ReplicaId,
+    namespace: String,
+    client: Client,
+    pods: Api<Pod>,
+    leases: Api<Lease>,
+    cache: Mutex<Cache>,
+    changed: Notify,
+    events: broadcast::Sender<SessionEvent>,
+    opts: StartOptions,
+}
+
+enum Check {
+    Ready(Box<SessionRecord>),
+    Pending(Arc<Pod>),
+    Failed(EndReason, String),
+    Over(StartFailure),
+    Missing,
+}
+
+impl KubeBackend {
+    /// Starts the watches on session pods and slot Leases and the API heartbeat, all stopped by
+    /// `shutdown`. Returns at once; [`KubeBackend::wait_synced`] waits for the first sync.
+    /// Sessions live in `sessions.namespace`, or the client's default namespace when it is
+    /// empty (in a pod: the broker's namespace).
+    pub async fn start(
+        client: Client,
+        cfg: Arc<Config>,
+        replica: ReplicaId,
+        shutdown: CancellationToken,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::start_with(client, cfg, replica, shutdown, StartOptions::default()).await
+    }
+
+    /// [`KubeBackend::start`] with options.
+    pub async fn start_with(
+        client: Client,
+        cfg: Arc<Config>,
+        replica: ReplicaId,
+        shutdown: CancellationToken,
+        opts: StartOptions,
+    ) -> anyhow::Result<Arc<Self>> {
+        if replica.pod_name.is_empty() {
+            anyhow::bail!("the replica pod name is empty (set POD_NAME through the downward API)");
+        }
+        let b = Arc::new(Self::new(client, cfg, replica, opts));
+        tokio::spawn(b.clone().watch_pods(shutdown.clone()));
+        tokio::spawn(b.clone().watch_slots(shutdown.clone()));
+        tokio::spawn(b.clone().heartbeat(shutdown));
+        tracing::info!(namespace = %b.namespace, instance = %b.cfg.sessions.instance, "session backend started");
+        Ok(b)
+    }
+
+    fn new(client: Client, cfg: Arc<Config>, replica: ReplicaId, opts: StartOptions) -> Self {
+        let namespace = if cfg.sessions.namespace.is_empty() {
+            client.default_namespace().to_string()
+        } else {
+            cfg.sessions.namespace.clone()
+        };
+        let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        Self {
+            pods: Api::namespaced(client.clone(), &namespace),
+            leases: Api::namespaced(client.clone(), &namespace),
+            client,
+            cfg,
+            replica,
+            namespace,
+            cache: Mutex::new(Cache::default()),
+            changed: Notify::new(),
+            events,
+            opts,
+        }
+    }
+
+    /// The namespace of session pods and slot Leases.
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    /// The replica this backend runs in.
+    pub fn replica(&self) -> &ReplicaId {
+        &self.replica
+    }
+
+    /// Waits until both watches have listed their objects; `false` on timeout.
+    pub async fn wait_synced(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.lock().synced() {
+                return true;
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep_until(deadline) => return self.lock().synced(),
+            }
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Cache> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn publish(&self, events: Vec<SessionEvent>) {
+        for e in events {
+            let _ = self.events.send(e);
+        }
+        self.changed.notify_waiters();
+    }
+
+    async fn call<T>(
+        &self,
+        verb: &'static str,
+        resource: &'static str,
+        fut: impl Future<Output = kube::Result<T>>,
+    ) -> Result<T, CallError> {
+        let (out, result) = match tokio::time::timeout(self.opts.api_timeout, fut).await {
+            Ok(Ok(v)) => (Ok(v), "ok"),
+            Ok(Err(kube::Error::Api(s))) => {
+                let r = match s.code {
+                    404 => "not_found",
+                    409 if s.is_already_exists() => "already_exists",
+                    409 => "conflict",
+                    403 => "forbidden",
+                    422 => "invalid",
+                    _ => "error",
+                };
+                (Err(CallError::Api(s)), r)
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(verb, resource, error = %e, "Kubernetes API call failed");
+                (Err(CallError::Unreachable), "unreachable")
+            }
+            Err(_) => {
+                tracing::warn!(verb, resource, timeout = ?self.opts.api_timeout, "Kubernetes API call timed out");
+                (Err(CallError::Unreachable), "unreachable")
+            }
+        };
+        if result != "unreachable" {
+            self.lock().last_api_contact = Some(Utc::now());
+        }
+        metrics::counter!(m::KUBE_REQUESTS_TOTAL, m::label::VERB => verb, m::label::RESOURCE => resource, m::label::RESULT => result)
+            .increment(1);
+        out
+    }
+
+    async fn watch_pods(self: Arc<Self>, shutdown: CancellationToken) {
+        let wc = watcher::Config::default()
+            .labels(&labels::session_selector(&self.cfg.sessions.instance));
+        let mut stream = watcher(self.pods.clone(), wc).default_backoff().boxed();
+        loop {
+            let ev = tokio::select! {
+                _ = shutdown.cancelled() => return,
+                ev = stream.next() => ev,
+            };
+            match ev {
+                Some(Ok(ev)) => self.on_pod_event(ev),
+                Some(Err(e)) => {
+                    tracing::warn!(error = %e, "session pod watch failed; retrying");
+                    self.lock().pods_watch_ok = false;
+                    self.changed.notify_waiters();
+                }
+                None => return,
+            }
+        }
+    }
+
+    fn on_pod_event(self: &Arc<Self>, ev: watcher::Event<Pod>) {
+        let now = Utc::now();
+        let (change, leaked) = {
+            let mut c = self.lock();
+            if !matches!(ev, watcher::Event::Init) {
+                c.last_api_contact = Some(now);
+            }
+            let ch = c.apply_pod_event(ev, now);
+            let leaked: Vec<SessionId> = ch
+                .gone
+                .iter()
+                .filter(|id| !c.slots_of(id).is_empty())
+                .cloned()
+                .collect();
+            (ch, leaked)
+        };
+        self.publish(change.events);
+        for id in leaked {
+            let b = self.clone();
+            tokio::spawn(async move {
+                if let Err(e) = b.release_slots_of(&id, false).await {
+                    tracing::warn!(session_id = %id, error = %e, "could not release the slot of a deleted pod");
+                }
+            });
+        }
+    }
+
+    async fn watch_slots(self: Arc<Self>, shutdown: CancellationToken) {
+        let wc =
+            watcher::Config::default().labels(&labels::slot_selector(&self.cfg.sessions.instance));
+        let mut stream = watcher(self.leases.clone(), wc).default_backoff().boxed();
+        loop {
+            let ev = tokio::select! {
+                _ = shutdown.cancelled() => return,
+                ev = stream.next() => ev,
+            };
+            match ev {
+                Some(Ok(ev)) => {
+                    let counts = {
+                        let mut c = self.lock();
+                        if !matches!(ev, watcher::Event::Init) {
+                            c.last_api_contact = Some(Utc::now());
+                        }
+                        c.apply_lease_event(ev);
+                        c.slots_per_team()
+                    };
+                    for team in self.cfg.team_names() {
+                        let n = counts.get(&team).copied().unwrap_or(0);
+                        metrics::gauge!(m::SLOTS_IN_USE, m::label::TEAM => team.to_string())
+                            .set(f64::from(n));
+                    }
+                    self.changed.notify_waiters();
+                }
+                Some(Err(e)) => {
+                    tracing::warn!(error = %e, "slot lease watch failed; retrying");
+                    self.lock().slots_watch_ok = false;
+                    self.changed.notify_waiters();
+                }
+                None => return,
+            }
+        }
+    }
+
+    async fn heartbeat(self: Arc<Self>, shutdown: CancellationToken) {
+        let mut tick = tokio::time::interval(HEARTBEAT);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tick.tick() => {
+                    let _ = self.call("get", "version", self.client.apiserver_version()).await;
+                }
+            }
+        }
+    }
+
+    fn slot_lease(&self, spec: &SessionSpec, n: u32) -> Lease {
+        let labels = [
+            (labels::MANAGED_BY, labels::MANAGED_BY_VALUE),
+            (label::INSTANCE, self.cfg.sessions.instance.as_str()),
+            (label::SLOT, "true"),
+            (label::TEAM, spec.team.as_str()),
+            (label::SESSION_ID, spec.id.as_str()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        Lease {
+            metadata: ObjectMeta {
+                name: Some(labels::slot_lease_name(&spec.team, n)),
+                namespace: Some(self.namespace.clone()),
+                labels: Some(labels),
+                ..Default::default()
+            },
+            spec: Some(LeaseSpec {
+                holder_identity: Some(spec.id.to_string()),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// Claims a free slot Lease of the spec's team: atomic create, `AlreadyExists` moves on to
+    /// the next free number. `None` when the team is full.
+    async fn claim_slot(
+        &self,
+        spec: &SessionSpec,
+        max: u32,
+    ) -> Result<Option<(String, Slot)>, BackendError> {
+        let taken = self.lock().taken_slots(&spec.team);
+        for n in free_slots(&taken, max, MAX_SLOT_ATTEMPTS) {
+            let lease = self.slot_lease(spec, n);
+            match self
+                .call(
+                    "create",
+                    "leases",
+                    self.leases.create(&PostParams::default(), &lease),
+                )
+                .await
+            {
+                Ok(created) => {
+                    let Some((name, slot)) = slot_from(&created) else {
+                        return Err(BackendError::Unavailable(
+                            "the created slot lease could not be read back".into(),
+                        ));
+                    };
+                    self.lock().slots.insert(name.clone(), slot.clone());
+                    return Ok(Some((name, slot)));
+                }
+                Err(CallError::Api(s)) if s.is_already_exists() => continue,
+                Err(e) => return Err(e.into_backend()),
+            }
+        }
+        Ok(None)
+    }
+
+    async fn release_slot(&self, name: &str, uid: &str) -> Result<(), BackendError> {
+        let dp = DeleteParams {
+            preconditions: Some(Preconditions {
+                uid: Some(uid.to_string()),
+                resource_version: None,
+            }),
+            ..Default::default()
+        };
+        let r = self
+            .call("delete", "leases", self.leases.delete(name, &dp))
+            .await;
+        {
+            let mut c = self.lock();
+            if c.slots.get(name).is_some_and(|s| s.uid == uid) {
+                c.slots.remove(name);
+            }
+        }
+        match r {
+            Ok(_) => Ok(()),
+            Err(e) if matches!(e.code(), Some(404 | 409)) => Ok(()),
+            Err(e) => Err(e.into_backend()),
+        }
+    }
+
+    /// Releases every slot Lease held by `id`: from the cache, or from the API when the cache
+    /// has none and `ask_api` is set.
+    async fn release_slots_of(&self, id: &SessionId, ask_api: bool) -> Result<(), BackendError> {
+        let mut held: Vec<(String, String)> = self
+            .lock()
+            .slots_of(id)
+            .into_iter()
+            .map(|(n, s)| (n, s.uid))
+            .collect();
+        if held.is_empty() && ask_api {
+            let lp = ListParams::default().labels(&format!(
+                "{},{}={}",
+                labels::slot_selector(&self.cfg.sessions.instance),
+                label::SESSION_ID,
+                id
+            ));
+            let list = self
+                .call("list", "leases", self.leases.list(&lp))
+                .await
+                .map_err(CallError::into_backend)?;
+            held = list
+                .items
+                .iter()
+                .filter(|l| {
+                    l.spec.as_ref().and_then(|s| s.holder_identity.as_deref()) == Some(id.as_str())
+                })
+                .filter_map(|l| Some((l.meta().name.clone()?, l.meta().uid.clone()?)))
+                .collect();
+        }
+        let mut result = Ok(());
+        for (name, uid) in held {
+            if let Err(e) = self.release_slot(&name, &uid).await {
+                result = Err(e);
+            }
+        }
+        result
+    }
+
+    async fn delete_pod(&self, name: &str, uid: Option<&str>) -> Result<(), BackendError> {
+        let dp = DeleteParams {
+            grace_period_seconds: Some(DELETE_GRACE_SECONDS),
+            preconditions: uid.map(|u| Preconditions {
+                uid: Some(u.to_string()),
+                resource_version: None,
+            }),
+            ..Default::default()
+        };
+        match self
+            .call("delete", "pods", self.pods.delete(name, &dp))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) if matches!(e.code(), Some(404 | 409)) => Ok(()),
+            Err(e) => Err(e.into_backend()),
+        }
+    }
+
+    /// Applies a pod returned by this replica's own write, unless the watch already delivered
+    /// a newer version.
+    fn apply_own_write(&self, pod: Pod) {
+        let Ok(rec) = try_record_from_pod(&pod) else {
+            return;
+        };
+        let event = {
+            let mut c = self.lock();
+            let Some(e) = c.live.get_mut(&rec.spec.id) else {
+                return;
+            };
+            if e.record.pod_uid != rec.pod_uid || !newer(&pod, &e.pod) || *e.record == rec {
+                return;
+            }
+            let rec = Arc::new(rec);
+            e.record = rec.clone();
+            e.pod = Arc::new(pod);
+            SessionEvent::Upserted(rec)
+        };
+        self.publish(vec![event]);
+    }
+
+    fn is_ours(&self, pod: &Pod, id: &SessionId) -> bool {
+        let l = pod.metadata.labels.as_ref();
+        let get = |k: &str| l.and_then(|l| l.get(k)).map(String::as_str);
+        get(label::INSTANCE) == Some(self.cfg.sessions.instance.as_str())
+            && get(label::SESSION_ID) == Some(id.as_str())
+    }
+
+    async fn end_inner(
+        &self,
+        id: &SessionId,
+        reason: EndReason,
+        message: Option<String>,
+        by: Option<String>,
+    ) -> Result<(), BackendError> {
+        let name = id.pod_name();
+        let cached = self.lock().live.get(id).map(|e| e.pod.clone());
+        let pod = match cached {
+            Some(p) => p,
+            None => {
+                if self.lock().ended.iter().any(|r| &r.spec.id == id) {
+                    return Ok(());
+                }
+                match self
+                    .call("get", "pods", self.pods.get_opt(&name))
+                    .await
+                    .map_err(CallError::into_backend)?
+                {
+                    Some(p) if self.is_ours(&p, id) => Arc::new(p),
+                    _ => return Err(BackendError::NotFound),
+                }
+            }
+        };
+        let uid = pod.metadata.uid.clone().unwrap_or_default();
+        let mut current = pod;
+        let mut gone = false;
+        for _ in 0..CAS_ATTEMPTS {
+            if has_end_reason(&current) {
+                break;
+            }
+            let patch = end_patch(&current, reason, message.as_deref(), by.as_deref());
+            match self
+                .call(
+                    "patch",
+                    "pods",
+                    self.pods
+                        .patch(&name, &PatchParams::default(), &Patch::Merge(&patch)),
+                )
+                .await
+            {
+                Ok(p) => {
+                    self.apply_own_write(p);
+                    break;
+                }
+                Err(e) if e.code() == Some(404) => {
+                    gone = true;
+                    break;
+                }
+                Err(e) if e.code() == Some(409) => {
+                    match self
+                        .call("get", "pods", self.pods.get_opt(&name))
+                        .await
+                        .map_err(CallError::into_backend)?
+                    {
+                        Some(p) if p.metadata.uid.as_deref() == Some(uid.as_str()) => {
+                            current = Arc::new(p);
+                        }
+                        _ => {
+                            gone = true;
+                            break;
+                        }
+                    }
+                }
+                Err(e) => return Err(e.into_backend()),
+            }
+        }
+        if !gone {
+            self.delete_pod(&name, Some(&uid)).await?;
+        }
+        self.release_slots_of(id, true).await?;
+        self.mark_ending(id, &uid, reason, message, gone);
+        Ok(())
+    }
+
+    /// Shows the end in the cache before the watch does. A pod that is already gone moves to
+    /// the ended ring.
+    fn mark_ending(
+        &self,
+        id: &SessionId,
+        uid: &str,
+        reason: EndReason,
+        message: Option<String>,
+        gone: bool,
+    ) {
+        let event = {
+            let mut c = self.lock();
+            let Some(e) = c.live.get(id).cloned() else {
+                return;
+            };
+            if e.record.pod_uid != uid {
+                return;
+            }
+            if gone {
+                c.live.remove(id);
+                let mut e = e;
+                if e.record.end_reason.is_none() {
+                    let mut r = (*e.record).clone();
+                    r.end_reason = Some(reason);
+                    r.end_message = message.map(|m| encode_end_message(&m));
+                    e.record = Arc::new(r);
+                }
+                SessionEvent::Ended(c.push_ended(&e, Utc::now()))
+            } else if e.record.end_reason.is_none() || e.record.state != SessionState::Ending {
+                let mut r = (*e.record).clone();
+                r.state = SessionState::Ending;
+                r.end_reason.get_or_insert(reason);
+                if r.end_message.is_none() {
+                    r.end_message = message.map(|m| encode_end_message(&m));
+                }
+                let r = Arc::new(r);
+                if let Some(entry) = c.live.get_mut(id) {
+                    entry.record = r.clone();
+                }
+                SessionEvent::Upserted(r)
+            } else {
+                return;
+            }
+        };
+        self.publish(vec![event]);
+    }
+
+    fn check(&self, id: &SessionId) -> Check {
+        let c = self.lock();
+        if let Some(e) = c.live.get(id) {
+            let r = &e.record;
+            if r.end_reason.is_some() || e.pod.metadata.deletion_timestamp.is_some() {
+                return Check::Over(StartFailure {
+                    reason: r.end_reason.unwrap_or(EndReason::Unknown),
+                    message: r
+                        .end_message
+                        .clone()
+                        .unwrap_or_else(|| "the session ended before it was ready".into()),
+                });
+            }
+            if let Some((reason, message)) = pod_failure(&e.pod) {
+                let reason = if reason == EndReason::Crashed {
+                    EndReason::StartupFailed
+                } else {
+                    reason
+                };
+                return Check::Failed(reason, message);
+            }
+            if r.state == SessionState::Ready {
+                return Check::Ready(Box::new((**r).clone()));
+            }
+            return Check::Pending(e.pod.clone());
+        }
+        match c.ended.iter().rev().find(|r| &r.spec.id == id) {
+            Some(r) => Check::Over(StartFailure {
+                reason: r.end_reason.unwrap_or(EndReason::Unknown),
+                message: r
+                    .end_message
+                    .clone()
+                    .unwrap_or_else(|| "the session ended before it was ready".into()),
+            }),
+            None => Check::Missing,
+        }
+    }
+
+    async fn fail_start(&self, id: &SessionId, reason: EndReason, message: String) -> StartFailure {
+        if let Err(e) = self
+            .end_inner(id, reason, Some(message.clone()), None)
+            .await
+        {
+            tracing::warn!(session_id = %id, error = %e, "could not end a session that failed to start");
+        }
+        StartFailure {
+            reason,
+            message: encode_end_message(&message),
+        }
+    }
+}
+
+/// Slot numbers to try, lowest first: those below `max` not in `taken`, at most `attempts`.
+pub fn free_slots(taken: &[u32], max: u32, attempts: usize) -> Vec<u32> {
+    if taken.len() >= max as usize {
+        return Vec::new();
+    }
+    (0..max)
+        .filter(|n| !taken.contains(n))
+        .take(attempts)
+        .collect()
+}
+
+fn has_end_reason(p: &Pod) -> bool {
+    p.metadata
+        .annotations
+        .as_ref()
+        .is_some_and(|a| a.contains_key(annotation::END_REASON))
+}
+
+/// Merge patch writing the end annotations, conditioned on the pod's `resourceVersion`.
+fn end_patch(pod: &Pod, reason: EndReason, message: Option<&str>, by: Option<&str>) -> Value {
+    let mut a = Map::new();
+    a.insert(annotation::END_REASON.into(), reason.as_str().into());
+    if let Some(m) = message {
+        a.insert(annotation::END_MESSAGE.into(), encode_end_message(m).into());
+    }
+    if let Some(b) = by {
+        a.insert(annotation::ENDED_BY.into(), b.into());
+    }
+    let mut meta = Map::new();
+    if let Some(rv) = &pod.metadata.resource_version {
+        meta.insert("resourceVersion".into(), rv.clone().into());
+    }
+    meta.insert("annotations".into(), Value::Object(a));
+    json!({ "metadata": meta })
+}
+
+/// Whether `a` is a newer version of the same pod than `b`. Resource versions are compared as
+/// numbers when both parse (etcd), otherwise `a` is taken as newer.
+fn newer(a: &Pod, b: &Pod) -> bool {
+    let rv = |p: &Pod| {
+        p.metadata
+            .resource_version
+            .as_deref()
+            .and_then(|v| v.parse::<u64>().ok())
+    };
+    match (rv(a), rv(b)) {
+        (Some(x), Some(y)) => x > y,
+        _ => true,
+    }
+}
+
+fn not_in_this_build(what: &str) -> BackendError {
+    BackendError::Unavailable(format!(
+        "{what} is not implemented in this build of FastSteer"
+    ))
+}
+
+#[async_trait]
+impl SessionBackend for KubeBackend {
+    async fn create(&self, spec: &SessionSpec) -> Result<CreateOutcome, BackendError> {
+        {
+            let c = self.lock();
+            if !c.synced() {
+                return Err(BackendError::Unavailable(
+                    "the session cache is not synced with the cluster".into(),
+                ));
+            }
+            if c.live.contains_key(&spec.id) {
+                return Err(BackendError::Conflict);
+            }
+        }
+        let policy = self
+            .cfg
+            .team_policy(&spec.team)
+            .ok_or_else(|| BackendError::Invalid(format!("unknown team {}", spec.team)))?;
+        let mut pod = build_session_pod(spec, &self.cfg, Utc::now())
+            .map_err(|e| BackendError::Invalid(e.to_string()))?;
+        pod.metadata.namespace = Some(self.namespace.clone());
+        if let Some(hook) = &self.opts.pod_hook {
+            hook(&mut pod);
+        }
+        let max_total = self.cfg.sessions.max_total;
+        if max_total > 0 && self.lock().live.len() >= max_total as usize {
+            return Ok(CreateOutcome::NoCapacity {
+                message: format!(
+                    "the installation is at its limit of {max_total} sessions (sessions.maxTotal)"
+                ),
+            });
+        }
+        let Some((slot_name, slot)) = self.claim_slot(spec, policy.max_sessions).await? else {
+            return Ok(CreateOutcome::NoSlot);
+        };
+        let name = spec.id.pod_name();
+        let created = self
+            .call(
+                "create",
+                "pods",
+                self.pods.create(&PostParams::default(), &pod),
+            )
+            .await;
+        let err = match created {
+            Ok(created) => match try_record_from_pod(&created) {
+                Ok(record) => {
+                    let announced = self.lock().insert_created(created);
+                    self.publish(announced.map(SessionEvent::Upserted).into_iter().collect());
+                    tracing::debug!(session_id = %spec.id, slot = %slot_name, "session pod created");
+                    return Ok(CreateOutcome::Created(record));
+                }
+                Err(e) => {
+                    let _ = self
+                        .delete_pod(&name, created.metadata.uid.as_deref())
+                        .await;
+                    BackendError::Unavailable(format!(
+                        "the created pod could not be read back: {e}"
+                    ))
+                }
+            },
+            Err(CallError::Unreachable) => {
+                if let Err(e) = self.delete_pod(&name, None).await {
+                    tracing::warn!(session_id = %spec.id, error = %e, "could not delete a pod whose create timed out");
+                }
+                CallError::Unreachable.into_backend()
+            }
+            Err(CallError::Api(s)) if s.code == 403 && s.message.contains("exceeded quota") => {
+                if let Err(e) = self.release_slot(&slot_name, &slot.uid).await {
+                    tracing::warn!(session_id = %spec.id, slot = %slot_name, error = %e, "could not release a slot");
+                }
+                return Ok(CreateOutcome::NoCapacity { message: s.message });
+            }
+            Err(CallError::Api(s)) if s.is_already_exists() => BackendError::Conflict,
+            Err(CallError::Api(s)) if s.code == 400 || s.code == 422 => {
+                BackendError::Invalid(s.message)
+            }
+            Err(e) => e.into_backend(),
+        };
+        if let Err(e) = self.release_slot(&slot_name, &slot.uid).await {
+            tracing::warn!(session_id = %spec.id, slot = %slot_name, error = %e, "could not release a slot");
+        }
+        Err(err)
+    }
+
+    async fn wait_ready(
+        &self,
+        id: &SessionId,
+        timeout: Duration,
+    ) -> Result<SessionRecord, StartFailure> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self.check(id) {
+                Check::Ready(r) => return Ok(*r),
+                Check::Over(f) => return Err(f),
+                Check::Missing => {
+                    return Err(StartFailure {
+                        reason: EndReason::Unknown,
+                        message: "the session no longer exists".into(),
+                    });
+                }
+                Check::Failed(reason, message) => {
+                    return Err(self.fail_start(id, reason, message).await);
+                }
+                Check::Pending(_) => {}
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep_until(deadline) => {
+                    let latest = match self.check(id) {
+                        Check::Pending(p) => p,
+                        _ => continue,
+                    };
+                    let (reason, message) = timeout_failure(Some(&latest), timeout.as_secs());
+                    return Err(self.fail_start(id, reason, message).await);
+                }
+            }
+        }
+    }
+
+    async fn end(
+        &self,
+        id: &SessionId,
+        reason: EndReason,
+        by: Option<&Owner>,
+    ) -> Result<(), BackendError> {
+        self.end_inner(id, reason, None, by.map(|o| o.name.clone()))
+            .await
+    }
+
+    async fn attach(&self, _id: &SessionId) -> Result<(), BackendError> {
+        Err(not_in_this_build("attach"))
+    }
+
+    async fn detach(&self, _id: &SessionId) -> Result<(), BackendError> {
+        Err(not_in_this_build("detach"))
+    }
+
+    async fn set_token_hash(&self, id: &SessionId, sha256_hex: &str) -> Result<(), BackendError> {
+        if !is_sha256_hex(sha256_hex) {
+            return Err(BackendError::Invalid(
+                "the token hash must be 64 lowercase hexadecimal characters".into(),
+            ));
+        }
+        if !self.lock().live.contains_key(id) {
+            return Err(BackendError::NotFound);
+        }
+        let patch = json!({"metadata": {"annotations": {annotation::TOKEN_SHA256: sha256_hex}}});
+        match self
+            .call(
+                "patch",
+                "pods",
+                self.pods.patch(
+                    &id.pod_name(),
+                    &PatchParams::default(),
+                    &Patch::Merge(&patch),
+                ),
+            )
+            .await
+        {
+            Ok(p) => {
+                self.apply_own_write(p);
+                Ok(())
+            }
+            Err(e) if e.code() == Some(404) => Err(BackendError::NotFound),
+            Err(e) => Err(e.into_backend()),
+        }
+    }
+
+    fn get(&self, id: &SessionId) -> Option<Arc<SessionRecord>> {
+        self.lock().live.get(id).map(|e| e.record.clone())
+    }
+
+    fn find_by_ref(&self, teams: &[TeamName], r: &ClientRef) -> Option<Arc<SessionRecord>> {
+        let c = self.lock();
+        let hit = |rec: &&Arc<SessionRecord>| {
+            teams.contains(&rec.spec.team) && rec.spec.client_ref.as_ref() == Some(r)
+        };
+        let newest = |v: Vec<&Arc<SessionRecord>>| {
+            v.into_iter()
+                .max_by(|a, b| {
+                    a.created_at
+                        .cmp(&b.created_at)
+                        .then_with(|| b.spec.id.cmp(&a.spec.id))
+                })
+                .cloned()
+        };
+        newest(c.live.values().map(|e| &e.record).filter(hit).collect())
+            .or_else(|| newest(c.ended.iter().filter(hit).collect()))
+    }
+
+    fn list(&self, filter: &SessionFilter) -> Vec<Arc<SessionRecord>> {
+        let records: Vec<_> = self
+            .lock()
+            .live
+            .values()
+            .map(|e| e.record.clone())
+            .collect();
+        filter.apply(records)
+    }
+
+    fn recently_ended(&self, filter: &SessionFilter) -> Vec<Arc<SessionRecord>> {
+        let records: Vec<_> = self.lock().ended.iter().cloned().collect();
+        filter.apply(records)
+    }
+
+    fn usage(&self, team: &TeamName) -> TeamUsage {
+        let limit = self
+            .cfg
+            .team_policy(team)
+            .map(|p| p.max_sessions)
+            .unwrap_or(0);
+        let c = self.lock();
+        let states = c
+            .live
+            .values()
+            .filter(|e| &e.record.spec.team == team)
+            .map(|e| e.record.state);
+        let (mut active, mut starting) = (0u32, 0u32);
+        for s in states {
+            match s {
+                SessionState::Ready | SessionState::Ending => active += 1,
+                SessionState::Starting => starting += 1,
+                _ => {}
+            }
+        }
+        TeamUsage {
+            team: team.clone(),
+            active,
+            starting,
+            limit,
+        }
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<SessionEvent> {
+        self.events.subscribe()
+    }
+
+    fn status(&self) -> BackendStatus {
+        let c = self.lock();
+        BackendStatus {
+            cache_synced: c.synced(),
+            last_api_contact: c.last_api_contact,
+            egress: if self.cfg.egress.verify == EgressVerify::Off {
+                EgressStatus::Skipped
+            } else {
+                EgressStatus::Unknown
+            },
+            prepull: Vec::new(),
+            warm: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

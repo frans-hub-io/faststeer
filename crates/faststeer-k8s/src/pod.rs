@@ -1,0 +1,474 @@
+//! Session pod specs (`30-interfaces.md` §6). Pure: no I/O, the caller supplies the clock.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use faststeer_core::config::Toleration as CfgToleration;
+use faststeer_core::labels::{self, MetadataError};
+use faststeer_core::{Config, SessionKind, SessionSpec, TeamPolicy};
+use k8s_openapi::api::core::v1::{
+    Capabilities, Container, ContainerPort, EmptyDirVolumeSource, EnvVar, Pod, PodSecurityContext,
+    PodSpec, Probe, ResourceRequirements, SeccompProfile, SecurityContext, TCPSocketAction,
+    Toleration, Volume, VolumeMount,
+};
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+
+/// Name of the browser container.
+pub const BROWSER_CONTAINER: &str = "browser";
+/// Name of the init container that copies `playwright-core` into the shared volume.
+pub const SERVER_INIT_CONTAINER: &str = "playwright-server";
+/// Name of the session port of Playwright pods.
+pub const PLAYWRIGHT_PORT_NAME: &str = "playwright";
+/// Name of the DevTools port.
+pub const CDP_PORT_NAME: &str = "cdp";
+/// Seconds added to the max TTL for `activeDeadlineSeconds`, so the reaper ends sessions first.
+pub const ACTIVE_DEADLINE_SLACK_SECONDS: u64 = 60;
+
+const FASTSTEER_VOLUME: &str = "faststeer";
+const FASTSTEER_MOUNT: &str = "/faststeer";
+const FASTSTEER_VOLUME_SIZE: &str = "64Mi";
+
+/// A pod that cannot be built from a spec.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PodBuildError {
+    /// The labels or annotations cannot be encoded (for example over the size budget).
+    #[error("session metadata: {0}")]
+    Metadata(#[from] MetadataError),
+    /// A configuration this build does not support yet.
+    #[error("{0} is not supported in this build")]
+    Unsupported(&'static str),
+}
+
+/// The pod of a session: §6.1 for Playwright (without the live-view init container in this
+/// build), §6.2 for CDP. `now` becomes the initial `idle-since` annotation. Team placement
+/// (runtime class, priority class, node selector, tolerations) comes from the team policy, or
+/// from `defaults` when the team is not configured.
+pub fn build_session_pod(
+    spec: &SessionSpec,
+    cfg: &Config,
+    now: DateTime<Utc>,
+) -> Result<Pod, PodBuildError> {
+    if spec.kind == SessionKind::Cdp && cfg.cdp.from_playwright.is_some() {
+        return Err(PodBuildError::Unsupported("cdp.fromPlaywright"));
+    }
+    let meta = labels::encode_session(spec, &cfg.sessions.instance, &spec.holder.pod_name, now)?;
+    let policy = cfg
+        .team_policy(&spec.team)
+        .unwrap_or_else(|| cfg.defaults_policy());
+    let img = &spec.image;
+    let uid = img.run_as_user;
+
+    let mut init_containers = Vec::new();
+    let mut volume_mounts = vec![mount("tmp", "/tmp", false), mount("shm", "/dev/shm", false)];
+    let mut volumes = vec![
+        empty_dir("tmp", None, cfg.sessions.empty_dir.tmp_size_limit.as_str()),
+        empty_dir(
+            "shm",
+            Some("Memory"),
+            cfg.sessions.empty_dir.shm_size_limit.as_str(),
+        ),
+    ];
+
+    let browser = match spec.kind {
+        SessionKind::Playwright => {
+            if let Some(server_image) = &img.server_image {
+                init_containers.push(Container {
+                    name: SERVER_INIT_CONTAINER.into(),
+                    image: Some(server_image.clone()),
+                    image_pull_policy: Some("IfNotPresent".into()),
+                    command: Some(strings(&[
+                        "/bin/cp",
+                        "-a",
+                        "/opt/faststeer/.",
+                        "/faststeer/",
+                    ])),
+                    resources: Some(requirements(
+                        &[("cpu", "10m"), ("memory", "16Mi")],
+                        &[("cpu", "200m"), ("memory", "64Mi")],
+                    )),
+                    security_context: Some(restricted()),
+                    volume_mounts: Some(vec![mount(FASTSTEER_VOLUME, FASTSTEER_MOUNT, false)]),
+                    ..Default::default()
+                });
+            }
+            volume_mounts.push(mount(FASTSTEER_VOLUME, FASTSTEER_MOUNT, true));
+            volumes.push(empty_dir(FASTSTEER_VOLUME, None, FASTSTEER_VOLUME_SIZE));
+            let port = img.port.to_string();
+            Container {
+                name: BROWSER_CONTAINER.into(),
+                image: Some(img.image.clone()),
+                image_pull_policy: Some("IfNotPresent".into()),
+                command: Some(strings(&[
+                    "node",
+                    "/faststeer/node_modules/playwright-core/cli.js",
+                    "run-server",
+                    "--port",
+                    &port,
+                    "--host",
+                    "0.0.0.0",
+                    "--path",
+                    "/",
+                    "--max-clients",
+                    "1",
+                ])),
+                ports: Some(vec![container_port(PLAYWRIGHT_PORT_NAME, img.port)]),
+                ..Default::default()
+            }
+        }
+        SessionKind::Cdp => {
+            let mut args = vec!["--user-data-dir=/tmp/profile".to_string()];
+            args.extend(cfg.cdp.args.iter().cloned());
+            Container {
+                name: BROWSER_CONTAINER.into(),
+                image: Some(img.image.clone()),
+                image_pull_policy: Some("IfNotPresent".into()),
+                args: Some(args),
+                ports: Some(vec![container_port(CDP_PORT_NAME, img.port)]),
+                ..Default::default()
+            }
+        }
+    };
+    let probe_port = img.port;
+    let r = &img.resources;
+    let browser = Container {
+        env: Some(vec![EnvVar {
+            name: "HOME".into(),
+            value: Some("/tmp".into()),
+            ..Default::default()
+        }]),
+        readiness_probe: Some(tcp_probe(probe_port, 1, 60)),
+        liveness_probe: Some(tcp_probe(probe_port, 10, 3)),
+        resources: Some(requirements(
+            &[
+                ("cpu", r.requests.cpu.as_str()),
+                ("memory", r.requests.memory.as_str()),
+            ],
+            &[
+                ("cpu", r.limits.cpu.as_str()),
+                ("memory", r.limits.memory.as_str()),
+                ("ephemeral-storage", r.limits.ephemeral_storage.as_str()),
+            ],
+        )),
+        security_context: Some(restricted()),
+        volume_mounts: Some(volume_mounts),
+        ..browser
+    };
+
+    let namespace = (!cfg.sessions.namespace.is_empty()).then(|| cfg.sessions.namespace.clone());
+    let deadline = spec
+        .ttl
+        .max
+        .as_secs()
+        .saturating_add(ACTIVE_DEADLINE_SLACK_SECONDS);
+    Ok(Pod {
+        metadata: ObjectMeta {
+            name: Some(spec.id.pod_name()),
+            namespace,
+            labels: Some(meta.labels),
+            annotations: Some(meta.annotations),
+            ..Default::default()
+        },
+        spec: Some(PodSpec {
+            service_account_name: Some(cfg.sessions.service_account_name.clone()),
+            automount_service_account_token: Some(false),
+            enable_service_links: Some(false),
+            restart_policy: Some("Never".into()),
+            termination_grace_period_seconds: Some(i64::from(
+                cfg.sessions.termination_grace_period_seconds,
+            )),
+            active_deadline_seconds: Some(i64::try_from(deadline).unwrap_or(i64::MAX)),
+            security_context: Some(PodSecurityContext {
+                run_as_non_root: Some(true),
+                run_as_user: Some(uid),
+                run_as_group: Some(uid),
+                fs_group: Some(uid),
+                seccomp_profile: Some(SeccompProfile {
+                    type_: "RuntimeDefault".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            init_containers: (!init_containers.is_empty()).then_some(init_containers),
+            containers: vec![browser],
+            volumes: Some(volumes),
+            ..placement(&policy)
+        }),
+        status: None,
+    })
+}
+
+fn placement(p: &TeamPolicy) -> PodSpec {
+    PodSpec {
+        runtime_class_name: p.runtime_class_name.clone(),
+        priority_class_name: p.priority_class_name.clone(),
+        node_selector: (!p.node_selector.is_empty()).then(|| p.node_selector.clone()),
+        tolerations: (!p.tolerations.is_empty())
+            .then(|| p.tolerations.iter().map(toleration).collect()),
+        ..Default::default()
+    }
+}
+
+fn toleration(t: &CfgToleration) -> Toleration {
+    Toleration {
+        key: t.key.clone(),
+        operator: t.operator.clone(),
+        value: t.value.clone(),
+        effect: t.effect.clone(),
+        toleration_seconds: t.toleration_seconds,
+    }
+}
+
+fn strings(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+fn quantities(v: &[(&str, &str)]) -> BTreeMap<String, Quantity> {
+    v.iter()
+        .map(|(k, q)| (k.to_string(), Quantity(q.to_string())))
+        .collect()
+}
+
+fn requirements(requests: &[(&str, &str)], limits: &[(&str, &str)]) -> ResourceRequirements {
+    ResourceRequirements {
+        requests: Some(quantities(requests)),
+        limits: Some(quantities(limits)),
+        ..Default::default()
+    }
+}
+
+fn restricted() -> SecurityContext {
+    SecurityContext {
+        allow_privilege_escalation: Some(false),
+        read_only_root_filesystem: Some(true),
+        capabilities: Some(Capabilities {
+            drop: Some(vec!["ALL".into()]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn mount(name: &str, path: &str, read_only: bool) -> VolumeMount {
+    VolumeMount {
+        name: name.into(),
+        mount_path: path.into(),
+        read_only: read_only.then_some(true),
+        ..Default::default()
+    }
+}
+
+fn empty_dir(name: &str, medium: Option<&str>, size: &str) -> Volume {
+    Volume {
+        name: name.into(),
+        empty_dir: Some(EmptyDirVolumeSource {
+            medium: medium.map(String::from),
+            size_limit: Some(Quantity(size.into())),
+        }),
+        ..Default::default()
+    }
+}
+
+fn container_port(name: &str, port: u16) -> ContainerPort {
+    ContainerPort {
+        name: Some(name.into()),
+        container_port: i32::from(port),
+        protocol: Some("TCP".into()),
+        ..Default::default()
+    }
+}
+
+fn tcp_probe(port: u16, period: i32, failures: i32) -> Probe {
+    Probe {
+        tcp_socket: Some(TCPSocketAction {
+            port: IntOrString::Int(i32::from(port)),
+            ..Default::default()
+        }),
+        period_seconds: Some(period),
+        failure_threshold: Some(failures),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{config, playwright_spec};
+    use faststeer_core::labels::{annotation, label};
+    use faststeer_core::testing::fixtures::cdp_spec;
+    use serde_json::json;
+
+    fn at() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-12-04T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn playwright_pod_snapshot() {
+        let cfg = config();
+        let mut spec = playwright_spec("web");
+        spec.id = faststeer_core::SessionId::parse("k3vq7m2h5xw4n6p7r2t5y7z3aa").unwrap();
+        let pod = build_session_pod(&spec, &cfg, at()).unwrap();
+        let mut v = serde_json::to_value(&pod).unwrap();
+        let meta = v["metadata"].as_object_mut().unwrap();
+        let labels = meta.remove("labels").unwrap();
+        let annotations = meta.remove("annotations").unwrap();
+        assert_eq!(
+            v,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "fs-k3vq7m2h5xw4n6p7r2t5y7z3aa", "namespace": "faststeer-sessions"},
+                "spec": {
+                    "serviceAccountName": "faststeer-session",
+                    "automountServiceAccountToken": false,
+                    "enableServiceLinks": false,
+                    "restartPolicy": "Never",
+                    "terminationGracePeriodSeconds": 3,
+                    "activeDeadlineSeconds": 3660,
+                    "securityContext": {
+                        "runAsNonRoot": true, "runAsUser": 1001, "runAsGroup": 1001, "fsGroup": 1001,
+                        "seccompProfile": {"type": "RuntimeDefault"}
+                    },
+                    "initContainers": [{
+                        "name": "playwright-server",
+                        "image": "docker.io/franshub/faststeer-playwright-server:1.65.1",
+                        "imagePullPolicy": "IfNotPresent",
+                        "command": ["/bin/cp", "-a", "/opt/faststeer/.", "/faststeer/"],
+                        "resources": {"requests": {"cpu": "10m", "memory": "16Mi"}, "limits": {"cpu": "200m", "memory": "64Mi"}},
+                        "securityContext": {"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true, "capabilities": {"drop": ["ALL"]}},
+                        "volumeMounts": [{"name": "faststeer", "mountPath": "/faststeer"}]
+                    }],
+                    "containers": [{
+                        "name": "browser",
+                        "image": "mcr.microsoft.com/playwright:v1.65.1-noble",
+                        "imagePullPolicy": "IfNotPresent",
+                        "command": ["node", "/faststeer/node_modules/playwright-core/cli.js", "run-server",
+                                    "--port", "3000", "--host", "0.0.0.0", "--path", "/", "--max-clients", "1"],
+                        "env": [{"name": "HOME", "value": "/tmp"}],
+                        "ports": [{"name": "playwright", "containerPort": 3000, "protocol": "TCP"}],
+                        "readinessProbe": {"tcpSocket": {"port": 3000}, "periodSeconds": 1, "failureThreshold": 60},
+                        "livenessProbe": {"tcpSocket": {"port": 3000}, "periodSeconds": 10, "failureThreshold": 3},
+                        "resources": {
+                            "requests": {"cpu": "250m", "memory": "384Mi"},
+                            "limits": {"cpu": "2", "memory": "1Gi", "ephemeral-storage": "1Gi"}
+                        },
+                        "securityContext": {"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true, "capabilities": {"drop": ["ALL"]}},
+                        "volumeMounts": [
+                            {"name": "tmp", "mountPath": "/tmp"},
+                            {"name": "shm", "mountPath": "/dev/shm"},
+                            {"name": "faststeer", "mountPath": "/faststeer", "readOnly": true}
+                        ]
+                    }],
+                    "volumes": [
+                        {"name": "tmp", "emptyDir": {"sizeLimit": "512Mi"}},
+                        {"name": "shm", "emptyDir": {"medium": "Memory", "sizeLimit": "256Mi"}},
+                        {"name": "faststeer", "emptyDir": {"sizeLimit": "64Mi"}}
+                    ]
+                }
+            })
+        );
+        assert_eq!(
+            labels,
+            json!({
+                "app.kubernetes.io/managed-by": "faststeer",
+                "app.kubernetes.io/name": "faststeer-session",
+                "faststeer.franshub.io/browser": "chromium",
+                "faststeer.franshub.io/instance": "faststeer",
+                "faststeer.franshub.io/kind": "playwright",
+                "faststeer.franshub.io/schema": "1",
+                "faststeer.franshub.io/session": "true",
+                "faststeer.franshub.io/session-id": "k3vq7m2h5xw4n6p7r2t5y7z3aa",
+                "faststeer.franshub.io/team": "web",
+                "faststeer.franshub.io/version": "1.65"
+            })
+        );
+        assert_eq!(annotations[annotation::CREATED_BY], "faststeer-0");
+        assert_eq!(annotations[annotation::IDLE_SINCE], "2026-12-04T10:00:00Z");
+        assert_eq!(annotations[annotation::IMPLICIT], "true");
+        assert_eq!(annotations[annotation::IMAGE_KEY], "playwright-1.65");
+        assert_eq!(annotations[annotation::ATTACHMENTS], "{}");
+        assert!(annotations.get(annotation::TOKEN_SHA256).is_none());
+    }
+
+    #[test]
+    fn live_view_port_is_not_opened_in_this_build() {
+        let cfg = config();
+        let mut spec = playwright_spec("web");
+        spec.image.cdp_port = Some(9222);
+        let pod = build_session_pod(&spec, &cfg, at()).unwrap();
+        let c = &pod.spec.as_ref().unwrap().containers[0];
+        assert_eq!(c.ports.as_ref().unwrap().len(), 1);
+        assert_eq!(c.env.as_ref().unwrap().len(), 1);
+        assert_eq!(pod.spec.unwrap().init_containers.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn team_placement_and_ttl() {
+        let mut cfg = config();
+        cfg.teams[0].runtime_class_name = Some("gvisor".into());
+        cfg.teams[0].node_selector = Some([("pool".to_string(), "browsers".to_string())].into());
+        cfg.teams[0].tolerations = Some(vec![CfgToleration {
+            key: Some("browsers".into()),
+            operator: Some("Exists".into()),
+            effect: Some("NoSchedule".into()),
+            ..Default::default()
+        }]);
+        let mut spec = playwright_spec("web");
+        spec.ttl.max = std::time::Duration::from_secs(900);
+        let pod = build_session_pod(&spec, &cfg, at()).unwrap();
+        let s = pod.spec.unwrap();
+        assert_eq!(s.runtime_class_name.as_deref(), Some("gvisor"));
+        assert_eq!(s.node_selector.unwrap()["pool"], "browsers");
+        assert_eq!(s.tolerations.unwrap()[0].key.as_deref(), Some("browsers"));
+        assert_eq!(s.active_deadline_seconds, Some(960));
+        assert_eq!(s.priority_class_name, None);
+    }
+
+    #[test]
+    fn cdp_pod_uses_image_entrypoint() {
+        let mut cfg = config();
+        cfg.cdp.args = vec!["--lang=en-US".into()];
+        let spec = cdp_spec("web", "alice@example.com");
+        let pod = build_session_pod(&spec, &cfg, at()).unwrap();
+        let s = pod.spec.as_ref().unwrap();
+        assert!(s.init_containers.is_none());
+        let c = &s.containers[0];
+        assert_eq!(c.command, None);
+        assert_eq!(
+            c.args.as_deref().unwrap(),
+            ["--user-data-dir=/tmp/profile", "--lang=en-US"]
+        );
+        assert_eq!(c.ports.as_ref().unwrap()[0].name.as_deref(), Some("cdp"));
+        assert_eq!(c.ports.as_ref().unwrap()[0].container_port, 9222);
+        assert_eq!(
+            s.security_context.as_ref().unwrap().run_as_user,
+            Some(65534)
+        );
+        assert_eq!(pod.metadata.labels.unwrap()[label::KIND], "cdp".to_string());
+        assert!(
+            pod.metadata
+                .annotations
+                .unwrap()
+                .contains_key(annotation::TOKEN_SHA256)
+        );
+        cfg.cdp.from_playwright = Some("1.65".parse().unwrap());
+        assert_eq!(
+            build_session_pod(&spec, &cfg, at()).unwrap_err(),
+            PodBuildError::Unsupported("cdp.fromPlaywright")
+        );
+    }
+
+    #[test]
+    fn oversized_metadata_is_refused() {
+        let cfg = config();
+        let mut spec = playwright_spec("web");
+        spec.client = Some("c".repeat(9000));
+        assert!(matches!(
+            build_session_pod(&spec, &cfg, at()),
+            Err(PodBuildError::Metadata(_))
+        ));
+    }
+}
