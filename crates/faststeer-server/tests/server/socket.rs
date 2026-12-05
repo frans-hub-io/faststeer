@@ -1,23 +1,21 @@
-//! Over real sockets: a Playwright-like WebSocket client, the broker, a minimal pass-through proxy
-//! standing in for `faststeer_proxy`, and a fake upstream that echoes messages.
+//! Over real sockets: a WebSocket client, the broker route with the real `proxy_upgrade`, and fake
+//! upstreams (a WebSocket echo server, a server that refuses the handshake).
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use async_trait::async_trait;
 use axum::body::Body;
-use axum::http::{HeaderValue, Request, Response, StatusCode, header};
+use axum::http::{Request, Response, StatusCode, header};
 use faststeer_core::backend::SessionBackend;
-use faststeer_core::hooks::{CloseCause, ConnInfo, ConnStats, ProxyHooks};
+use faststeer_core::hooks::{ConnInfo, ProxyHooks};
 use faststeer_core::model::{EndReason, SessionFilter};
 use faststeer_core::testing::FakeKnobs;
-use faststeer_server::proxy::{PlaywrightProxy, PlaywrightTarget};
+use faststeer_server::proxy::{PlaywrightProxy, PlaywrightTarget, Proxy, Stop};
 use franshub_http::ServeOptions;
 use futures::{SinkExt, StreamExt};
-use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_util::sync::CancellationToken;
@@ -62,104 +60,64 @@ async fn echo_upstream() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
     (addr, seen)
 }
 
-/// Upstream handshake first, then 101 to the client and byte copying, as `proxy_upgrade` does;
-/// the pod address of the fake backend is replaced by the local upstream.
-struct PassThrough {
+/// The real proxy, with the fake backend's pod address replaced by a local upstream.
+pub struct Redirect {
     upstream: SocketAddr,
-}
-
-async fn read_head(s: &mut TcpStream) -> String {
-    let mut head = Vec::new();
-    let mut b = [0u8; 1];
-    while !head.ends_with(b"\r\n\r\n") {
-        if s.read(&mut b).await.unwrap() == 0 {
-            break;
-        }
-        head.push(b[0]);
-    }
-    String::from_utf8_lossy(&head).into_owned()
+    inner: Proxy,
 }
 
 #[async_trait]
-impl PlaywrightProxy for PassThrough {
+impl PlaywrightProxy for Redirect {
     async fn proxy_upgrade(
         &self,
-        mut req: Request<Body>,
-        target: PlaywrightTarget,
+        req: Request<Body>,
+        mut target: PlaywrightTarget,
         conn: ConnInfo,
         hooks: Arc<dyn ProxyHooks>,
-        shutdown: CancellationToken,
+        stop: Stop,
     ) -> Response<Body> {
-        let key = req.headers()["sec-websocket-key"]
-            .to_str()
-            .unwrap()
-            .to_string();
-        let mut up = TcpStream::connect(self.upstream).await.unwrap();
-        let mut head = format!(
-            "GET / HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n",
-            target.addr
-        );
-        if let Some(l) = &target.launch_options {
-            head.push_str(&format!("x-playwright-launch-options: {l}\r\n"));
-        }
-        head.push_str("\r\n");
-        up.write_all(head.as_bytes()).await.unwrap();
-        let answer = read_head(&mut up).await;
-        if !answer.starts_with("HTTP/1.1 101") {
-            hooks.on_upstream_rejected(&conn, 502);
-            return Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .body(Body::empty())
-                .unwrap();
-        }
-        let accept = answer
-            .lines()
-            .find_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                k.eq_ignore_ascii_case("sec-websocket-accept")
-                    .then(|| v.trim().to_string())
-            })
-            .unwrap();
-        let on_upgrade = hyper::upgrade::on(&mut req);
-        tokio::spawn(async move {
-            let Ok(upgraded) = on_upgrade.await else {
-                return;
-            };
-            let mut client = TokioIo::new(upgraded);
-            let started = Instant::now();
-            hooks.on_open(&conn);
-            let (res, cause) = tokio::select! {
-                r = tokio::io::copy_bidirectional(&mut client, &mut up) => (r.ok(), CloseCause::ClientClosed),
-                _ = shutdown.cancelled() => (None, CloseCause::Shutdown),
-            };
-            let (to_browser, to_client) = res.unwrap_or_default();
-            hooks.on_close(
-                &conn,
-                ConnStats {
-                    bytes_to_browser: to_browser,
-                    bytes_to_client: to_client,
-                    duration: started.elapsed(),
-                },
-                cause,
-            );
-        });
-        Response::builder()
-            .status(StatusCode::SWITCHING_PROTOCOLS)
-            .header(header::UPGRADE, "websocket")
-            .header(header::CONNECTION, "Upgrade")
-            .header(
-                "sec-websocket-accept",
-                HeaderValue::from_str(&accept).unwrap(),
-            )
-            .body(Body::empty())
-            .unwrap()
+        target.addr = self.upstream;
+        self.inner
+            .proxy_upgrade(req, target, conn, hooks, stop)
+            .await
     }
 }
 
-#[tokio::test]
-async fn playwright_connection_over_real_sockets() {
-    let (upstream, seen) = echo_upstream().await;
-    let app = TestApp::new(FakeKnobs::default(), Arc::new(PassThrough { upstream }));
+pub fn redirect(upstream: SocketAddr) -> Arc<Redirect> {
+    Arc::new(Redirect {
+        upstream,
+        inner: Proxy::default(),
+    })
+}
+
+async fn refusing_upstream(status: &'static str, body: &'static str) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    head.extend_from_slice(&buf[..n]);
+                }
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    addr
+}
+
+pub async fn serve(app: &TestApp) -> (SocketAddr, CancellationToken) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let stop = CancellationToken::new();
@@ -170,6 +128,14 @@ async fn playwright_connection_over_real_sockets() {
         stop.clone().cancelled_owned(),
         ServeOptions::default(),
     ));
+    (addr, stop)
+}
+
+#[tokio::test]
+async fn playwright_connection_over_real_sockets() {
+    let (upstream, seen) = echo_upstream().await;
+    let app = TestApp::new(FakeKnobs::default(), redirect(upstream));
+    let (addr, stop) = serve(&app).await;
 
     let mut req = format!("ws://{addr}/playwright")
         .into_client_request()
@@ -226,17 +192,8 @@ async fn playwright_connection_over_real_sockets() {
 #[tokio::test]
 async fn refusal_over_real_sockets_reaches_the_client() {
     let (upstream, _) = echo_upstream().await;
-    let app = TestApp::new(FakeKnobs::default(), Arc::new(PassThrough { upstream }));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let stop = CancellationToken::new();
-    tokio::spawn(franshub_http::serve(
-        listener,
-        app.router.clone(),
-        None,
-        stop.clone().cancelled_owned(),
-        ServeOptions::default(),
-    ));
+    let app = TestApp::new(FakeKnobs::default(), redirect(upstream));
+    let (addr, stop) = serve(&app).await;
     let mut req = format!("ws://{addr}/playwright")
         .into_client_request()
         .unwrap();
@@ -258,5 +215,72 @@ async fn refusal_over_real_sockets_reaches_the_client() {
         other => panic!("{other}"),
     }
     assert_eq!(app.backend.created_count(), 0);
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn upstream_refusal_passes_through_the_real_proxy() {
+    let body = "Playwright version mismatch:\n  - server version: v1.65\n  - client version: v1.64";
+    let upstream = refusing_upstream("428 Precondition Required", body).await;
+    let app = TestApp::new(FakeKnobs::default(), redirect(upstream));
+    let (addr, stop) = serve(&app).await;
+    let mut req = format!("ws://{addr}/playwright")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {CI_TOKEN}").parse().unwrap(),
+    );
+    req.headers_mut()
+        .insert(header::USER_AGENT, UA_165.parse().unwrap());
+    match tokio_tungstenite::connect_async(req).await.unwrap_err() {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::PRECONDITION_REQUIRED);
+            let got = String::from_utf8(resp.body().clone().unwrap_or_default()).unwrap();
+            assert_eq!(got, body);
+        }
+        other => panic!("{other}"),
+    }
+    assert_eq!(app.backend.created_count(), 1);
+    eventually("the session end", || {
+        app.backend.list(&SessionFilter::default()).is_empty()
+    })
+    .await;
+    app.state.hooks.idle().await;
+    let ended = app.backend.recently_ended(&SessionFilter::default());
+    assert_eq!(ended[0].end_reason, Some(EndReason::UpstreamRejected));
+    assert!(!app.actions().contains(&"session.attach".to_string()));
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn unreachable_pod_is_502_and_ends_the_session() {
+    let closed = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap()
+    };
+    let app = TestApp::new(FakeKnobs::default(), redirect(closed));
+    let (addr, stop) = serve(&app).await;
+    let mut req = format!("ws://{addr}/playwright")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {CI_TOKEN}").parse().unwrap(),
+    );
+    req.headers_mut()
+        .insert(header::USER_AGENT, UA_165.parse().unwrap());
+    match tokio_tungstenite::connect_async(req).await.unwrap_err() {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        }
+        other => panic!("{other}"),
+    }
+    eventually("the session end", || {
+        app.backend.list(&SessionFilter::default()).is_empty()
+    })
+    .await;
+    let ended = app.backend.recently_ended(&SessionFilter::default());
+    assert_eq!(ended[0].end_reason, Some(EndReason::Unknown));
     stop.cancel();
 }

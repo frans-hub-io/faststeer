@@ -10,7 +10,7 @@ use faststeer_core::hooks::{CloseCause, ConnInfo, ConnStats, ProxyHooks};
 use faststeer_core::ids::ReplicaId;
 use faststeer_core::testing::{FakeBackend, FakeKnobs};
 use faststeer_server::audit::{AuditOut, LineAudit};
-use faststeer_server::proxy::{PlaywrightProxy, PlaywrightTarget};
+use faststeer_server::proxy::{PlaywrightProxy, PlaywrightTarget, Stop, UpgradeOutcome};
 use faststeer_server::setup::{self, Loaded};
 use faststeer_server::state::{AppState, Wiring};
 use franshub_access::AccessPolicy;
@@ -100,7 +100,7 @@ impl PlaywrightProxy for FakeProxy {
         target: PlaywrightTarget,
         conn: ConnInfo,
         hooks: Arc<dyn ProxyHooks>,
-        shutdown: CancellationToken,
+        stop: Stop,
     ) -> Response<Body> {
         self.calls
             .lock()
@@ -108,10 +108,16 @@ impl PlaywrightProxy for FakeProxy {
             .push((target.clone(), conn.clone()));
         let mode = self.mode.lock().unwrap().clone();
         match mode {
-            Mode::Reject(status, body) => Response::builder()
-                .status(status)
-                .body(Body::from(body))
-                .unwrap(),
+            Mode::Reject(status, body) => {
+                hooks.on_upstream_rejected(&conn, status);
+                let mut r = Response::builder()
+                    .status(status)
+                    .body(Body::from(body))
+                    .unwrap();
+                r.extensions_mut()
+                    .insert(UpgradeOutcome::UpstreamRejected(status));
+                r
+            }
             Mode::Accept => {
                 hooks.on_open(&conn);
                 let client_close = CancellationToken::new();
@@ -120,7 +126,7 @@ impl PlaywrightProxy for FakeProxy {
                 });
                 tokio::spawn(async move {
                     let cause = tokio::select! {
-                        _ = shutdown.cancelled() => CloseCause::Shutdown,
+                        c = stop.fired() => c,
                         _ = client_close.cancelled() => CloseCause::ClientClosed,
                     };
                     let stats = ConnStats {
@@ -130,12 +136,14 @@ impl PlaywrightProxy for FakeProxy {
                     };
                     hooks.on_close(&conn, stats, cause);
                 });
-                Response::builder()
+                let mut r = Response::builder()
                     .status(StatusCode::SWITCHING_PROTOCOLS)
                     .header(header::UPGRADE, "websocket")
                     .header(header::CONNECTION, "Upgrade")
                     .body(Body::empty())
-                    .unwrap()
+                    .unwrap();
+                r.extensions_mut().insert(UpgradeOutcome::Upgraded);
+                r
             }
         }
     }

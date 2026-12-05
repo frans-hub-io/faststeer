@@ -1,72 +1,71 @@
-//! The seam to `faststeer_proxy::playwright::proxy_upgrade` (`30-interfaces.md` §11). The
-//! server calls the proxy only through [`PlaywrightProxy`], so the real proxy is plugged in by an
-//! adapter in `main` and tests use fakes.
+//! The seam to `faststeer_proxy::playwright::proxy_upgrade`. The handler calls the proxy through
+//! [`PlaywrightProxy`] so tests can put fakes in its place; [`Proxy`] is the real one.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::body::Body;
-use axum::http::{Request, Response, StatusCode, header};
+use axum::http::{Request, Response, StatusCode};
 use faststeer_core::hooks::{ConnInfo, ProxyHooks};
-use tokio_util::sync::CancellationToken;
+pub use faststeer_proxy::playwright::{PlaywrightTarget, UpgradeOutcome};
+pub use faststeer_proxy::{ProxyLimits, Stop};
 
-/// Where and how to open the upstream Playwright handshake; the same fields as
-/// `faststeer_proxy::playwright::PlaywrightTarget`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PlaywrightTarget {
-    /// Pod address and port 3000.
-    pub addr: SocketAddr,
-    /// Filtered `x-playwright-launch-options`.
-    pub launch_options: Option<String>,
-    /// `x-playwright-proxy` (exposeNetwork), when the team allows it.
-    pub expose_network: Option<String>,
-    /// `x-playwright-browser`.
-    pub browser: Option<String>,
-    /// Incoming `traceparent`.
-    pub traceparent: Option<String>,
-}
-
-/// Upgrades a client request to a pass-through WebSocket to the pod.
-///
-/// The implementation answers the client with the upstream's handshake result: `101` after the
-/// pod accepted (then [`ProxyHooks::on_open`] and, when the connection ends,
-/// [`ProxyHooks::on_close`] are called exactly once each), or the pod's refusal status and body.
-/// Cancelling `shutdown` closes both sides.
+/// Upgrades a client request to a pass-through WebSocket to the pod. The response carries an
+/// [`UpgradeOutcome`] extension; after [`UpgradeOutcome::Upgraded`], [`ProxyHooks::on_open`] has
+/// been called and [`ProxyHooks::on_close`] follows exactly once.
 #[async_trait]
 pub trait PlaywrightProxy: Send + Sync + 'static {
-    /// `faststeer_proxy::playwright::proxy_upgrade` with the proxy limits bound by the adapter.
+    /// Proxies one connection until either side closes or `stop` fires.
     async fn proxy_upgrade(
         &self,
         req: Request<Body>,
         target: PlaywrightTarget,
         conn: ConnInfo,
         hooks: Arc<dyn ProxyHooks>,
-        shutdown: CancellationToken,
+        stop: Stop,
     ) -> Response<Body>;
 }
 
-/// Placeholder until the proxy crate is wired: refuses every upgrade with 502.
+/// The real proxy with its limits.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct UnwiredProxy;
-
-/// Body of [`UnwiredProxy`] refusals.
-pub const UNWIRED_TEXT: &str = "FastSteer: this build has no Playwright proxy.";
+pub struct Proxy {
+    /// Connect, handshake and close timeouts.
+    pub limits: ProxyLimits,
+}
 
 #[async_trait]
-impl PlaywrightProxy for UnwiredProxy {
+impl PlaywrightProxy for Proxy {
     async fn proxy_upgrade(
         &self,
-        _req: Request<Body>,
-        _target: PlaywrightTarget,
-        _conn: ConnInfo,
-        _hooks: Arc<dyn ProxyHooks>,
-        _shutdown: CancellationToken,
+        req: Request<Body>,
+        target: PlaywrightTarget,
+        conn: ConnInfo,
+        hooks: Arc<dyn ProxyHooks>,
+        stop: Stop,
     ) -> Response<Body> {
-        Response::builder()
-            .status(StatusCode::BAD_GATEWAY)
-            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .body(Body::from(UNWIRED_TEXT))
-            .unwrap_or_default()
+        faststeer_proxy::playwright::proxy_upgrade(req, target, conn, hooks, self.limits, stop)
+            .await
+    }
+}
+
+/// The outcome a proxy reported; without the extension, `101` counts as upgraded and anything
+/// else as a refusal by the pod.
+pub fn outcome(resp: &Response<Body>) -> UpgradeOutcome {
+    match resp.extensions().get::<UpgradeOutcome>() {
+        Some(o) => *o,
+        None if resp.status() == StatusCode::SWITCHING_PROTOCOLS => UpgradeOutcome::Upgraded,
+        None => UpgradeOutcome::UpstreamRejected(resp.status().as_u16()),
+    }
+}
+
+/// The `result` label of `faststeer_playwright_requests_total` for an outcome.
+pub fn outcome_label(o: UpgradeOutcome) -> &'static str {
+    match o {
+        UpgradeOutcome::Upgraded => "proxied",
+        UpgradeOutcome::InvalidRequest => "invalid_request",
+        UpgradeOutcome::UpstreamRejected(_) => "upstream_rejected",
+        UpgradeOutcome::UpstreamFailed => "upstream_failed",
+        UpgradeOutcome::Stopped(_) => "stopped",
+        UpgradeOutcome::Internal => "internal",
     }
 }

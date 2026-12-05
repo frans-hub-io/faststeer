@@ -11,16 +11,13 @@ use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use faststeer_core::config::Config;
-use faststeer_core::ids::ReplicaId;
 use faststeer_core::metrics as m;
 use faststeer_core::model::EndReason;
-use faststeer_core::testing::FakeBackend;
 use franshub_auth::Platform;
 use franshub_http::{ApiError, SecurityHeaders, ServeOptions, TlsFiles, security_headers};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-use crate::proxy::UnwiredProxy;
 use crate::state::{AppState, Wiring};
 use crate::{info, openapi, ops, playwright};
 
@@ -69,16 +66,6 @@ pub fn router(state: AppState) -> Router {
         .layer(middleware::from_fn(franshub_observe::request_id))
 }
 
-/// Night-1 wiring: the in-memory backend and no Playwright proxy. `main` replaces it with
-/// `KubeBackend::start` and the `faststeer_proxy` adapter once those crates are merged.
-pub fn placeholder_wiring(replica: ReplicaId) -> Wiring {
-    Wiring {
-        backend: Arc::new(FakeBackend::default()),
-        proxy: Arc::new(UnwiredProxy),
-        replica,
-    }
-}
-
 /// Serves until `shutdown` completes, then drains: `/readyz` fails, no new connections are
 /// accepted, open sessions get `server.shutdownGraceSeconds` to finish, the rest end with
 /// `shutdown`.
@@ -90,6 +77,9 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send,
 ) -> anyhow::Result<()> {
     let state = AppState::new(cfg.clone(), platform, wiring);
+    state
+        .hooks
+        .follow_ends(state.backend.subscribe(), state.shutdown.clone());
     for t in &state.teams {
         metrics::gauge!(m::TEAM_LIMIT, "team" => t.name.as_str().to_string())
             .set(f64::from(t.max_sessions));

@@ -11,7 +11,7 @@ use std::time::Instant;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, Method, Response, StatusCode, header};
+use axum::http::{HeaderMap, Method, Response, header};
 use faststeer_core::audit::{AttachAuth, AuditRecord};
 use faststeer_core::error::{ErrorCode, ErrorReply};
 use faststeer_core::hooks::{ConnInfo, ConnKind, ProxyHooks};
@@ -24,10 +24,11 @@ use faststeer_core::playwright::{
     ImageMap, UaVersion, parse_user_agent, request_version_label, sanitize_client,
 };
 use faststeer_core::policy::{self, TtlRequest};
+use tokio_util::sync::CancellationToken;
 
 use crate::audit::Actor;
-use crate::hooks::{Release, SessionMeta};
-use crate::proxy::PlaywrightTarget;
+use crate::hooks::{Release, SessionMeta, close_reason};
+use crate::proxy::{self, PlaywrightTarget, Stop, UpgradeOutcome};
 use crate::refusal;
 use crate::scheduler::{Admission, EndGuard};
 use crate::state::AppState;
@@ -373,7 +374,7 @@ async fn connect(s: AppState, path_minor: Option<String>, req: Request) -> Respo
             )
             .await;
     }
-    let cancel = s.shutdown.child_token();
+    let session_ended = CancellationToken::new();
     s.hooks.register(
         spec.id.clone(),
         SessionMeta {
@@ -382,11 +383,10 @@ async fn connect(s: AppState, path_minor: Option<String>, req: Request) -> Respo
             kind: SessionKind::Playwright,
             implicit: true,
             created: started,
-            cancel: cancel.clone(),
+            cancel: session_ended.clone(),
             end_reason: None,
             opened: false,
         },
-        spec.ttl.max,
     );
     guard.mark_registered();
     let conn = ConnInfo {
@@ -404,27 +404,39 @@ async fn connect(s: AppState, path_minor: Option<String>, req: Request) -> Respo
         browser: Some(spec.browser.as_str().to_string()),
         traceparent: spec.traceparent.clone(),
     };
+    let stop = Stop {
+        shutdown: s.shutdown.clone(),
+        session_ended,
+        deadline: Some(
+            tokio::time::Instant::now() + spec.ttl.max.saturating_sub(started.elapsed()),
+        ),
+    };
     let hooks: Arc<dyn ProxyHooks> = s.hooks.clone();
     let req = Request::from_parts(parts, body);
-    let resp = s
-        .proxy
-        .proxy_upgrade(req, target, conn, hooks, cancel)
-        .await;
-    if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+    let resp = s.proxy.proxy_upgrade(req, target, conn, hooks, stop).await;
+    let outcome = proxy::outcome(&resp);
+    metrics::counter!(m::PLAYWRIGHT_REQUESTS_TOTAL, "version" => labels.version.clone(), "result" => proxy::outcome_label(outcome))
+        .increment(1);
+    if outcome == UpgradeOutcome::Upgraded {
         guard.disarm();
-        metrics::counter!(m::PLAYWRIGHT_REQUESTS_TOTAL, "version" => labels.version.clone(), "result" => "proxied")
-            .increment(1);
         tracing::info!(route = ROUTE, session_id = %spec.id, team = %spec.team, version = %labels.version, "Playwright connection proxied");
         return resp;
     }
+    let reason = match outcome {
+        UpgradeOutcome::UpstreamRejected(_) => Some(EndReason::UpstreamRejected),
+        UpgradeOutcome::InvalidRequest => Some(EndReason::ClientClosed),
+        UpgradeOutcome::Stopped(cause) => close_reason(cause),
+        UpgradeOutcome::UpstreamFailed | UpgradeOutcome::Internal | UpgradeOutcome::Upgraded => {
+            Some(EndReason::Unknown)
+        }
+    };
     if let Some(mut e) = guard.disarm()
-        && s.hooks.release(&spec.id) == Release::Released
+        && let Release::Released(recorded) = s.hooks.release(&spec.id)
+        && let Some(reason) = recorded.or(reason)
     {
-        e.reason = EndReason::UpstreamRejected;
+        e.reason = reason;
         s.hooks.end_session(e);
     }
-    metrics::counter!(m::PLAYWRIGHT_REQUESTS_TOTAL, "version" => labels.version.clone(), "result" => "upstream_rejected")
-        .increment(1);
-    tracing::info!(route = ROUTE, session_id = %spec.id, status = resp.status().as_u16(), "the browser pod refused the Playwright connection");
+    tracing::info!(route = ROUTE, session_id = %spec.id, status = resp.status().as_u16(), result = proxy::outcome_label(outcome), "Playwright connection not proxied");
     resp
 }

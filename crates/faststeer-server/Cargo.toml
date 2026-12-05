@@ -20,11 +20,14 @@ async-trait.workspace = true
 axum.workspace = true
 chrono.workspace = true
 clap.workspace = true
-faststeer-core = { workspace = true, features = ["testing"] }
+faststeer-core.workspace = true
+faststeer-k8s.workspace = true
+faststeer-proxy.workspace = true
 franshub-access.workspace = true
 franshub-auth.workspace = true
 franshub-http.workspace = true
 franshub-observe.workspace = true
+kube.workspace = true
 metrics.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -35,10 +38,11 @@ url.workspace = true
 utoipa.workspace = true
 
 [dev-dependencies]
+faststeer-core = { workspace = true, features = ["testing"] }
 futures.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["io-util", "process", "test-util"] }
 tokio-tungstenite.workspace = true
 tower = { version = "0.5.3", features = ["util"] }

@@ -48,7 +48,7 @@ pub struct Inner {
     pub replica: ReplicaId,
     /// Checked permissions.
     pub perms: Perms,
-    /// Cancelled at shutdown; parent of every session's token.
+    /// Cancelled at shutdown (the proxies' `Stop::shutdown`).
     pub shutdown: CancellationToken,
     draining: AtomicBool,
 }

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use faststeer_core::audit::{AuditRecord, NavigationVia};
 use faststeer_core::backend::SessionBackend;
@@ -12,8 +12,9 @@ use faststeer_core::config::NavigationAudit;
 use faststeer_core::hooks::{CloseCause, ConnInfo, ConnKind, ConnStats, ProxyHooks};
 use faststeer_core::ids::{SessionId, TeamName};
 use faststeer_core::metrics::{self as m, direction};
-use faststeer_core::model::{EndReason, Owner, SessionKind};
+use faststeer_core::model::{EndReason, Owner, SessionEvent, SessionKind};
 use franshub_auth::Platform;
+use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -66,8 +67,9 @@ pub struct SessionEnd {
 /// Result of [`ServerHooks::release`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Release {
-    /// Removed; the caller ends the session.
-    Released,
+    /// Removed; the caller ends the session, with this reason when the broker asked for the
+    /// end (shutdown).
+    Released(Option<EndReason>),
     /// A connection is open; its close ends the session.
     Opened,
     /// Not registered (already closed and ended).
@@ -134,19 +136,36 @@ impl ServerHooks {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Takes over a Ready session whose connection is about to be proxied, and closes it at
-    /// `max_ttl`.
-    pub fn register(&self, id: SessionId, meta: SessionMeta, max_ttl: Duration) {
-        let cancel = meta.cancel.clone();
-        self.lock().insert(id.clone(), meta);
+    /// Takes over a Ready session whose connection is about to be proxied. `meta.cancel` is the
+    /// proxy's `session_ended` signal.
+    pub fn register(&self, id: SessionId, meta: SessionMeta) {
+        self.lock().insert(id, meta);
+    }
+
+    /// Closes the connections of sessions that end elsewhere (API, reaper, pod failure) until
+    /// `stop`; their end is already recorded, so no end call follows.
+    pub fn follow_ends(
+        &self,
+        mut events: broadcast::Receiver<SessionEvent>,
+        stop: CancellationToken,
+    ) {
         let me = self.me.clone();
         tokio::spawn(async move {
-            tokio::select! {
-                _ = cancel.cancelled() => {}
-                _ = tokio::time::sleep(max_ttl) => {
-                    if let Some(h) = me.upgrade() {
-                        h.request_end(&id, EndReason::MaxTtl);
+            loop {
+                let ev = tokio::select! {
+                    _ = stop.cancelled() => return,
+                    ev = events.recv() => ev,
+                };
+                match ev {
+                    Ok(SessionEvent::Ended(r)) => {
+                        let Some(h) = me.upgrade() else { return };
+                        if let Some(m) = h.lock().get(&r.spec.id) {
+                            m.cancel.cancel();
+                        }
                     }
+                    Ok(SessionEvent::Upserted(_)) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return,
                 }
             }
         });
@@ -160,10 +179,11 @@ impl ServerHooks {
             None => Release::Missing,
             Some(m) if m.opened => Release::Opened,
             Some(_) => {
-                if let Some(m) = map.remove(id) {
+                let m = map.remove(id);
+                if let Some(m) = &m {
                     m.cancel.cancel();
                 }
-                Release::Released
+                Release::Released(m.and_then(|m| m.end_reason))
             }
         }
     }
@@ -217,9 +237,18 @@ impl ServerHooks {
 
     /// Ends a session in the background: backend call, metrics, `session.end`.
     pub fn end_session(&self, e: SessionEnd) {
+        self.end_after(None, e);
+    }
+
+    /// Records `first` (the detach of the closing connection), then ends the session, in one
+    /// task so the audit lines keep their order.
+    fn end_after(&self, first: Option<(Actor, AuditRecord)>, e: SessionEnd) {
         let backend = self.backend.clone();
         let platform = self.platform.clone();
         self.spawn(async move {
+            if let Some((actor, rec)) = first {
+                audit::record(&platform, &actor, rec).await;
+            }
             if !e.already_ended
                 && let Err(err) = backend.end(&e.id, e.reason, e.by.as_ref()).await
             {
@@ -276,7 +305,7 @@ impl ProxyHooks for ServerHooks {
             let id = c.session.clone();
             self.spawn(async move {
                 if let Err(e) = backend.attach(&id).await {
-                    tracing::warn!(session_id = %id, error = %e, "recording the attachment failed");
+                    tracing::debug!(session_id = %id, error = %e, "recording the attachment failed");
                 }
             });
         }
@@ -305,7 +334,7 @@ impl ProxyHooks for ServerHooks {
             ),
             None => AuditRecord::view_end(&c.team, &c.session, &c.principal, seconds),
         };
-        self.audit(actor, rec);
+        let mut detach = Some((actor, rec));
         let implicit = {
             let mut map = self.lock();
             match map.get(&c.session) {
@@ -320,17 +349,20 @@ impl ProxyHooks for ServerHooks {
                 meta.cancel.cancel();
                 tracing::info!(session_id = %c.session, cause = cause.as_str(), "connection closed");
                 if let Some(reason) = meta.end_reason.or_else(|| close_reason(cause)) {
-                    self.end_session(SessionEnd {
-                        id: c.session.clone(),
-                        team: meta.team,
-                        kind: meta.kind,
-                        actor: meta.actor,
-                        created: meta.created,
-                        reason,
-                        by: None,
-                        message: None,
-                        already_ended: false,
-                    });
+                    self.end_after(
+                        detach.take(),
+                        SessionEnd {
+                            id: c.session.clone(),
+                            team: meta.team,
+                            kind: meta.kind,
+                            actor: meta.actor,
+                            created: meta.created,
+                            reason,
+                            by: None,
+                            message: None,
+                            already_ended: false,
+                        },
+                    );
                 }
             }
             None if c.kind.is_control() => {
@@ -343,6 +375,9 @@ impl ProxyHooks for ServerHooks {
                 });
             }
             None => {}
+        }
+        if let Some((actor, rec)) = detach {
+            self.audit(actor, rec);
         }
     }
 

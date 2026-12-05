@@ -64,7 +64,7 @@ impl Drop for EndGuard {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
-        if !self.registered || self.hooks.release(&e.id) == Release::Released {
+        if !self.registered || matches!(self.hooks.release(&e.id), Release::Released(_)) {
             self.hooks.end_session(e);
         }
     }

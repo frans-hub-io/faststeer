@@ -9,7 +9,13 @@ use faststeer_core::config::{LogFormat, ReplicaEnv};
 use faststeer_core::metrics as m;
 use franshub_observe::{LONG_DURATION_BUCKETS, TelemetryConfig};
 
+use anyhow::Context;
+use faststeer_k8s::KubeBackend;
+use tokio_util::sync::CancellationToken;
+
 use crate::audit::{AuditOut, LineAudit};
+use crate::proxy::Proxy;
+use crate::state::Wiring;
 use crate::{app, openapi, setup};
 
 /// Kubernetes-native browser session broker for Playwright tests and AI agents.
@@ -35,6 +41,9 @@ pub enum Command {
         out: Option<PathBuf>,
     },
 }
+
+/// Longest wait for the first sync of the session cache at start.
+pub const CACHE_SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Exit code of an invalid configuration or a failed start.
 pub const EXIT_INVALID: u8 = 1;
@@ -171,10 +180,25 @@ async fn run(loaded: setup::Loaded, replica: ReplicaEnv) -> anyhow::Result<()> {
     for n in &built.notes {
         tracing::warn!("{n}");
     }
-    tracing::warn!(
-        "this build has no Kubernetes backend and no Playwright proxy yet: sessions are simulated in memory and connections are refused"
-    );
-    let wiring = app::placeholder_wiring(replica.replica);
+    let stop = CancellationToken::new();
+    let client = kube::Client::try_default()
+        .await
+        .context("connecting to the Kubernetes API (in-cluster service account or kubeconfig)")?;
+    let backend =
+        KubeBackend::start(client, cfg.clone(), replica.replica.clone(), stop.clone()).await?;
+    if !backend.wait_synced(CACHE_SYNC_TIMEOUT).await {
+        stop.cancel();
+        anyhow::bail!(
+            "the session cache did not sync within {} seconds: check that namespace {} exists and that the broker's Role allows get, list and watch on pods and leases there",
+            CACHE_SYNC_TIMEOUT.as_secs(),
+            backend.namespace()
+        );
+    }
+    let wiring = Wiring {
+        backend,
+        proxy: Arc::new(Proxy::default()),
+        replica: replica.replica,
+    };
     let metrics = franshub_observe::metrics_router(telemetry.prometheus.clone());
     let result = app::serve(
         cfg,
@@ -184,6 +208,7 @@ async fn run(loaded: setup::Loaded, replica: ReplicaEnv) -> anyhow::Result<()> {
         franshub_http::shutdown_signal(),
     )
     .await;
+    stop.cancel();
     telemetry.shutdown();
     result
 }
