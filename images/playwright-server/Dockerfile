@@ -28,5 +28,6 @@ LABEL org.opencontainers.image.title="FastSteer Playwright server" \
       org.opencontainers.image.revision="${REVISION}"
 COPY --from=deps --chown=1001:1001 /opt/faststeer/node_modules /opt/faststeer/node_modules
 COPY --chown=1001:1001 --chmod=0755 make-browsers-path.sh /opt/faststeer/bin/make-browsers-path.sh
+COPY --chown=1001:1001 --chmod=0644 run-server.cjs /opt/faststeer/bin/run-server.cjs
 USER 65534:65534
 CMD ["/bin/cp", "-a", "/opt/faststeer/.", "/faststeer/"]

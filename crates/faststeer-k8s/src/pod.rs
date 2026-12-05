@@ -102,7 +102,7 @@ pub fn build_session_pod(
                 image_pull_policy: Some("IfNotPresent".into()),
                 command: Some(strings(&[
                     "node",
-                    "/faststeer/node_modules/playwright-core/cli.js",
+                    "/faststeer/bin/run-server.cjs",
                     "run-server",
                     "--port",
                     &port,
@@ -345,7 +345,7 @@ mod tests {
                         "name": "browser",
                         "image": "mcr.microsoft.com/playwright:v1.65.1-noble",
                         "imagePullPolicy": "IfNotPresent",
-                        "command": ["node", "/faststeer/node_modules/playwright-core/cli.js", "run-server",
+                        "command": ["node", "/faststeer/bin/run-server.cjs", "run-server",
                                     "--port", "3000", "--host", "0.0.0.0", "--path", "/", "--max-clients", "1"],
                         "env": [{"name": "HOME", "value": "/tmp"}],
                         "ports": [{"name": "playwright", "containerPort": 3000, "protocol": "TCP"}],
