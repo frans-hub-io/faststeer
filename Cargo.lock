@@ -660,7 +660,21 @@ dependencies = [
 name = "faststeer-proxy"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "bytes",
+ "data-encoding",
  "faststeer-core",
+ "futures",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tracing",
+ "tungstenite",
+ "url",
 ]
 
 [[package]]
