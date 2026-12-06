@@ -1,0 +1,93 @@
+suite: Playwright live view
+templates:
+  - templates/configmap.yaml
+  - templates/admissionpolicy.yaml
+  - templates/networkpolicy.yaml
+release:
+  name: fs
+  namespace: qa
+capabilities:
+  apiVersions:
+    - admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy
+    - admissionregistration.k8s.io/v1/ValidatingAdmissionPolicyBinding
+values:
+  - ../ci/separate-namespace-values.yaml
+tests:
+  - it: turns the Playwright live view on by default
+    template: templates/configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "playwright:\\n  allowExposeNetwork: false\\n  liveView: true"
+
+  - it: can be switched off
+    template: templates/configmap.yaml
+    set:
+      config.playwright.liveView: false
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "liveView: false"
+
+  - it: rejects a non-boolean value
+    template: templates/configmap.yaml
+    set:
+      config.playwright.liveView: "yes"
+    asserts:
+      - failedTemplate: {}
+
+  - it: admits the browsers-path init container, which runs the Playwright image itself
+    template: templates/admissionpolicy.yaml
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: spec.variables[0].expression
+          pattern: 'mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579'
+      - matchRegex:
+          path: spec.validations[8].expression
+          pattern: "^!has\\(object.spec.initContainers\\) \\|\\| object.spec.initContainers.all\\(c, has\\(c.securityContext\\)"
+      - matchRegex:
+          path: spec.validations[8].expression
+          pattern: "c.image in variables.allowedImages"
+      - notMatchRegex:
+          path: spec.validations[8].expression
+          pattern: "size\\(object.spec.initContainers\\)"
+
+  - it: admits the shared emptyDir volume and no other volume type
+    template: templates/admissionpolicy.yaml
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.validations[5].expression
+          value: "!has(object.spec.volumes) || object.spec.volumes.all(v, has(v.emptyDir))"
+
+  - it: keeps plain env values allowed and Secret or ConfigMap references denied
+    template: templates/admissionpolicy.yaml
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: spec.validations[8].expression
+          pattern: "!has\\(c.envFrom\\) && \\(!has\\(c.env\\) \\|\\| c.env.all\\(e, !has\\(e.valueFrom\\) \\|\\| !\\(has\\(e.valueFrom.secretKeyRef\\) \\|\\| has\\(e.valueFrom.configMapKeyRef\\)\\)\\)\\)"
+
+  - it: opens only the Playwright port and the forwarded DevTools port 6665 to broker pods, never Chrome's 6000
+    template: templates/networkpolicy.yaml
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.ingress[0].ports
+          value:
+            - port: 3000
+              protocol: TCP
+            - port: 6665
+              protocol: TCP
+      - lengthEqual:
+          path: spec.ingress
+          count: 1
+      - lengthEqual:
+          path: spec.ingress[0].from
+          count: 1
+      - notContains:
+          path: spec.ingress[0].ports
+          content:
+            port: 6000
+            protocol: TCP

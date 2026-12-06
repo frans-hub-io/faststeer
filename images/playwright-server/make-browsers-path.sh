@@ -3,7 +3,7 @@ set -eu
 
 src=${1:?usage: make-browsers-path.sh <browsers-dir> <target-dir>}
 dst=${2:?usage: make-browsers-path.sh <browsers-dir> <target-dir>}
-port=${FASTSTEER_CDP_PORT:-6000}
+port=6000
 
 if [ ! -d "$src" ]; then
   echo "make-browsers-path: $src is not a directory" >&2
@@ -15,7 +15,7 @@ mkdir -p "$dst"
 write_wrapper() {
   real=$1
   target=$2
-  printf '#!/bin/sh\nexec "%s" "$@" --remote-debugging-port=%s --remote-debugging-address=0.0.0.0\n' "$real" "$port" > "$target"
+  printf '#!/bin/sh\nexec "%s" "$@" --remote-debugging-port=%s\n' "$real" "$port" > "$target"
   chmod 0755 "$target"
 }
 
@@ -30,7 +30,7 @@ mirror_chromium() {
     f=${f#./}
     base=$(basename "$f")
     case "$base" in
-      chrome | chrome-headless-shell)
+      chrome | chrome-headless-shell | headless_shell)
         write_wrapper "$dir/$f" "$dst/$name/$f"
         ;;
       *)

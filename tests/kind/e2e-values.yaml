@@ -36,7 +36,7 @@ config:
   sessions:
     startupTimeoutSeconds: 120
   playwright:
-    liveView: false
+    liveView: true
     versions:
       - minor: "1.65"
         image: mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579
@@ -44,6 +44,8 @@ config:
         browsers: [chromium, firefox, webkit]
         channels: [chromium, chromium-headless-shell]
         runAsUser: 1001
+  defaults:
+    fastproofProject: e2e
   egress:
     verify: required
   platform:
@@ -70,3 +72,6 @@ teams:
 
 tokens:
   existingSecret: faststeer-e2e-tokens
+
+fastproof:
+  existingSecret: faststeer-e2e-fastproof

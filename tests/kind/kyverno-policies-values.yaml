@@ -1,0 +1,10 @@
+podSecurityStandard: restricted
+validationFailureAction: Enforce
+failurePolicy: Fail
+vpolExclude:
+  excludeNamespaces:
+    - kube-system
+    - kube-public
+    - kube-node-lease
+    - kyverno
+    - local-path-storage

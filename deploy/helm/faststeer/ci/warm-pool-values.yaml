@@ -1,0 +1,20 @@
+config:
+  server:
+    publicUrl: https://faststeer.example.com
+    allowedHosts:
+      - faststeer.example.com
+  defaults:
+    warmPool:
+      playwright-1.65: 1
+  platform:
+    store: kube
+
+teams:
+  - name: web
+    maxSessions: 5
+    egress:
+      internet: true
+      allow: []
+
+tokens:
+  existingSecret: faststeer-tokens

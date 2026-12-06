@@ -3,8 +3,14 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { chromium } from 'playwright-core';
-import { chromium as chromiumOld } from 'playwright-core-1.64';
+import WebSocket from 'ws';
+import { ANIMATION, Screencast } from '../common/screencast.mjs';
+
+const CLIENTS = {
+  '1.63': 'playwright-core-1.63',
+  '1.64': 'playwright-core-1.64',
+  '1.65': 'playwright-core',
+};
 
 const baseUrl = new URL(process.env.FASTSTEER_URL ?? 'http://127.0.0.1:18080');
 const token = process.env.FASTSTEER_TOKEN ?? '';
@@ -13,6 +19,19 @@ const namespace = process.env.FASTSTEER_SESSIONS_NAMESPACE ?? 'faststeer';
 const kubectl = process.env.KUBECTL ?? 'kubectl';
 const goneSeconds = Number(process.env.FASTSTEER_POD_GONE_SECONDS ?? '5');
 const expectMinor = process.env.FASTSTEER_EXPECT_MINOR ?? '1.65';
+const browsers = (process.env.FASTSTEER_BROWSERS ?? 'chromium').split(/[ ,]+/).filter(Boolean);
+const expectLiveView = process.env.FASTSTEER_EXPECT_LIVE_VIEW === '1';
+const otherMinor = expectMinor === '1.64' ? '1.65' : '1.64';
+if (!CLIENTS[expectMinor]) {
+  console.log(`not ok - no Playwright client for ${expectMinor}; known: ${Object.keys(CLIENTS).join(', ')}`);
+  process.exit(1);
+}
+const client = await import(CLIENTS[expectMinor]);
+const other = await import(CLIENTS[otherMinor]);
+const clientVersion = (await import(`${CLIENTS[expectMinor]}/package.json`, { with: { type: 'json' } })).default.version;
+const otherVersion = (await import(`${CLIENTS[otherMinor]}/package.json`, { with: { type: 'json' } })).default.version;
+const { chromium } = client;
+const chromiumOld = other.chromium;
 const outDir = process.env.FASTSTEER_OUT_DIR ?? '';
 const wsUrl = `${baseUrl.protocol === 'https:' ? 'wss' : 'ws'}://${baseUrl.host}/playwright`;
 
@@ -114,6 +133,21 @@ function checkHardenedSpec(pod) {
   assert(labels['faststeer.franshub.io/team'] === team, 'team label mismatch');
 }
 
+function checkLiveViewSpec(pod) {
+  const spec = pod.spec;
+  const wrapper = (spec.initContainers ?? []).find((c) => [...(c.command ?? []), ...(c.args ?? [])].some((a) => a.includes('make-browsers-path.sh')));
+  assert(wrapper, 'no init container runs make-browsers-path.sh');
+  const browserContainer = spec.containers.find((c) => c.name === 'browser') ?? spec.containers[0];
+  const envOf = (n) => (browserContainer.env ?? []).find((e) => e.name === n)?.value;
+  const browsersPath = envOf('PLAYWRIGHT_BROWSERS_PATH');
+  assert(browsersPath, 'PLAYWRIGHT_BROWSERS_PATH is not set');
+  const args = [...(wrapper.command ?? []), ...(wrapper.args ?? [])];
+  assert(args.includes(browsersPath), `the wrapper writes elsewhere than ${browsersPath}: ${args.join(' ')}`);
+  assert(envOf('FASTSTEER_DEVTOOLS_FORWARD') === '1', 'FASTSTEER_DEVTOOLS_FORWARD is not 1');
+  const ports = (browserContainer.ports ?? []).map((p) => p.containerPort);
+  assert(ports.includes(6665) && !ports.includes(6000), `ports ${ports.join(', ')}`);
+}
+
 async function waitGone(startedAt) {
   const deadline = startedAt + goneSeconds * 1000;
   for (;;) {
@@ -131,14 +165,14 @@ console.log(`# broker ${baseUrl.origin}, namespace ${namespace}`);
 
 await step('no token: 401 and no pod', async () => {
   const before = sessionPods().length;
-  const res = await rawUpgrade({ 'User-Agent': 'Playwright/1.65.1 (x64; linux) node/22' });
+  const res = await rawUpgrade({ 'User-Agent': `Playwright/${clientVersion} (x64; linux) node/22` });
   assert(res.status === 401, `status ${res.status}, body ${JSON.stringify(res.body.slice(0, 120))}`);
   await sleep(1000);
   assert(sessionPods().length === before, 'a pod was created');
   assert(slotLeases().length === 0, 'a slot lease was created');
 });
 
-await step('no token with the 1.65 client: connect fails with 401', async () => {
+await step(`no token with the ${clientVersion} client: connect fails with 401`, async () => {
   let failed = false;
   try {
     const browser = await chromium.connect(wsUrl, { timeout: 30000 });
@@ -151,11 +185,11 @@ await step('no token with the 1.65 client: connect fails with 401', async () => 
   assert(sessionPods().length === 0, 'a pod was created');
 });
 
-await step(`1.64.1 client: raw upgrade gets 428 listing ${expectMinor}`, async () => {
+await step(`${otherVersion} client: raw upgrade gets 428 listing ${expectMinor}`, async () => {
   const res = await rawUpgrade({
     Authorization: `Bearer ${token}`,
     'X-FastSteer-Team': team,
-    'User-Agent': 'Playwright/1.64.1 (x64; linux) node/22',
+    'User-Agent': `Playwright/${otherVersion} (x64; linux) node/22`,
   });
   assert(res.status === 428, `status ${res.status}, body ${JSON.stringify(res.body.slice(0, 200))}`);
   assert(res.body.includes(expectMinor), `body does not list ${expectMinor}: ${JSON.stringify(res.body.slice(0, 200))}`);
@@ -163,7 +197,7 @@ await step(`1.64.1 client: raw upgrade gets 428 listing ${expectMinor}`, async (
   assert(sessionPods().length === 0, 'a pod was created');
 });
 
-await step('1.64.1 client: connect is refused with 428', async () => {
+await step(`${otherVersion} client: connect is refused with 428`, async () => {
   let failed = false;
   try {
     const browser = await chromiumOld.connect(wsUrl, {
@@ -175,12 +209,12 @@ await step('1.64.1 client: connect is refused with 428', async () => {
     failed = true;
     assert(/428/.test(String(err.message)), `error does not mention 428: ${err.message.split('\n')[0]}`);
   }
-  assert(failed, 'the 1.64.1 client connected');
+  assert(failed, `the ${otherVersion} client connected`);
   assert(sessionPods().length === 0, 'a pod was created');
 });
 
 let browser;
-const connected = await step('1.65.1 client connects with a bearer token', async () => {
+const connected = await step(`${clientVersion} client connects with a bearer token`, async () => {
   browser = await chromium.connect(wsUrl, {
     headers: {
       Authorization: `Bearer ${token}`,
@@ -215,11 +249,68 @@ if (connected) {
     assert(slotLeases().length === 1, `${slotLeases().length} slot leases`);
   });
 
+  if (expectLiveView) {
+    await step('the session pod carries the live-view wiring', async () => {
+      checkLiveViewSpec(sessionPods()[0]);
+    });
+
+    await step('the live view socket delivers a JPEG frame of the Playwright page', async () => {
+      const page = await browser.newPage();
+      await page.setContent('<!doctype html><title>live</title><body></body>');
+      await page.evaluate(ANIMATION);
+      const id = sessionPods()[0].metadata.labels['faststeer.franshub.io/session-id'];
+      const view = await Screencast.connect(WebSocket, baseUrl.origin, id, { Authorization: `Bearer ${token}` });
+      try {
+        const frame = await view.firstFrame();
+        if (outDir) {
+          mkdirSync(outDir, { recursive: true });
+          writeFileSync(path.join(outDir, 'live-view.jpg'), frame.jpeg);
+        }
+      } finally {
+        view.close();
+      }
+      assert((await page.title()) === 'live', 'the page stopped answering after the live view');
+      const png = await page.screenshot();
+      assert(png.length > 1000, 'no screenshot after the live view');
+      await page.close();
+    });
+  }
+
   const closedAt = Date.now();
   await browser.close();
   await step(`pod and slot lease are gone within ${goneSeconds}s of close`, async () => {
     const took = await waitGone(closedAt);
     console.log(`# gone after ${took} ms`);
+  });
+}
+
+for (const name of browsers.filter((b) => b !== 'chromium')) {
+  const type = client[name];
+  let other;
+  const ok = await step(`${clientVersion} ${name} client connects`, async () => {
+    other = await type.connect(wsUrl, {
+      headers: { Authorization: `Bearer ${token}`, 'X-FastSteer-Team': team, 'X-FastSteer-Ref': `slice-${name}-${Date.now()}` },
+      timeout: 120000,
+    });
+  });
+  if (!ok) continue;
+  await step(`${name}: page renders and a screenshot is a PNG`, async () => {
+    const page = await other.newPage({ viewport: { width: 640, height: 360 } });
+    await page.setContent(`<!doctype html><title>${name}</title><h1>FastSteer ${name}</h1>`);
+    assert((await page.title()) === name, 'unexpected page title');
+    const png = await page.screenshot();
+    assert(png.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47])), 'not a PNG');
+    if (outDir) writeFileSync(path.join(outDir, `slice-${name}.png`), png);
+  });
+  await step(`${name}: the session pod is labelled with the browser`, async () => {
+    const pods = sessionPods();
+    assert(pods.length === 1, `${pods.length} session pods`);
+    assert(pods[0].metadata.labels['faststeer.franshub.io/browser'] === name, `browser label ${pods[0].metadata.labels['faststeer.franshub.io/browser']}`);
+  });
+  const closedAt = Date.now();
+  await other.close();
+  await step(`${name}: pod and slot lease are gone within ${goneSeconds}s of close`, async () => {
+    await waitGone(closedAt);
   });
 }
 

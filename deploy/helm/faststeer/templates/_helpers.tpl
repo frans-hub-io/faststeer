@@ -132,6 +132,17 @@ app.kubernetes.io/component: broker
 {{- if and .Values.tokens.static .Values.tokens.existingSecret -}}
 {{- fail "tokens.static and tokens.existingSecret are mutually exclusive" -}}
 {{- end -}}
+{{- range .Values.teams -}}
+{{- if hasKey . "warmPool" -}}
+{{- fail (printf "teams[%s].warmPool is not allowed: warm pods carry no team; set config.defaults.warmPool" .name) -}}
+{{- end -}}
+{{- end -}}
+{{- if and .Values.config.sessions (hasKey .Values.config.sessions "sealKeyFile") -}}
+{{- fail "config.sessions.sealKeyFile is set by the chart from sessionSeal; use sessionSeal.existingSecret and sessionSeal.key" -}}
+{{- end -}}
+{{- if and .Values.fastproof.url (not .Values.fastproof.existingSecret) -}}
+{{- fail "fastproof.url needs fastproof.existingSecret with the FastProof API token" -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "faststeer.storeIsKube" -}}

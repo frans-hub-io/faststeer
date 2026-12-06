@@ -1,5 +1,8 @@
 import { chromium } from 'playwright-core';
-import { assert, createCdpSession, endSession, env, finish, firstLine, report, step, wsBase, api } from '../../common/lib.mjs';
+import {
+  api, applyYaml, assert, brokerPositionManifest, cleanupFixtures, controlManifest, createCdpSession, endSession, env, finish,
+  firstLine, kube, kubeTry, report, sessionPods, skip, sleep, step, wsBase,
+} from '../../common/lib.mjs';
 import { Cdp } from '../cdp.mjs';
 
 const probe = `(async () => {
@@ -84,7 +87,105 @@ if (browser) {
     const outs = await probeAll(async (p) => JSON.parse(await page.evaluate(p.replace('BROWSER_ID', JSON.stringify('x')))));
     for (const out of outs) assert(out.fetch === 'blocked' && out.ws !== 'open', `port ${out.port}: fetch ${out.fetch}, socket ${out.ws}`);
   });
-  await browser.close();
 }
+
+const playwrightHeaders = { Authorization: `Bearer ${env.token}`, 'X-FastSteer-Team': env.team };
+
+function playwrightPodNames() {
+  return new Set(sessionPods('faststeer.franshub.io/kind=playwright').map((p) => p.metadata.name));
+}
+
+async function waitRunning(namespace, name, seconds = 120) {
+  const until = Date.now() + seconds * 1000;
+  while (Date.now() < until) {
+    const phase = kubeTry(['get', 'pod', name, '-n', namespace, '-o', 'jsonpath={.status.phase}']).out.trim();
+    if (phase === 'Running') return;
+    await sleep(1000);
+  }
+  throw new Error(`${namespace}/${name} is not running after ${seconds}s`);
+}
+
+function fetchFrom(namespace, pod, container, url) {
+  const args = ['exec', '-n', namespace, pod];
+  if (container) args.push('-c', container);
+  args.push('--', '/bin/busybox', 'timeout', '8', '/bin/busybox', 'wget', '-q', '-T', '5', '-O', '-', url);
+  return kubeTry(args);
+}
+
+const connectScript = `const net=require('net');const s=net.connect({host:process.argv[1],port:Number(process.argv[2]),timeout:5000});
+s.on('connect',()=>{console.log('CONNECTED');process.exit(0)});
+s.on('error',(e)=>{console.log('ERR '+e.code);process.exit(1)});
+s.on('timeout',()=>{console.log('TIMEOUT');process.exit(1)});`;
+
+if (!browser) {
+  report(false, 'FS-N13 Playwright DevTools ports from other pods', 'no Playwright session');
+} else if (!env.liveView) {
+  skip('FS-N13 Playwright DevTools ports from other pods', 'the Playwright live view is off in this install');
+} else if (!env.egressEnforced) {
+  skip('FS-N13 Playwright DevTools ports from other pods', 'the CNI of this cluster does not enforce NetworkPolicy');
+} else {
+  const victimPod = sessionPods('faststeer.franshub.io/kind=playwright')[0];
+  const victimIp = victimPod.status.podIP;
+  const before = playwrightPodNames();
+  let peer;
+  try {
+    peer = await chromium.connect(`${wsBase}/playwright`, { headers: playwrightHeaders, timeout: 120000 });
+  } catch (err) {
+    report(false, 'FS-N13 a second Playwright session opens', firstLine(err));
+  }
+  const peerName = [...playwrightPodNames()].find((n) => !before.has(n));
+  applyYaml(controlManifest('fs-n13-control'));
+  applyYaml(brokerPositionManifest('fs-n13-broker-position'));
+  kube(['wait', '--for=condition=Ready', 'pod/fs-n13-control', '-n', env.sessionsNamespace, '--timeout=120s']);
+  await waitRunning(env.namespace, 'fs-n13-broker-position');
+
+  await step('FS-N13 the live-view Playwright pod declares the forwarded DevTools port 6665 and not 6000', async () => {
+    const browserContainer = victimPod.spec.containers.find((c) => c.name === 'browser');
+    const ports = (browserContainer.ports ?? []).map((p) => p.containerPort);
+    assert(ports.includes(6665), `ports ${ports.join(', ')}`);
+    assert(!ports.includes(6000), `ports ${ports.join(', ')}`);
+    const browsersPath = (browserContainer.env ?? []).find((e) => e.name === 'PLAYWRIGHT_BROWSERS_PATH');
+    assert(browsersPath?.value, 'PLAYWRIGHT_BROWSERS_PATH is not set');
+  });
+
+  await step('FS-N13 a pod in the broker position reaches the forwarded DevTools port 6665 of a Playwright pod', async () => {
+    const res = fetchFrom(env.namespace, 'fs-n13-broker-position', 'c', `http://${victimIp}:6665/json/version`);
+    assert(/"Browser"/.test(res.out), `no DevTools answer: ${res.out.trim().slice(0, 160)}`);
+  });
+
+  await step('FS-N13 Chrome DevTools port 6000 of a Playwright pod is closed even to the broker position', async () => {
+    const res = fetchFrom(env.namespace, 'fs-n13-broker-position', 'c', `http://${victimIp}:6000/json/version`);
+    assert(!/"Browser"/.test(res.out), `6000 answered: ${res.out.trim().slice(0, 160)}`);
+  });
+
+  for (const port of [6665, 6000]) {
+    await step(`FS-N13 a pod in the sessions namespace that is not the broker cannot reach port ${port} of a Playwright pod`, async () => {
+      const res = fetchFrom(env.sessionsNamespace, 'fs-n13-control', 'c', `http://${victimIp}:${port}/json/version`);
+      assert(!/"Browser"/.test(res.out), `${port} answered: ${res.out.trim().slice(0, 160)}`);
+    });
+    await step(`FS-N13 a peer Playwright session pod cannot connect to port ${port} of another Playwright pod`, async () => {
+      assert(peerName, 'no peer Playwright pod');
+      const res = kubeTry(['exec', '-n', env.sessionsNamespace, peerName, '-c', 'browser', '--', 'node', '-e', connectScript, victimIp, String(port)]);
+      assert(!res.out.includes('CONNECTED'), `connection result: ${res.out.trim()}`);
+    });
+  }
+
+  await step('FS-N13 page JavaScript of a peer session cannot reach the DevTools ports of a Playwright pod', async () => {
+    assert(peer, 'no peer Playwright session');
+    const page = await peer.newPage();
+    await page.goto(env.publicUrl, { timeout: 30000 });
+    const outs = [];
+    for (const port of ['6665', '6000']) {
+      outs.push({ port, ...JSON.parse(await page.evaluate(probe.replaceAll('127.0.0.1', victimIp).replaceAll('PORT', port).replace('BROWSER_ID', JSON.stringify('x')))) });
+    }
+    for (const out of outs) assert(out.fetch === 'blocked' && out.ws !== 'open', `port ${out.port}: fetch ${out.fetch}, socket ${out.ws}`);
+  });
+
+  if (peer) await peer.close();
+  kube(['delete', 'pod', 'fs-n13-broker-position', '-n', env.namespace, '--wait=false']);
+  cleanupFixtures();
+}
+
+if (browser) await browser.close();
 
 finish();

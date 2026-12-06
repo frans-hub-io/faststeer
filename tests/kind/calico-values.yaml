@@ -1,0 +1,19 @@
+installation:
+  enabled: true
+  kubernetesProvider: ""
+  controlPlaneReplicas: 1
+  kubeletVolumePluginPath: "None"
+  calicoNetwork:
+    bgp: Disabled
+    ipPools:
+      - cidr: 10.244.0.0/16
+        encapsulation: VXLAN
+        natOutgoing: Enabled
+        nodeSelector: all()
+        blockSize: 26
+apiServer:
+  enabled: false
+goldmane:
+  enabled: false
+whisker:
+  enabled: false

@@ -1,5 +1,43 @@
+ARG NODE_IMAGE=docker.io/library/node:24.22.3-trixie-slim@sha256:af02d57b57719b9657a45199a79264a9437940cd55b3c7b3fc99615654f124a0
 ARG RUST_IMAGE=docker.io/library/rust:1.99.1-slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7
 ARG RUNTIME_IMAGE=gcr.io/distroless/static-debian13:nonroot@sha256:25ac8f0c3b2334a9eb05452266bd4697864a8c8ef0ef71e5e6480d7f92868329
+
+FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS ui
+ARG PLATFORM_REPO=https://github.com/frans-hub-io/franshub-platform
+ENV CI=true \
+    npm_config_audit=false \
+    npm_config_fund=false \
+    npm_config_update_notifier=false
+WORKDIR /src/faststeer
+COPY Cargo.toml ./
+COPY Cargo.toml ui* ./ui/
+RUN set -eu; \
+    rm ui/Cargo.toml; \
+    mkdir -p ui/dist; \
+    if [ ! -f ui/package.json ]; then \
+      echo "no ui/ in the build context: the broker embeds an empty UI"; \
+      exit 0; \
+    fi; \
+    rev=$(sed -n 's/^franshub-[a-z-]* = { git = "https:\/\/github.com\/frans-hub-io\/franshub-platform", rev = "\([0-9a-f]\{40\}\)".*/\1/p' Cargo.toml | sort -u); \
+    if [ "$(printf '%s\n' "$rev" | wc -l)" != "1" ] || [ -z "$rev" ]; then \
+      echo "Cargo.toml must pin every franshub-* crate to one platform rev, found: $rev" >&2; \
+      exit 1; \
+    fi; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends git ca-certificates; \
+    rm -rf /var/lib/apt/lists/*; \
+    git init -q /src/franshub-platform; \
+    git -C /src/franshub-platform fetch -q --depth 1 "$PLATFORM_REPO" "$rev"; \
+    git -C /src/franshub-platform checkout -q FETCH_HEAD; \
+    test "$(git -C /src/franshub-platform rev-parse HEAD)" = "$rev"; \
+    cd /src/franshub-platform/packages/ui-shell; \
+    npm ci; \
+    npm run build; \
+    cd /src/faststeer/ui; \
+    rm -rf dist node_modules; \
+    npm ci; \
+    npm run build; \
+    test -f dist/index.html
 
 FROM ${RUST_IMAGE} AS build
 ARG TARGETARCH
@@ -17,7 +55,7 @@ RUN case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN mkdir -p ui/dist
+COPY --from=ui /src/faststeer/ui/dist ./ui/dist
 ENV CARGO_INCREMENTAL=0 \
     CARGO_PROFILE_RELEASE_DEBUG=0 \
     CARGO_TERM_COLOR=never

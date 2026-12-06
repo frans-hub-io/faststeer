@@ -1,0 +1,41 @@
+config:
+  server:
+    publicUrl: https://faststeer.example.com
+    allowedHosts:
+      - faststeer.example.com
+  playwright:
+    liveView: true
+  defaults:
+    warmPool:
+      playwright-1.65: 2
+      cdp-chromium: 1
+    fastproofProject: browsers
+  egress:
+    probeControl:
+      - 169.254.20.10:53
+  fastproof:
+    egressAllow:
+      - cidr: 198.51.100.10/32
+        ports: [443]
+  platform:
+    store: kube
+
+teams:
+  - name: web
+    maxSessions: 5
+    fastproofProject: web-e2e
+    egress:
+      internet: true
+      allow: []
+
+tokens:
+  existingSecret: faststeer-tokens
+
+fastproof:
+  url: https://fastproof.example.com
+  existingSecret: faststeer-fastproof
+
+metrics:
+  dashboard:
+    configMap: true
+    namespace: monitoring

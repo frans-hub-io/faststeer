@@ -154,6 +154,7 @@ config:
     trustedProxies: []
     logFormat: json
   playwright:
+    liveView: true
     allowExposeNetwork: false
     versions:
       - minor: "1.65"
@@ -165,6 +166,8 @@ config:
   cdp:
     image: docker.io/chromedp/headless-shell:159.0.8154.59@sha256:61b560cea3966a0a935563cc1c4a17b92541bde7b75901301aef75576644d496
     runAsUser: 65534
+  defaults:
+    warmPool: {}
   egress:
     verify: required
   platform:
@@ -200,6 +203,14 @@ postgres:
 
 otel:
   endpoint: ""
+
+metrics:
+  dashboard:
+    configMap: false
+    namespace: ""
+    labels:
+      grafana_dashboard: "1"
+    annotations: {}
 
 fastproof:
   url: ""

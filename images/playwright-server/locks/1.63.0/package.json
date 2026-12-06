@@ -1,0 +1,8 @@
+{
+  "name": "faststeer-playwright-server",
+  "version": "1.63.0",
+  "private": true,
+  "dependencies": {
+    "playwright-core": "1.63.0"
+  }
+}

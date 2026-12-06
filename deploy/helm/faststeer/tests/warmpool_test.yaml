@@ -1,0 +1,102 @@
+suite: warm pool
+templates:
+  - templates/validate.yaml
+  - templates/configmap.yaml
+  - templates/admissionpolicy.yaml
+  - templates/rbac.yaml
+release:
+  name: fs
+  namespace: qa
+capabilities:
+  apiVersions:
+    - admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy
+    - admissionregistration.k8s.io/v1/ValidatingAdmissionPolicyBinding
+values:
+  - ../ci/separate-namespace-values.yaml
+tests:
+  - it: has no warm pods by default
+    template: templates/configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "defaults:\\n  warmPool: \\{\\}"
+
+  - it: renders warm pool sizes per image key into the defaults
+    template: templates/configmap.yaml
+    set:
+      config.defaults.warmPool:
+        playwright-1.65: 2
+        cdp-chromium: 1
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "warmPool:\\n    cdp-chromium: 1\\n    playwright-1.65: 2"
+
+  - it: rejects more than 50 warm pods per image
+    template: templates/validate.yaml
+    set:
+      config.defaults.warmPool:
+        cdp-chromium: 51
+    asserts:
+      - failedTemplate: {}
+
+  - it: rejects a warm pool in a team
+    template: templates/validate.yaml
+    set:
+      teams:
+        - name: web
+          warmPool:
+            cdp-chromium: 1
+    asserts:
+      - failedTemplate:
+          errorPattern: "teams\\[web\\].warmPool is not allowed"
+
+  - it: admits a warm pod on CREATE only, without a team or session id
+    template: templates/admissionpolicy.yaml
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: spec.validations[1].expression
+          pattern: "\\(request.operation == 'CREATE' && 'faststeer.franshub.io/warm' in object.metadata.labels && object.metadata.labels\\['faststeer.franshub.io/warm'\\] == 'true' && !\\('faststeer.franshub.io/team' in object.metadata.labels\\) && !\\('faststeer.franshub.io/session-id' in object.metadata.labels\\)\\)"
+      - equal:
+          path: spec.validations[0].message
+          value: session pods are named fs-<id> or fs-warm-<hash>-<n>
+
+  - it: admits the claim UPDATE through the team and session-id clause
+    template: templates/admissionpolicy.yaml
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: spec.validations[1].expression
+          pattern: "\\('faststeer.franshub.io/team' in object.metadata.labels && 'faststeer.franshub.io/session-id' in object.metadata.labels\\) \\|\\| \\(request.operation == 'CREATE'"
+      - equal:
+          path: spec.matchConstraints.resourceRules[0].operations
+          value: [CREATE, UPDATE]
+      - matchRegex:
+          path: spec.validations[4].expression
+          pattern: "request.operation != 'CREATE' \\|\\| !has\\(object.spec.nodeName\\)"
+
+  - it: refuses a warm pod that carries a team label
+    template: templates/admissionpolicy.yaml
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: spec.validations[1].expression
+          pattern: "'faststeer.franshub.io/warm'\\] == 'true' && !\\('faststeer.franshub.io/team' in object.metadata.labels\\)"
+      - notMatchRegex:
+          path: spec.validations[1].expression
+          pattern: "\\|\\| \\('faststeer.franshub.io/warm' in object.metadata.labels\\)"
+
+  - it: lets the broker claim warm pods with a resourceVersion-guarded patch and never replace them
+    template: templates/rbac.yaml
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: rules[0].resources
+          value: [pods]
+      - contains:
+          path: rules[0].verbs
+          content: patch
+      - notContains:
+          path: rules[0].verbs
+          content: update

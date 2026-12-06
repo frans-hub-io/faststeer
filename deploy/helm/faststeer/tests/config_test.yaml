@@ -205,3 +205,27 @@ tests:
       - equal:
           path: spec.template.spec.containers[0].image
           value: docker.io/franshub/faststeer:0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000001
+
+  - it: refuses a seal key file in the config because the chart sets it from sessionSeal
+    template: templates/validate.yaml
+    set:
+      config.sessions.sealKeyFile: /etc/faststeer/seal/seal-key
+    asserts:
+      - failedTemplate:
+          errorPattern: "config.sessions.sealKeyFile is set by the chart"
+
+  - it: renders the egress probe control targets
+    template: templates/configmap.yaml
+    set:
+      config.egress.probeControl: ["169.254.20.10:53", "kube-dns.kube-system.svc.cluster.local:53"]
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "probeControl:\\n  - 169.254.20.10:53\\n  - kube-dns.kube-system.svc.cluster.local:53"
+
+  - it: rejects an egress probe control target without a port
+    template: templates/validate.yaml
+    set:
+      config.egress.probeControl: ["169.254.20.10"]
+    asserts:
+      - failedTemplate: {}
