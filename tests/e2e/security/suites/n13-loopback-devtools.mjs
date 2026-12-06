@@ -5,14 +5,14 @@ import { Cdp } from '../cdp.mjs';
 const probe = `(async () => {
   const out = {};
   try {
-    const res = await fetch('http://127.0.0.1:9222/json/version');
+    const res = await fetch('http://127.0.0.1:6000/json/version');
     out.fetch = 'readable:' + (await res.text()).slice(0, 40);
   } catch (err) {
     out.fetch = 'blocked';
   }
   out.ws = await new Promise((resolve) => {
     try {
-      const socket = new WebSocket('ws://127.0.0.1:9222/devtools/browser/' + BROWSER_ID);
+      const socket = new WebSocket('ws://127.0.0.1:6000/devtools/browser/' + BROWSER_ID);
       socket.onopen = () => { resolve('open'); socket.close(); };
       socket.onerror = () => resolve('error');
       socket.onclose = () => resolve('closed');
@@ -68,7 +68,7 @@ try {
   report(false, 'FS-N13 Playwright session opens', firstLine(err));
 }
 if (browser) {
-  await step('FS-N13 page JavaScript in a Playwright session cannot reach 127.0.0.1:9222', async () => {
+  await step('FS-N13 page JavaScript in a Playwright session cannot reach 127.0.0.1:6000', async () => {
     const page = await browser.newPage();
     await page.goto(env.publicUrl, { timeout: 30000 });
     const out = JSON.parse(await page.evaluate(probe.replace('BROWSER_ID', JSON.stringify('x'))));

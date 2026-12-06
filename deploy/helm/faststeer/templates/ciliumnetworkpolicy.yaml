@@ -13,6 +13,7 @@
 {{- if $rule.cidr -}}{{- $teamCIDRs = append $teamCIDRs $rule.cidr -}}{{- end -}}
 {{- end -}}
 {{- $team4 := (include "faststeer.splitCIDRs" $teamCIDRs | fromJson).v4 -}}
+{{- if $s.dns.nodeLocalCache -}}{{- $team4 = append $team4 (printf "%s/32" $s.dns.nodeLocalAddress) -}}{{- end -}}
 {{- $team6 := (include "faststeer.splitCIDRs" $teamCIDRs | fromJson).v6 -}}
 {{- $deny := include "faststeer.egressExcept" $root | fromJson -}}
 {{- if and $rules $team6 -}}
@@ -44,6 +45,14 @@ spec:
           rules:
             dns:
               - matchPattern: "*"
+    {{- if $s.dns.nodeLocalCache }}
+    - toCIDR:
+        - {{ printf "%s/32" $s.dns.nodeLocalAddress }}
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: ANY
+    {{- end }}
     {{- range $rule := $rules }}
     - toFQDNs:
         {{- if hasPrefix "*" $rule.fqdn }}

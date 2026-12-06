@@ -3,7 +3,7 @@ set -eu
 
 src=${1:?usage: make-browsers-path.sh <browsers-dir> <target-dir>}
 dst=${2:?usage: make-browsers-path.sh <browsers-dir> <target-dir>}
-port=${FASTSTEER_CDP_PORT:-9222}
+port=${FASTSTEER_CDP_PORT:-6000}
 
 if [ ! -d "$src" ]; then
   echo "make-browsers-path: $src is not a directory" >&2

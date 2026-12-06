@@ -78,6 +78,14 @@ app.kubernetes.io/component: broker
 {{- end -}}
 {{- end -}}
 
+{{- define "faststeer.sealSecretName" -}}
+{{- if .Values.sessionSeal.existingSecret -}}
+{{- .Values.sessionSeal.existingSecret -}}
+{{- else -}}
+{{- printf "%s-seal" (include "faststeer.fullname" .) -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "faststeer.tokensEnabled" -}}
 {{- if or .Values.tokens.existingSecret .Values.tokens.static -}}true{{- end -}}
 {{- end -}}

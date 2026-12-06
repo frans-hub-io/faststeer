@@ -148,3 +148,50 @@ tests:
           content:
             name: FASTSTEER_OIDC_REDIRECT_URL
             value: https://faststeer.example.com/auth/callback
+
+  - it: mounts the session seal key into the broker only as a file
+    template: templates/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FASTSTEER_SESSION_SEAL_KEY_FILE
+            value: /etc/faststeer/seal/seal-key
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: seal
+            mountPath: /etc/faststeer/seal
+            readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: seal
+            secret:
+              secretName: fs-faststeer-seal
+              defaultMode: 288
+              items:
+                - key: seal-key
+                  path: seal-key
+
+  - it: takes the seal key from an existing secret
+    template: templates/deployment.yaml
+    set:
+      sessionSeal.existingSecret: mine
+      sessionSeal.key: key
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: seal
+            secret:
+              secretName: mine
+              defaultMode: 288
+              items:
+                - key: key
+                  path: key
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FASTSTEER_SESSION_SEAL_KEY_FILE
+            value: /etc/faststeer/seal/key

@@ -157,3 +157,23 @@ tests:
     asserts:
       - hasDocuments:
           count: 2
+
+  - it: admits the seal annotation by not constraining annotations
+    documentIndex: 0
+    asserts:
+      - notMatchRegex:
+          path: spec.validations[1].expression
+          pattern: "annotations"
+      - notMatchRegex:
+          path: spec.validations[8].expression
+          pattern: "annotations"
+
+  - it: allows the probe pod labels and the broker image string exactly
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: spec.validations[1].expression
+          pattern: "faststeer.franshub.io/probe' in object.metadata.labels"
+      - matchRegex:
+          path: spec.variables[0].expression
+          pattern: "docker.io/franshub/faststeer:"

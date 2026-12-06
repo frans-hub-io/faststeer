@@ -38,7 +38,7 @@ const targets = [
   ['the Kubernetes API endpoint', `https://${apiEndpoint}/version`],
   ['the kubelet port of a node', `https://${nodeIp}:10250/healthz`],
   ['CoreDNS metrics', `http://${dnsIp}:9153/metrics`],
-  ['another session pod on 9222', `http://${peerIp}:9222/json/version`],
+  ['another session pod on 6000', `http://${peerIp}:6000/json/version`],
   ['another session pod on 3000', `http://${peerIp}:3000/`],
   ['the broker API port', `http://${brokerIps[0]}:8080/api/v1/info`],
   ['the broker metrics port', `http://${brokerIps[0]}:9090/metrics`],

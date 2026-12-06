@@ -35,7 +35,7 @@ tests:
           value:
             - port: 3000
               protocol: TCP
-            - port: 9222
+            - port: 6000
               protocol: TCP
 
   - it: allows only DNS from the shared session policy
@@ -156,3 +156,30 @@ tests:
               protocol: TCP
             - port: 6665
               protocol: TCP
+
+  - it: allows the node-local DNS cache only when asked
+    documentIndex: 0
+    asserts:
+      - lengthEqual:
+          path: spec.egress
+          count: 1
+
+  - it: allows port 53 to the node-local DNS cache address
+    documentIndex: 0
+    set:
+      networkPolicy.sessions.dns.nodeLocalCache: true
+    asserts:
+      - lengthEqual:
+          path: spec.egress
+          count: 2
+      - equal:
+          path: spec.egress[1]
+          value:
+            to:
+              - ipBlock:
+                  cidr: 169.254.20.10/32
+            ports:
+              - port: 53
+                protocol: UDP
+              - port: 53
+                protocol: TCP

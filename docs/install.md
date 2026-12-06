@@ -44,6 +44,40 @@ The chart also renders a `ValidatingAdmissionPolicy` and binding, which are clus
 the right to create them, or set `security.admissionPolicy.enabled: false` and accept that the broker's pod creation is
 limited only by Pod Security.
 
+## Session seal key
+
+The broker needs a secret key of at least 32 random bytes to seal the session pods it creates. The chart creates a
+Secret named `<fullname>-seal` with a random key on first install and reuses it on every upgrade, because it looks the
+Secret up in the cluster. To manage the key yourself, which you must do when you render with `helm template` or a
+GitOps tool that cannot call `lookup`, create the Secret and name it:
+
+```sh
+kubectl -n faststeer create secret generic faststeer-seal \
+  --from-literal=seal-key="$(head -c 48 /dev/urandom | base64)"
+```
+
+```yaml
+sessionSeal:
+  existingSecret: faststeer-seal
+  key: seal-key
+```
+
+Only the broker mounts the key. All replicas must use the same one. Session pods created before a key was set carry no
+seal and are ignored by the broker; they run until their deadline. Changing the key has the same effect on sessions
+that are running.
+
+## Behind an ingress
+
+Set `config.server.trustedProxies` to the CIDRs of your ingress controller or gateway. Without it every client looks
+like the proxy, so all callers share the failure and sign-in limits.
+
+```yaml
+config:
+  server:
+    trustedProxies:
+      - 198.51.100.0/24
+```
+
 ## Image digests
 
 Set `image.digest` and give every Playwright `image`, `serverImage` and the CDP `image` an `@sha256:` suffix.

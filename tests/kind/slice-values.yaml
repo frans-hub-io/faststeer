@@ -5,6 +5,15 @@ image:
 
 terminationGracePeriodSeconds: 15
 
+networkPolicy:
+  sessions:
+    clusterCIDRs:
+      - 10.244.0.0/16
+    serviceCIDRs:
+      - 10.96.0.0/16
+    nodeCIDRs:
+      - 172.18.0.0/16
+
 config:
   server:
     publicUrl: http://127.0.0.1:18080
