@@ -142,6 +142,10 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: test
         run: cargo test --workspace --locked --no-fail-fast
+      - name: OpenAPI schema matches the server
+        run: |
+          cargo run -q -p faststeer-server --bin faststeer --locked -- openapi > "$RUNNER_TEMP/openapi.json"
+          diff -u schemas/openapi.json "$RUNNER_TEMP/openapi.json"
 
   deny:
     name: cargo-deny
@@ -309,6 +313,11 @@ jobs:
       - name: lint
         working-directory: faststeer/ui
         run: npm run lint
+      - name: generated API types match the OpenAPI schema
+        working-directory: faststeer/ui
+        run: |
+          npm run gen:api
+          git -C "$GITHUB_WORKSPACE/faststeer" diff --exit-code -- ui/src/api/schema.gen.ts
       - name: typecheck
         working-directory: faststeer/ui
         run: npm run typecheck
