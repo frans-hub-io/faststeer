@@ -33,7 +33,7 @@ use crate::cache::{Cache, Slot, slot_from, slot_lease_name};
 use crate::cdp::json_version_answers;
 use crate::pod::{CDP_VERSION_PATH, build_session_pod};
 use crate::record::{pod_failure, timeout_failure, try_record_from_pod};
-use crate::seal::{SEAL_ANNOTATION, SealKey, issued_at, seal_pod, seal_value};
+use crate::seal::{SEAL_ANNOTATION, SealKey, issued_at, seal_pod, seal_value, verify_pod};
 
 mod attach;
 mod checks;
@@ -701,6 +701,50 @@ impl KubeBackend {
         }
     }
 
+    /// Binds the seal of a pod this replica just created to the pod (S2-03): one merge patch of
+    /// the seal annotation, conditioned on the UID the create returned (`metadata.uid` in a patch
+    /// is a precondition), issued at the pod's creation time. Returns the sealed pod. Only the
+    /// object of this replica's own create is ever re-sealed, so a pod someone else created
+    /// never gets a seal that verifies; on an error the caller deletes the pod.
+    async fn bind_seal(&self, key: &SealKey, created: &Pod) -> Result<Pod, BackendError> {
+        let (Some(name), Some(uid)) = (
+            created.metadata.name.as_deref(),
+            created.metadata.uid.as_deref().filter(|u| !u.is_empty()),
+        ) else {
+            return Err(BackendError::Unavailable(
+                "the created pod came back without a name or UID".into(),
+            ));
+        };
+        let issued = created
+            .metadata
+            .creation_timestamp
+            .as_ref()
+            .map(|t| crate::record::to_chrono(t).timestamp())
+            .unwrap_or_else(|| Utc::now().timestamp());
+        let seal = seal_value(key, created, issued);
+        let patch = json!({"metadata": {"uid": uid, "annotations": {SEAL_ANNOTATION: seal}}});
+        let sealed = self
+            .call(
+                "patch",
+                "pods",
+                self.pods
+                    .patch(name, &PatchParams::default(), &Patch::Merge(&patch)),
+            )
+            .await
+            .map_err(|e| {
+                BackendError::Unavailable(format!(
+                    "the seal of the created pod could not be bound to it: {}",
+                    e.into_backend()
+                ))
+            })?;
+        if sealed.metadata.uid.as_deref() != Some(uid) || verify_pod(key, &sealed).is_err() {
+            return Err(BackendError::Unavailable(
+                "the pod changed while its seal was bound to it".into(),
+            ));
+        }
+        Ok(sealed)
+    }
+
     /// Applies a pod returned by this replica's own write, unless the watch already delivered
     /// a newer version.
     fn apply_own_write(&self, pod: Pod) {
@@ -1116,6 +1160,22 @@ impl SessionBackend for KubeBackend {
                 self.pods.create(&PostParams::default(), &pod),
             )
             .await;
+        let created = match (created, &self.opts.seal_key) {
+            (Ok(c), Some(key)) => match self.bind_seal(key, &c).await {
+                Ok(sealed) => Ok(sealed),
+                Err(e) => {
+                    tracing::warn!(session_id = %spec.id, error = %e, "could not bind the seal of a created pod; deleting it");
+                    if let Err(e) = self.delete_pod(&name, c.metadata.uid.as_deref()).await {
+                        tracing::warn!(session_id = %spec.id, error = %e, "could not delete a pod whose seal is not bound; the reaper deletes it");
+                    }
+                    if let Err(e) = self.release_slot(&slot_name, &slot.uid).await {
+                        tracing::warn!(session_id = %spec.id, slot = %slot_name, error = %e, "could not release a slot");
+                    }
+                    return Err(e);
+                }
+            },
+            (r, _) => r,
+        };
         let err = match created {
             Ok(created) => match try_record_from_pod(&created) {
                 Ok(record) => {

@@ -554,3 +554,28 @@ fn slot_leak_rule() {
     assert!(slot_leaked(false, false, Some(t(940)), now));
     assert!(!slot_leaked(false, false, None, now));
 }
+
+/// S2-03: a pod whose seal verifies but is not accepted is deleted once its pending seal is
+/// older than the grace (its creator never bound it), or once the replica that wrote an
+/// earlier release's seal is gone; never while it is being deleted.
+#[test]
+fn unbound_pods_are_deleted_when_left_behind() {
+    let mut p = build_session_pod(
+        &playwright_spec("web", "alice@example.com"),
+        &config(),
+        t(0),
+    )
+    .unwrap();
+    p.metadata.creation_timestamp = Some(serde_json::from_value(json!(ts(0))).unwrap());
+    let grace = PENDING_SEAL_GRACE.as_secs() as i64;
+    assert!(!unbound_expired(&p, true, None, t(grace - 1)));
+    assert!(unbound_expired(&p, true, None, t(grace)));
+    assert!(unbound_expired(&p, true, Some(Liveness::Alive), t(grace)));
+    assert!(!unbound_expired(&p, false, Some(Liveness::Alive), t(3600)));
+    assert!(unbound_expired(&p, false, Some(dead(0)), t(1)));
+    assert!(unbound_expired(&p, false, None, t(1)));
+    let mut deleting = p.clone();
+    deleting.metadata.deletion_timestamp = Some(serde_json::from_value(json!(ts(1))).unwrap());
+    assert!(!unbound_expired(&deleting, true, None, t(3600)));
+    assert!(!unbound_expired(&deleting, false, None, t(3600)));
+}

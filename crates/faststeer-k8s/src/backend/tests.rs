@@ -147,6 +147,12 @@ fn happy(pod: Arc<StdMutex<Option<Value>>>) -> Responder {
             r
         } else if call.starts_with("PATCH ") {
             let mut p = pod.lock().unwrap().clone().unwrap_or(json!({}));
+            // `metadata.uid` in a patch is a precondition.
+            if body["metadata"]["uid"].is_string()
+                && body["metadata"]["uid"] != p["metadata"]["uid"]
+            {
+                return status(409, "Conflict", "Precondition failed: UID in precondition");
+            }
             if let Some(a) = body["metadata"]["annotations"].as_object() {
                 for (k, v) in a {
                     if v.is_null() {
@@ -158,7 +164,12 @@ fn happy(pod: Arc<StdMutex<Option<Value>>>) -> Responder {
                     }
                 }
             }
-            p["metadata"]["resourceVersion"] = json!("11");
+            let rv = p["metadata"]["resourceVersion"]
+                .as_str()
+                .and_then(|v| v.parse::<u64>().ok())
+                .map_or(11, |v| v.max(10) + 1);
+            p["metadata"]["resourceVersion"] = json!(rv.to_string());
+            *pod.lock().unwrap() = Some(p.clone());
             (200, p)
         } else if call.starts_with("DELETE ") {
             ok_status()
@@ -781,11 +792,12 @@ async fn k_04_created_pods_are_sealed_and_rotation_reseals() {
     let key = crate::seal::SealKey::new(&[b'k'; 48]).unwrap();
     let pod = Arc::new(StdMutex::new(None));
     let inner = happy(pod.clone());
+    let stored = pod.clone();
     let respond: Responder = Arc::new(move |call: &str, body: &Value| {
         let mut r = inner(call, body);
         if call.starts_with(&format!("POST {PODS}")) {
             r.1["metadata"]["creationTimestamp"] = json!(Utc::now().to_rfc3339());
-            *pod.lock().unwrap() = Some(r.1.clone());
+            *stored.lock().unwrap() = Some(r.1.clone());
         }
         r
     });
@@ -817,24 +829,107 @@ async fn k_04_created_pods_are_sealed_and_rotation_reseals() {
     let CreateOutcome::Created(_) = b.create(&spec).await.unwrap() else {
         panic!("not created");
     };
+    // S2-03: the pod is sent with a pending seal, then the seal is bound to the UID the create
+    // returned, with that UID as the patch's precondition.
     let sent: Pod = serde_json::from_value(body_of(&calls, "POST /api/v1")).unwrap();
-    assert_eq!(crate::seal::verify_pod(&key, &sent), Ok(()));
+    assert_eq!(
+        crate::seal::verify_pod(&key, &sent),
+        Err(crate::seal::SealError::Pending)
+    );
+    assert_eq!(
+        calls_of(&calls),
+        vec![
+            format!("POST {LEASES}?"),
+            format!("POST {PODS}?"),
+            format!("PATCH {PODS}/{}?", spec.id.pod_name()),
+        ]
+    );
+    let bind = body_of(&calls, "PATCH");
+    assert_eq!(bind["metadata"]["uid"], "pod-uid");
+    assert_eq!(
+        bind["metadata"]["annotations"].as_object().unwrap().len(),
+        1
+    );
+    let stored: Pod = serde_json::from_value(pod.lock().unwrap().clone().unwrap()).unwrap();
+    assert_eq!(crate::seal::verify_pod(&key, &stored), Ok(()));
     assert!(
         b.get(&spec.id).is_some(),
         "the backend's own pod is a session"
     );
     let h = faststeer_core::SessionToken::generate().sha256_hex();
     b.set_token_hash(&spec.id, &h).await.unwrap();
-    let patch = body_of(&calls, "PATCH");
+    let patch = calls.lock().unwrap().last().unwrap().1.clone();
     assert!(
         patch["metadata"]["annotations"][crate::seal::SEAL_ANNOTATION].is_string(),
         "{patch}"
     );
+    let stored: Pod = serde_json::from_value(pod.lock().unwrap().clone().unwrap()).unwrap();
+    assert_eq!(crate::seal::verify_pod(&key, &stored), Ok(()));
     assert_eq!(
         b.get(&spec.id).unwrap().token_sha256.as_deref(),
         Some(h.as_str()),
         "the re-sealed pod with the new hash is accepted"
     );
+}
+
+/// S2-03: a created pod whose seal cannot be bound to it (the patch is refused) is never a
+/// session: the create fails, the pod is deleted with its UID as precondition and the slot is
+/// released.
+#[tokio::test]
+async fn s2_03_a_pod_whose_seal_cannot_be_bound_is_deleted() {
+    let key = crate::seal::SealKey::new(&[b'k'; 48]).unwrap();
+    let pod = Arc::new(StdMutex::new(None));
+    let inner = happy(pod.clone());
+    let respond: Responder = Arc::new(move |call: &str, body: &Value| {
+        if call.starts_with("PATCH ") {
+            return status(403, "Forbidden", "denied by the admission policy");
+        }
+        inner(call, body)
+    });
+    let (client, calls) = mock(respond).await;
+    let b = Arc::new(KubeBackend::new(
+        client,
+        Arc::new(config()),
+        ReplicaId {
+            pod_name: "faststeer-0".into(),
+            pod_uid: "00000000-0000-4000-8000-000000000001".into(),
+        },
+        StartOptions {
+            api_timeout: Duration::from_millis(300),
+            seal_key: Some(key),
+            ..Default::default()
+        },
+    ));
+    {
+        let mut c = b.lock();
+        c.apply_pod_event(Event::Init, Utc::now());
+        c.apply_pod_event(Event::InitDone, Utc::now());
+        c.apply_lease_event(Event::Init);
+        c.apply_lease_event(Event::InitDone);
+    }
+    b.set_egress(EgressStatus::Enforced {
+        checked_at: Utc::now(),
+    });
+    let spec = playwright_spec("web");
+    let err = b.create(&spec).await.unwrap_err();
+    assert!(
+        matches!(&err, BackendError::Unavailable(m) if m.contains("seal")),
+        "{err:?}"
+    );
+    assert!(b.get(&spec.id).is_none());
+    let seen = calls_of(&calls);
+    assert_eq!(
+        seen,
+        vec![
+            format!("POST {LEASES}?"),
+            format!("POST {PODS}?"),
+            format!("PATCH {PODS}/{}?", spec.id.pod_name()),
+            format!("DELETE {PODS}/{}?", spec.id.pod_name()),
+            format!("DELETE {LEASES}/fs-slot-e3fa9d0e-web-0?"),
+        ]
+    );
+    let del = body_of(&calls, &format!("DELETE {PODS}"));
+    assert_eq!(del["preconditions"]["uid"], "pod-uid");
 }
 
 #[tokio::test]

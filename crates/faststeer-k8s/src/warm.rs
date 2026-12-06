@@ -19,7 +19,7 @@ use chrono::{DateTime, Utc};
 use faststeer_core::SessionSpec;
 use faststeer_core::WarmPoolStatus;
 use faststeer_core::labels::{self, MetadataError, annotation, format_time, label};
-use k8s_openapi::api::core::v1::{Container, Pod};
+use k8s_openapi::api::core::v1::Pod;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -67,12 +67,14 @@ pub fn warm_ordinal(instance: &str, key: &str, name: &str) -> Option<u32> {
     rest.parse().ok()
 }
 
-/// The shape of a pod: SHA-256 hex of its spec without `activeDeadlineSeconds`.
+/// The shape of a pod: SHA-256 hex of its spec without `activeDeadlineSeconds` and with the
+/// per-pod DevTools key masked.
 pub fn shape_digest(pod: &Pod) -> String {
     let mut v = serde_json::to_value(&pod.spec).unwrap_or(Value::Null);
     if let Some(m) = v.as_object_mut() {
         m.remove("activeDeadlineSeconds");
     }
+    mask_devtools_key(&mut v);
     Sha256::digest(v.to_string().as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -127,216 +129,458 @@ pub fn accept_warm(pod: &Pod, instance: &str, seal: Option<&SealKey>) -> Result<
     Ok(())
 }
 
-fn image_matches(live: Option<&str>, want: Option<&str>) -> bool {
-    match (live, want) {
-        (Some(l), Some(w)) => {
-            l == w
-                || (!w.contains('@')
-                    && l.strip_prefix(w)
-                        .is_some_and(|rest| rest.starts_with("@sha256:")))
+/// Placeholder for the per-pod DevTools key in the comparison and the shape: every pod gets its
+/// own random key, which is the one value of a pod's spec that differs by design.
+const DEVTOOLS_KEY_MASK: &str = "<devtools-key>";
+
+fn is_devtools_key(v: &str) -> bool {
+    v.len() == faststeer_core::model::DEVTOOLS_KEY_HEX_LEN
+        && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Replaces the literal value of every [`faststeer_core::model::DEVTOOLS_KEY_ENV`] env var that
+/// is a well-formed key by a placeholder (in all containers of the spec value `spec`). Any other
+/// form (a `valueFrom`, a malformed value) is left as it is, so it still has to match.
+fn mask_devtools_key(spec: &mut Value) {
+    for list in ["initContainers", "containers"] {
+        let cs = spec.get_mut(list).and_then(Value::as_array_mut);
+        for c in cs.into_iter().flatten() {
+            let env = c.get_mut("env").and_then(Value::as_array_mut);
+            for e in env.into_iter().flatten() {
+                if e["name"] == faststeer_core::model::DEVTOOLS_KEY_ENV
+                    && e["value"].as_str().is_some_and(is_devtools_key)
+                {
+                    e["value"] = json!(DEVTOOLS_KEY_MASK);
+                }
+            }
         }
-        (None, None) => true,
-        _ => false,
     }
 }
 
-/// The security-relevant view of a container security context, with the values the API server
-/// fills in (`procMount: Default`) or that mean the same as unset (`privileged: false`, empty
-/// capability lists) folded together. Fields the API server may add in later releases do not
-/// break the comparison; the fields that decide what the container may do are all here.
-fn container_security(c: &Container) -> Value {
-    let Some(sc) = c.security_context.as_ref() else {
-        return Value::Null;
+/// A Kubernetes quantity as an exact number of milli-units (rounded up below that), so `1000m`,
+/// `1` and `1e3m` or `1Gi` and `1024Mi` compare equal; `None` when it does not parse.
+fn quantity_millis(q: &str) -> Option<i128> {
+    let split = q
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '+' || c == '-'))
+        .unwrap_or(q.len());
+    let (num, suffix) = q.split_at(split);
+    let (num, negative) = match num.strip_prefix('-') {
+        Some(n) => (n, true),
+        None => (num.strip_prefix('+').unwrap_or(num), false),
     };
-    let caps = |v: Option<&Vec<String>>| -> Vec<String> {
-        let mut v: Vec<String> = v.into_iter().flatten().cloned().collect();
-        v.sort();
-        v
-    };
-    json!({
-        "privileged": sc.privileged.unwrap_or(false),
-        "allowPrivilegeEscalation": sc.allow_privilege_escalation,
-        "readOnlyRootFilesystem": sc.read_only_root_filesystem.unwrap_or(false),
-        "capabilitiesAdd": caps(sc.capabilities.as_ref().and_then(|c| c.add.as_ref())),
-        "capabilitiesDrop": caps(sc.capabilities.as_ref().and_then(|c| c.drop.as_ref())),
-        "runAsUser": sc.run_as_user,
-        "runAsGroup": sc.run_as_group,
-        "runAsNonRoot": sc.run_as_non_root,
-        "seccompProfile": sc.seccomp_profile,
-        "appArmorProfile": sc.app_armor_profile,
-        "seLinuxOptions": sc.se_linux_options,
-        "procMount": sc.proc_mount.as_deref().unwrap_or("Default"),
-    })
-}
-
-/// The pod security context as [`container_security`] does it for containers (the API server
-/// adds `supplementalGroupsPolicy: Merge`).
-fn pod_security(p: &k8s_openapi::api::core::v1::PodSpec) -> Value {
-    let Some(sc) = p.security_context.as_ref() else {
-        return Value::Null;
-    };
-    let mut groups: Vec<i64> = sc.supplemental_groups.clone().unwrap_or_default();
-    groups.sort();
-    json!({
-        "runAsUser": sc.run_as_user,
-        "runAsGroup": sc.run_as_group,
-        "runAsNonRoot": sc.run_as_non_root,
-        "fsGroup": sc.fs_group,
-        "supplementalGroups": groups,
-        "supplementalGroupsPolicy": sc.supplemental_groups_policy.as_deref().unwrap_or("Merge"),
-        "sysctls": sc.sysctls.clone().unwrap_or_default(),
-        "seccompProfile": sc.seccomp_profile,
-        "appArmorProfile": sc.app_armor_profile,
-        "seLinuxOptions": sc.se_linux_options,
-    })
-}
-
-fn mounts(c: &Container) -> Vec<Value> {
-    c.volume_mounts
-        .iter()
-        .flatten()
-        .map(|m| {
-            json!([
-                m.name,
-                m.mount_path,
-                m.read_only.unwrap_or(false),
-                m.sub_path.as_deref().unwrap_or(""),
-                m.sub_path_expr.as_deref().unwrap_or(""),
-                m.mount_propagation.as_deref().unwrap_or("None"),
-            ])
-        })
-        .collect()
-}
-
-/// Env vars with an empty value as unset: the API server does not write empty strings back
-/// (`omitempty`), so the broker's `KUBERNETES_SERVICE_HOST=""` returns without a value.
-fn env(c: &Container) -> Vec<Value> {
-    c.env
-        .iter()
-        .flatten()
-        .map(|e| json!([e.name, e.value.as_deref().unwrap_or(""), e.value_from]))
-        .collect()
-}
-
-fn ports(c: &Container) -> Vec<Value> {
-    c.ports
-        .iter()
-        .flatten()
-        .map(|p| {
-            json!([
-                p.name,
-                p.container_port,
-                p.host_port.unwrap_or(0),
-                p.host_ip.as_deref().unwrap_or(""),
-                p.protocol.as_deref().unwrap_or("TCP"),
-            ])
-        })
-        .collect()
-}
-
-/// Why `live` does not run what `want` runs; `None` when it does. Fields the API server
-/// defaults (pull policy, termination message, probe timings, canonical quantities) are not
-/// compared; the shape annotation covers what the broker built.
-fn container_difference(live: &Container, want: &Container) -> Option<String> {
-    let n = &want.name;
-    if live.name != want.name {
-        return Some(format!("container {} where {n} was built", live.name));
-    }
-    if !image_matches(live.image.as_deref(), want.image.as_deref()) {
-        return Some(format!(
-            "container {n}: image {} where {} was built",
-            live.image.as_deref().unwrap_or_default(),
-            want.image.as_deref().unwrap_or_default()
-        ));
-    }
-    let checks: [(&str, bool); 7] = [
-        ("command", live.command == want.command),
-        ("args", live.args == want.args),
-        ("env", env(live) == env(want)),
-        (
-            "envFrom",
-            live.env_from.as_deref().unwrap_or_default()
-                == want.env_from.as_deref().unwrap_or_default(),
-        ),
-        ("volumeMounts", mounts(live) == mounts(want)),
-        ("ports", ports(live) == ports(want)),
-        (
-            "securityContext",
-            container_security(live) == container_security(want),
-        ),
-    ];
-    checks
-        .iter()
-        .find(|(_, same)| !same)
-        .map(|(what, _)| format!("container {n}: {what} differs from what was built"))
-}
-
-fn containers_difference(
-    kind: &str,
-    live: Option<&Vec<Container>>,
-    want: Option<&Vec<Container>>,
-) -> Option<String> {
-    let (l, w) = (live.map_or(&[][..], |v| v), want.map_or(&[][..], |v| v));
-    if l.len() != w.len() {
-        return Some(format!("{} {kind} where {} were built", l.len(), w.len()));
-    }
-    l.iter()
-        .zip(w)
-        .find_map(|(a, b)| container_difference(a, b))
-}
-
-/// Why the stored warm pod does not run what `want` (the pod the request would get) runs, or
-/// `Ok`: the same containers in order with the same images (a digest the cluster appended to a
-/// tag is accepted), commands, arguments, environment, mounts, ports and security contexts; the
-/// same pod security context and service account; no host namespaces; only emptyDir volumes
-/// with the same names. API server defaults are folded in (see [`container_security`]). The
-/// shape annotation says what the pod was built from; this checks what it is, so a pod that
-/// was replaced by a look-alike after its seal was copied is not claimed.
-pub fn runs_as_built(live: &Pod, want: &Pod) -> Result<(), String> {
-    let (Some(l), Some(w)) = (live.spec.as_ref(), want.spec.as_ref()) else {
-        return Err("no pod spec".into());
-    };
-    if let Some(d) = containers_difference("containers", Some(&l.containers), Some(&w.containers))
-        .or_else(|| {
-            containers_difference(
-                "init containers",
-                l.init_containers.as_ref(),
-                w.init_containers.as_ref(),
-            )
-        })
+    let (int, frac) = num.split_once('.').unwrap_or((num, ""));
+    if (int.is_empty() && frac.is_empty())
+        || !int.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit())
+        || frac.len() > 18
     {
-        return Err(d);
+        return None;
     }
-    if pod_security(l) != pod_security(w) {
-        return Err("pod securityContext differs from what was built".into());
-    }
-    if l.service_account_name != w.service_account_name {
-        return Err("service account differs from what was built".into());
-    }
-    if l.automount_service_account_token != Some(false) {
-        return Err("the service account token is mounted".into());
-    }
-    if l.host_network == Some(true) || l.host_pid == Some(true) || l.host_ipc == Some(true) {
-        return Err("host namespaces".into());
-    }
-    if l.host_users.is_some() && l.host_users != w.host_users {
-        return Err("hostUsers differs from what was built".into());
-    }
-    let volumes = |v: Option<&Vec<k8s_openapi::api::core::v1::Volume>>| -> BTreeSet<String> {
-        v.into_iter().flatten().map(|v| v.name.clone()).collect()
+    let mantissa: i128 = format!("{int}{frac}").parse().ok()?;
+    let scale = 10i128.checked_pow(frac.len() as u32)?;
+    let mul: i128 = match suffix {
+        "" => 1000,
+        "m" => 1,
+        "k" => 1_000_000,
+        "M" => 1_000_000_000,
+        "G" => 1_000_000_000_000,
+        "T" => 1_000_000_000_000_000,
+        "P" => 1_000_000_000_000_000_000,
+        "E" => 1_000_000_000_000_000_000_000,
+        "Ki" => 1000 << 10,
+        "Mi" => 1000 << 20,
+        "Gi" => 1000 << 30,
+        "Ti" => 1000 << 40,
+        "Pi" => 1000 << 50,
+        "Ei" => 1000 << 60,
+        s if s.starts_with(['e', 'E']) => {
+            let exp: i32 = s[1..].parse().ok()?;
+            if !(-3..=18).contains(&exp) {
+                return None;
+            }
+            10i128.checked_pow((exp + 3) as u32)?
+        }
+        _ => return None,
     };
-    if !l
+    let n = mantissa.checked_mul(mul)?;
+    let v = (n + scale - 1) / scale;
+    Some(if negative { -v } else { v })
+}
+
+fn canonical_quantity(v: &mut Value) {
+    if let Some(q) = v.as_str()
+        && let Some(m) = quantity_millis(q)
+    {
+        *v = json!(format!("{m}m"));
+    }
+}
+
+fn set_default(v: &mut Value, key: &str, d: Value) {
+    if v.is_object() && v.get(key).is_none_or(Value::is_null) {
+        v[key] = d;
+    }
+}
+
+/// Drops what Go's `omitempty` and unset pointers make indistinguishable from absent: `null`,
+/// `""`, `[]`, and `{}` (except as the source of a volume, where `emptyDir: {}` is the choice).
+fn drop_empty(v: &mut Value, keep_empty_objects: bool) {
+    match v {
+        Value::Object(m) => {
+            for x in m.values_mut() {
+                drop_empty(x, false);
+            }
+            m.retain(|_, x| match x {
+                Value::Null => false,
+                Value::String(s) => !s.is_empty(),
+                Value::Array(a) => !a.is_empty(),
+                Value::Object(o) => keep_empty_objects || !o.is_empty(),
+                _ => true,
+            });
+        }
+        Value::Array(a) => {
+            for x in a.iter_mut() {
+                drop_empty(x, false);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn default_tolerations(t: &Value) -> bool {
+    t["operator"] == "Exists"
+        && t["effect"] == "NoExecute"
+        && t["tolerationSeconds"] == 300
+        && t.get("value").is_none_or(Value::is_null)
+        && matches!(
+            t["key"].as_str(),
+            Some("node.kubernetes.io/not-ready" | "node.kubernetes.io/unreachable")
+        )
+}
+
+/// Removes the `keys` of `v` whose value is the Go zero value `zero`: non-pointer fields with
+/// `omitempty` that the API server never writes back (`readOnly: false`, `hostPort: 0`).
+fn drop_zero(v: &mut Value, keys: &[&str], zero: &Value) {
+    if let Some(m) = v.as_object_mut() {
+        m.retain(|k, x| !(keys.contains(&k.as_str()) && x == zero));
+    }
+}
+
+fn probe_defaults(p: &mut Value) {
+    if !p.is_object() {
+        return;
+    }
+    drop_zero(
+        p,
+        &[
+            "initialDelaySeconds",
+            "timeoutSeconds",
+            "periodSeconds",
+            "successThreshold",
+            "failureThreshold",
+        ],
+        &json!(0),
+    );
+    set_default(p, "timeoutSeconds", json!(1));
+    set_default(p, "periodSeconds", json!(10));
+    set_default(p, "successThreshold", json!(1));
+    set_default(p, "failureThreshold", json!(3));
+    if p["httpGet"].is_object() {
+        set_default(&mut p["httpGet"], "scheme", json!("HTTP"));
+    }
+}
+
+/// What the API server's defaulting writes into a container (Kubernetes 1.36, default feature
+/// gates), applied to the built and to the stored container alike: a field the server filled in
+/// with its default equals one the broker left out, and any other value still differs.
+fn container_defaults(c: &mut Value) {
+    drop_zero(c, &["stdin", "stdinOnce", "tty"], &json!(false));
+    for m in c["volumeMounts"].as_array_mut().into_iter().flatten() {
+        drop_zero(m, &["readOnly"], &json!(false));
+    }
+    for p in c["ports"].as_array_mut().into_iter().flatten() {
+        drop_zero(p, &["hostPort"], &json!(0));
+    }
+    for e in c["env"].as_array_mut().into_iter().flatten() {
+        if let Some(f) = e.get_mut("valueFrom").and_then(|v| v.get_mut("fieldRef")) {
+            set_default(f, "apiVersion", json!("v1"));
+        }
+    }
+    let latest = c["image"].as_str().is_some_and(|i| {
+        !i.contains('@')
+            && (i.ends_with(":latest") || !i.rsplit('/').next().unwrap_or(i).contains(':'))
+    });
+    set_default(
+        c,
+        "imagePullPolicy",
+        json!(if latest { "Always" } else { "IfNotPresent" }),
+    );
+    set_default(c, "terminationMessagePath", json!("/dev/termination-log"));
+    set_default(c, "terminationMessagePolicy", json!("File"));
+    for p in c["ports"].as_array_mut().into_iter().flatten() {
+        set_default(p, "protocol", json!("TCP"));
+    }
+    for probe in ["startupProbe", "readinessProbe", "livenessProbe"] {
+        probe_defaults(&mut c[probe]);
+    }
+    if c["securityContext"].is_object() {
+        set_default(&mut c["securityContext"], "procMount", json!("Default"));
+    }
+    if c["resources"]["limits"].is_object() {
+        let limits = c["resources"]["limits"].clone();
+        if !c["resources"]["requests"].is_object() {
+            c["resources"]["requests"] = json!({});
+        }
+        for (k, v) in limits.as_object().into_iter().flatten() {
+            set_default(&mut c["resources"]["requests"], k, v.clone());
+        }
+    }
+    for side in ["requests", "limits"] {
+        if let Some(m) = c["resources"][side].as_object_mut() {
+            m.values_mut().for_each(canonical_quantity);
+        }
+    }
+    if let Some(r) = c["resizePolicy"].as_array_mut() {
+        r.retain(|p| {
+            !(p["restartPolicy"] == "NotRequired"
+                && matches!(p["resourceName"].as_str(), Some("cpu" | "memory")))
+        });
+    }
+}
+
+/// The spec value of `spec` as the comparison sees it: the API server's defaults applied (see
+/// [`container_defaults`]), fields it derives from others removed (`serviceAccount`, `priority`
+/// and `preemptionPolicy`, which admission takes from the priority class), the
+/// `DefaultTolerationSeconds` tolerations, the deadline (the claim lowers it), quantities exact,
+/// DevTools keys masked and empty values dropped.
+fn comparable(spec: &k8s_openapi::api::core::v1::PodSpec) -> Value {
+    let mut v = serde_json::to_value(spec).unwrap_or(Value::Null);
+    drop_empty_spec(&mut v);
+    let m = v.as_object_mut().expect("a pod spec is an object");
+    m.remove("activeDeadlineSeconds");
+    m.retain(|k, x| {
+        !(matches!(k.as_str(), "hostNetwork" | "hostPID" | "hostIPC") && *x == json!(false))
+    });
+    m.remove("priority");
+    m.remove("preemptionPolicy");
+    if m.get("serviceAccount") == m.get("serviceAccountName") {
+        m.remove("serviceAccount");
+    }
+    set_default(&mut v, "restartPolicy", json!("Always"));
+    set_default(&mut v, "terminationGracePeriodSeconds", json!(30));
+    set_default(&mut v, "dnsPolicy", json!("ClusterFirst"));
+    set_default(&mut v, "schedulerName", json!("default-scheduler"));
+    set_default(&mut v, "enableServiceLinks", json!(true));
+    set_default(&mut v, "securityContext", json!({}));
+    set_default(
+        &mut v["securityContext"],
+        "supplementalGroupsPolicy",
+        json!("Merge"),
+    );
+    if let Some(t) = v["tolerations"].as_array_mut() {
+        t.retain(|t| !default_tolerations(t));
+    }
+    for list in ["initContainers", "containers"] {
+        for c in v[list].as_array_mut().into_iter().flatten() {
+            container_defaults(c);
+        }
+    }
+    for vol in v["volumes"].as_array_mut().into_iter().flatten() {
+        if let Some(q) = vol.get_mut("emptyDir").and_then(|e| e.get_mut("sizeLimit")) {
+            canonical_quantity(q);
+        }
+    }
+    mask_devtools_key(&mut v);
+    drop_empty_spec(&mut v);
+    v
+}
+
+/// [`drop_empty`] on a spec value, keeping the volume sources (`emptyDir: {}`).
+fn drop_empty_spec(v: &mut Value) {
+    if let Some(vols) = v.get_mut("volumes").and_then(Value::as_array_mut) {
+        for vol in vols.iter_mut() {
+            drop_empty(vol, true);
+        }
+    }
+    let vols = v.as_object_mut().and_then(|m| m.remove("volumes"));
+    drop_empty(v, false);
+    if let (Some(vols), Some(m)) = (vols, v.as_object_mut())
+        && vols.as_array().is_some_and(|a| !a.is_empty())
+    {
+        m.insert("volumes".into(), vols);
+    }
+}
+
+/// The first place where `a` and `b` differ, as a path (`containers[0].livenessProbe`).
+fn first_difference(path: &str, a: &Value, b: &Value) -> Option<String> {
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => {
+            let keys: BTreeSet<&String> = x.keys().chain(y.keys()).collect();
+            keys.into_iter().find_map(|k| {
+                let p = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
+                match (x.get(k), y.get(k)) {
+                    (Some(l), Some(r)) => first_difference(&p, l, r),
+                    _ => Some(p),
+                }
+            })
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            if x.len() != y.len() {
+                return Some(format!("{path} ({} where {} were built)", x.len(), y.len()));
+            }
+            x.iter()
+                .zip(y)
+                .enumerate()
+                .find_map(|(i, (l, r))| first_difference(&format!("{path}[{i}]"), l, r))
+        }
+        _ => (a != b).then(|| path.to_string()),
+    }
+}
+
+/// `live` with the digest the cluster (an image policy) appended to a tag the broker built
+/// removed, so the comparison sees the tag; any other image stays as it is.
+fn strip_appended_digests(live: &mut Value, want: &Value) {
+    for list in ["initContainers", "containers"] {
+        let (Some(l), Some(w)) = (live[list].as_array_mut(), want[list].as_array()) else {
+            continue;
+        };
+        for (lc, wc) in l.iter_mut().zip(w) {
+            let (Some(li), Some(wi)) = (lc["image"].as_str(), wc["image"].as_str()) else {
+                continue;
+            };
+            if !wi.contains('@')
+                && li.strip_prefix(wi).is_some_and(|rest| {
+                    rest.strip_prefix("@sha256:").is_some_and(|d| {
+                        d.len() == 64 && d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    })
+                })
+            {
+                lc["image"] = json!(wi);
+            }
+        }
+    }
+}
+
+fn condition_true(pod: &Pod, kind: &str) -> bool {
+    pod.status
+        .as_ref()
+        .and_then(|s| s.conditions.as_ref())
+        .is_some_and(|cs| cs.iter().any(|c| c.type_ == kind && c.status == "True"))
+}
+
+/// What no pod the broker builds has, whatever the build: refused before the comparison, with
+/// a message that names it.
+fn forbidden(live: &Pod) -> Option<String> {
+    let s = live.spec.as_ref()?;
+    let all = s
+        .init_containers
+        .iter()
+        .flatten()
+        .chain(s.containers.iter());
+    for c in all {
+        let n = &c.name;
+        for (what, p) in [
+            ("startupProbe", &c.startup_probe),
+            ("readinessProbe", &c.readiness_probe),
+            ("livenessProbe", &c.liveness_probe),
+        ] {
+            if p.as_ref().is_some_and(|p| p.exec.is_some()) {
+                return Some(format!("container {n}: an exec {what}"));
+            }
+        }
+        if let Some(l) = &c.lifecycle
+            && (l.post_start.is_some() || l.pre_stop.is_some())
+        {
+            return Some(format!("container {n}: a lifecycle handler"));
+        }
+    }
+    if s.ephemeral_containers
+        .as_ref()
+        .is_some_and(|e| !e.is_empty())
+    {
+        return Some("ephemeral containers".into());
+    }
+    if s.host_aliases.as_ref().is_some_and(|h| !h.is_empty()) {
+        return Some("hostAliases".into());
+    }
+    if s.dns_policy.as_deref() == Some("None") {
+        return Some("dnsPolicy None".into());
+    }
+    if s.host_network == Some(true) || s.host_pid == Some(true) || s.host_ipc == Some(true) {
+        return Some("host namespaces".into());
+    }
+    if s.share_process_namespace == Some(true) {
+        return Some("a shared process namespace".into());
+    }
+    if s.automount_service_account_token != Some(false) {
+        return Some("the service account token is mounted".into());
+    }
+    if !s
         .volumes
         .iter()
         .flatten()
         .all(|v| v.empty_dir.is_some() && v.host_path.is_none())
     {
-        return Err("a volume that is not an emptyDir".into());
+        return Some("a volume that is not an emptyDir".into());
     }
-    if volumes(l.volumes.as_ref()) != volumes(w.volumes.as_ref()) {
-        return Err("volumes differ from what was built".into());
+    None
+}
+
+/// Why the stored pod `live` does not run what `want` (the pod the request would get, as the
+/// broker builds it) runs, or `Ok`. Deny by default: after the explicit refusals of
+/// [`forbidden`] (exec probes, lifecycle handlers, ephemeral containers, `hostAliases`,
+/// `dnsPolicy: None`, host namespaces, a shared process namespace, a mounted token, volumes other
+/// than emptyDir), the whole spec of `live` (containers, init containers, volumes and every
+/// pod-level field) must equal `want`'s once both are made [`comparable`]. Only what the cluster
+/// legitimately adds may differ: the API server's defaults, a digest appended to a built tag,
+/// the overhead the RuntimeClass admission adds for the built runtime class, the per-pod DevTools
+/// key, the deadline, and `nodeName` once the pod was scheduled (a `PodScheduled` condition).
+///
+/// A `nodeName` set at create cannot be told from a scheduled one by the stored pod alone; the
+/// broker checks the object its own create returned with [`runs_as_created`] before it binds the
+/// seal to the pod's UID, and no other pod verifies (S2-03).
+pub fn runs_as_built(live: &Pod, want: &Pod) -> Result<(), String> {
+    let (Some(l), Some(w)) = (live.spec.as_ref(), want.spec.as_ref()) else {
+        return Err("no pod spec".into());
+    };
+    if let Some(f) = forbidden(live) {
+        return Err(f);
     }
-    Ok(())
+    let mut lv = comparable(l);
+    let wv = comparable(w);
+    if w.node_name.is_none() && l.node_name.is_some() {
+        if !condition_true(live, "PodScheduled") {
+            return Err("nodeName set without scheduling".into());
+        }
+        if let Some(m) = lv.as_object_mut() {
+            m.remove("nodeName");
+        }
+    }
+    if w.overhead.is_none()
+        && w.runtime_class_name.is_some()
+        && let Some(m) = lv.as_object_mut()
+    {
+        m.remove("overhead");
+    }
+    strip_appended_digests(&mut lv, &wv);
+    match first_difference("", &lv, &wv) {
+        None => Ok(()),
+        Some(path) => Err(format!("{path} differs from what was built")),
+    }
+}
+
+/// [`runs_as_built`] for the object a create of `sent` returned: in addition, no `nodeName`
+/// unless one was sent (the scheduler has not run yet). The broker binds a seal to the pod's UID
+/// only after this passed.
+pub fn runs_as_created(created: &Pod, sent: &Pod) -> Result<(), String> {
+    let sent_node = sent.spec.as_ref().and_then(|s| s.node_name.as_ref());
+    let node = created.spec.as_ref().and_then(|s| s.node_name.as_ref());
+    if node.is_some() && node != sent_node {
+        return Err("nodeName set at create".into());
+    }
+    runs_as_built(created, sent)
 }
 
 /// Whether the pod's Ready condition is true and it has an address.

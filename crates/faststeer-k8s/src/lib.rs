@@ -38,7 +38,10 @@ pub use pod::{
 };
 pub use record::{pod_failure, record_from_pod, timeout_failure, try_record_from_pod};
 pub use seal::SealKey;
-pub use store::{DEFAULT_MAX_LOGINS, EXPIRES_AT, KubeSecretStore, MAX_RECORD_BYTES};
+pub use store::{
+    DEFAULT_MAX_LOGINS, EXPIRES_AT, KubeSecretStore, MAX_RECORD_BYTES, NEGATIVE_CAPACITY,
+    NEGATIVE_TTL,
+};
 
 #[cfg(test)]
 pub(crate) mod test_support {
