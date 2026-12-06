@@ -169,7 +169,108 @@ pub fn check_config(lookup: impl Fn(&str) -> Option<String>) -> Result<String, S
     Ok(out)
 }
 
+/// Log targets held at `warn` whatever `RUST_LOG` (the chart's `logLevel`) asks for (FS-N8,
+/// S2-01): `rmcp` logs whole MCP requests and tool results at debug and trace (the result of
+/// `create_session` carries a session token), and `tungstenite` and `tokio_tungstenite` print
+/// WebSocket frame payloads (the CDP traffic of sessions) at trace.
+pub const PINNED_LOG_TARGETS: &[&str] = &["rmcp", "tungstenite", "tokio_tungstenite"];
+
+/// Set in the environment of the process [`pin_log_filter`] re-executes.
+pub const LOG_FILTER_PINNED_ENV: &str = "FASTSTEER_LOG_FILTER_PINNED";
+
+/// `filter` (`RUST_LOG` syntax) with [`PINNED_LOG_TARGETS`] held at `warn`, and the directives
+/// removed for that. `EnvFilter` matches the most specific directive (the longest target) and,
+/// among equal ones, the last; a directive with a span or field part (`[...]`) enables every
+/// event inside the matching spans whatever their target. So directives whose target starts
+/// with a pinned target, and every directive with a span or field part, are removed, and
+/// `<target>=warn` is appended for each pinned target. Idempotent.
+pub fn pinned_log_filter(filter: &str) -> (String, Vec<String>) {
+    let mut kept = Vec::new();
+    let mut dropped = Vec::new();
+    for d in filter.split(',').map(str::trim).filter(|d| !d.is_empty()) {
+        let target = d.split('=').next().unwrap_or(d).trim();
+        let scoped = d.contains(['[', ']', '{', '}']);
+        if scoped || PINNED_LOG_TARGETS.iter().any(|t| target.starts_with(t)) {
+            if !PINNED_LOG_TARGETS.iter().any(|t| d == format!("{t}=warn")) {
+                dropped.push(d.to_string());
+            }
+        } else {
+            kept.push(d.to_string());
+        }
+    }
+    kept.extend(PINNED_LOG_TARGETS.iter().map(|t| format!("{t}=warn")));
+    (kept.join(","), dropped)
+}
+
+/// Makes `RUST_LOG` hold [`PINNED_LOG_TARGETS`] at `warn` before the log filter is built. The
+/// platform builds the filter from `RUST_LOG` itself, and this crate does not change its own
+/// environment (no `unsafe`), so when `RUST_LOG` needs a change the process re-executes itself
+/// with the pinned value (same arguments, same PID); returns only when nothing had to change.
+pub fn pin_log_filter() -> Result<(), String> {
+    let Ok(current) = std::env::var("RUST_LOG") else {
+        // Unset or not UTF-8: the platform uses the default filter, which is pinned in `run`.
+        return Ok(());
+    };
+    let (pinned, dropped) = pinned_log_filter(&current);
+    if pinned == current {
+        return Ok(());
+    }
+    if std::env::var_os(LOG_FILTER_PINNED_ENV).is_some() {
+        return Err("RUST_LOG: the pinned log filter did not survive the restart".into());
+    }
+    if !dropped.is_empty() {
+        eprintln!(
+            "faststeer: RUST_LOG: ignoring {} (span and field filters and the targets {} could log session tokens; those stay at warn)",
+            dropped.join(","),
+            PINNED_LOG_TARGETS.join(", ")
+        );
+    }
+    reexec_with_log_filter(&pinned)
+}
+
+#[cfg(unix)]
+fn reexec_with_log_filter(filter: &str) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("RUST_LOG: finding the executable to apply the log filter: {e}"))?;
+    let mut args = std::env::args_os();
+    let mut cmd = std::process::Command::new(exe);
+    if let Some(arg0) = args.next() {
+        cmd.arg0(arg0);
+    }
+    let e = cmd
+        .args(args)
+        .env("RUST_LOG", filter)
+        .env(LOG_FILTER_PINNED_ENV, "1")
+        .exec();
+    Err(format!("RUST_LOG: restarting to apply the log filter: {e}"))
+}
+
+#[cfg(not(unix))]
+fn reexec_with_log_filter(filter: &str) -> Result<(), String> {
+    Err(format!(
+        "RUST_LOG must be set to `{filter}` on this platform"
+    ))
+}
+
+/// The telemetry settings of `serve`: the platform defaults with [`PINNED_LOG_TARGETS`] held at
+/// `warn` in the default filter (see [`pin_log_filter`] for `RUST_LOG`).
+pub fn telemetry_config(format: franshub_observe::LogFormat) -> TelemetryConfig {
+    let mut tc = TelemetryConfig::new("faststeer", format);
+    tc.default_filter = pinned_log_filter(&tc.default_filter).0;
+    tc.build_info = Some((m::BUILD_INFO.to_string(), crate::VERSION.to_string()));
+    tc.histogram_buckets = m::LONG_DURATION_HISTOGRAMS
+        .iter()
+        .map(|n| (n.to_string(), LONG_DURATION_BUCKETS.to_vec()))
+        .collect();
+    tc
+}
+
 fn serve() -> ExitCode {
+    if let Err(e) = pin_log_filter() {
+        eprintln!("faststeer: {e}");
+        return ExitCode::from(EXIT_INVALID);
+    }
     let loaded = match setup::load(env) {
         Ok(l) => l,
         Err(e) => {
@@ -208,14 +309,7 @@ async fn run(loaded: setup::Loaded, replica: ReplicaEnv) -> anyhow::Result<()> {
         LogFormat::Json => franshub_observe::LogFormat::Json,
         LogFormat::Text => franshub_observe::LogFormat::Text,
     };
-    let mut tc = TelemetryConfig::new("faststeer", format);
-    tc.default_filter = format!("{},{}", tc.default_filter, crate::mcp::LOG_DIRECTIVE);
-    tc.build_info = Some((m::BUILD_INFO.to_string(), crate::VERSION.to_string()));
-    tc.histogram_buckets = m::LONG_DURATION_HISTOGRAMS
-        .iter()
-        .map(|n| (n.to_string(), LONG_DURATION_BUCKETS.to_vec()))
-        .collect();
-    let telemetry = franshub_observe::init(tc)?;
+    let telemetry = franshub_observe::init(telemetry_config(format))?;
     let out = if loaded.cfg.audit.stdout {
         AuditOut::Stdout
     } else {

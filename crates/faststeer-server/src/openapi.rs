@@ -252,7 +252,7 @@ pub fn cdp_browser_doc() {}
     get,
     path = "/api/v1/sessions/{id}/events",
     tag = "sessions",
-    description = "Audit events of one session recorded by the replica that answers, oldest first, at most 100 (live sessions and sessions recently ended there). Allowed like reading the session (owner, session token, sessions:read in the team). session.denied records are not listed; callers other than the owner see navigation URLs reduced to their origin.",
+    description = "Audit events of one session recorded by the replica that answers, oldest first, at most 100 (live sessions and sessions recently ended there). Allowed like reading the session (owner, session token, sessions:read in the team). session.denied records are not listed; callers other than the owner see navigation URLs reduced to their origin, and session-token holders do not see the pod and node names (detail.pod, detail.node of session.start).",
     params(("id" = String, Path, description = "Session id")),
     responses(
         (status = 200, description = "Events", body = SessionEventListDoc),
@@ -269,7 +269,7 @@ pub fn session_events_doc() {}
     get,
     path = "/api/v1/sessions/{id}/screencast",
     tag = "live view",
-    description = "WebSocket with the read-only live view of a Chromium session: its owner, or a member of its team with sessions:watch (session tokens cannot watch). Sign-in cookie (with Origin) or bearer token. Refused on the handshake: foreign Host 421, foreign Origin or a cookie without Origin 403, no valid credentials 401, shutting down 503. Refused after the upgrade (an LiveViewError message, then a close code, because a browser cannot read the handshake status): not allowed to watch 4403, no such session visible 4404, viewer limit 4429 (reason viewer_limit; liveView.maxViewersPerSession per session, liveView.maxViewersPerUser per user, per replica), no live view for the session 4409 (reason `live view not available for this session`) or not ready yet 4409 (reason session_not_ready), browser unreachable 1011. A request that is not a WebSocket upgrade gets these as JSON (403, 404, 429, 400). Server messages are JSON text frames: LiveViewTargets, LiveViewFrame (followed by one binary frame with the JPEG), LiveViewEnded (then close 1000), LiveViewError. The only client message is LiveViewSelect (at most 1024 bytes); anything else closes the socket with 1008, a larger message with 1009, and nothing of it reaches the browser. Frames come at most liveView.maxFps per second at most liveView.maxWidth x liveView.maxHeight; a slow viewer gets the newest frames (2 buffered, older ones dropped). Opening and closing are audited (session.view.start, session.view.end).",
+    description = "WebSocket with the read-only live view of a Chromium session: its owner, or a member of its team with sessions:watch (session tokens cannot watch). Sign-in cookie (with Origin) or bearer token. Refused on the handshake: foreign Host 421, foreign Origin or a cookie without Origin 403, no valid credentials 401, shutting down 503. Refused after the upgrade (an LiveViewError message, then a close code, because a browser cannot read the handshake status): not allowed to watch 4403, no such session visible 4404, viewer limit 4429 (reason viewer_limit; liveView.maxViewersPerSession per session and liveView.maxViewersPerUser per user are counted by each broker replica on its own, so with R replicas a session can have up to R times as many viewers), no live view for the session 4409 (reason `live view not available for this session`) or not ready yet 4409 (reason session_not_ready), browser unreachable 1011. A request that is not a WebSocket upgrade gets these as JSON (403, 404, 429, 400). Server messages are JSON text frames: LiveViewTargets, LiveViewFrame (followed by one binary frame with the JPEG), LiveViewEnded (then close 1000), LiveViewError. The only client message is LiveViewSelect (at most 1024 bytes); anything else closes the socket with 1008, a larger message with 1009, and nothing of it reaches the browser. Frames come at most liveView.maxFps per second at most liveView.maxWidth x liveView.maxHeight; a slow viewer gets the newest frames (2 buffered, older ones dropped). Viewers of the same page of a session on the same replica share one screencast of the browser. Viewers other than the owner get URLs reduced to their origin and empty page titles. Opening and closing are audited (session.view.start, session.view.end).",
     params(("id" = String, Path, description = "Session id")),
     responses(
         (status = 101, description = "Switching protocols"),
@@ -374,7 +374,7 @@ pub struct LiveViewTargetDoc {
     id: String,
     /// URL; only its origin unless the viewer owns the session.
     url: String,
-    /// Title.
+    /// Page title; empty unless the viewer owns the session (titles carry what paths carry).
     title: String,
     /// Always `page`.
     #[serde(rename = "type")]
@@ -843,7 +843,7 @@ mod tests {
         };
         assert_eq!(
             props(&doc, "AuditEvent"),
-            keys(&crate::events::view(&ev, true))
+            keys(&crate::events::view(&ev, crate::events::Reader::Owner))
         );
         let target = crate::live_view::TargetInfo {
             id: faststeer_core::ids::TargetId::parse("ABCDEF0123456789ABCDEF0123456789").unwrap(),

@@ -14,6 +14,7 @@ mod real_live_view;
 mod real_playwright;
 mod s1_poc;
 mod s1_real;
+mod s2_poc;
 mod security;
 mod sessions;
 mod socket;

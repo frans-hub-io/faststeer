@@ -5,7 +5,8 @@
 //!
 //! `session.denied` records are not kept: they name other principals and client addresses,
 //! which readers of the session must not learn (they stay in the audit sink). Callers that are
-//! not the owner see navigation URLs reduced to their origin.
+//! not the owner see navigation URLs reduced to their origin. Session-token holders do not see
+//! where the session runs: [`INFRA_KEYS`] are removed for them (principals of the team keep them).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -103,10 +104,33 @@ pub fn origin_only(url: &str) -> String {
     }
 }
 
+/// Detail keys that name the cluster's infrastructure (`session.start`): left out for
+/// session-token readers.
+pub const INFRA_KEYS: &[&str] = &["pod", "node"];
+
+/// Who reads a session's events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reader {
+    /// The session's owner: everything.
+    Owner,
+    /// Another principal allowed to read the session: navigation URLs reduced to their origin.
+    Principal,
+    /// A session-token holder: URLs reduced and no [`INFRA_KEYS`].
+    SessionToken,
+}
+
 /// The API shape of an event: the platform `AuditEvent`; `id` numbers the events this replica
 /// kept (increasing, per replica).
-pub fn view(e: &AuditEvent, owner: bool) -> Value {
+pub fn view(e: &AuditEvent, reader: Reader) -> Value {
+    let owner = reader == Reader::Owner;
     let mut detail = e.detail.clone();
+    if reader == Reader::SessionToken
+        && let Some(d) = detail.as_object_mut()
+    {
+        for k in INFRA_KEYS {
+            d.remove(*k);
+        }
+    }
     if !owner
         && e.action == action::NAVIGATION_REQUESTED
         && let Some(u) = detail.get("url").and_then(Value::as_str).map(origin_only)
@@ -143,16 +167,17 @@ pub async fn list(State(s): State<AppState>, Path(id): Path<String>, req: Reques
         Ok(a) => a,
         Err(r) => return refusal::json(&r),
     };
-    let owner = a
-        .principal
-        .as_ref()
-        .is_some_and(|p| session_auth::is_owner(&s, p, &a.record));
+    let reader = match a.principal.as_ref() {
+        None => Reader::SessionToken,
+        Some(p) if session_auth::is_owner(&s, p, &a.record) => Reader::Owner,
+        Some(_) => Reader::Principal,
+    };
     let items: Vec<Value> = s
         .hooks
         .events()
         .of(&a.record.spec.id)
         .iter()
-        .map(|e| view(e, owner))
+        .map(|e| view(e, reader))
         .collect();
     let mut r = (StatusCode::OK, axum::Json(json!({"items": items}))).into_response();
     r.headers_mut()
@@ -203,14 +228,44 @@ mod tests {
     fn navigation_urls_are_origins_for_non_owners() {
         let id = SessionId::generate();
         let n = ev("navigation.requested", &id);
-        assert_eq!(view(&n, false)["detail"]["url"], "https://example.com");
         assert_eq!(
-            view(&n, true)["detail"]["url"],
+            view(&n, Reader::Principal)["detail"]["url"],
+            "https://example.com"
+        );
+        assert_eq!(
+            view(&n, Reader::SessionToken)["detail"]["url"],
+            "https://example.com"
+        );
+        assert_eq!(
+            view(&n, Reader::Owner)["detail"]["url"],
             "https://example.com/private/path?q=1"
         );
-        assert_eq!(view(&n, true)["id"], 0);
+        assert_eq!(view(&n, Reader::Owner)["id"], 0);
         assert_eq!(origin_only("about:blank"), "about:blank");
         assert_eq!(origin_only("data:text/html,secret"), "data:");
         assert_eq!(origin_only("not a url"), "");
+    }
+
+    /// I-02: session-token readers do not learn the pod and node; principals do.
+    #[test]
+    fn session_token_readers_do_not_see_pod_and_node() {
+        let id = SessionId::generate();
+        let mut e = ev("session.start", &id);
+        e.detail =
+            json!({"sessionId": id.as_str(), "pod": "fs-abc", "node": "node-1", "warm": false});
+        let v = view(&e, Reader::SessionToken);
+        assert!(
+            v["detail"].get("pod").is_none() && v["detail"].get("node").is_none(),
+            "{v}"
+        );
+        assert_eq!(v["detail"]["warm"], false);
+        assert_eq!(v["detail"]["sessionId"], id.as_str());
+        for r in [Reader::Owner, Reader::Principal] {
+            let v = view(&e, r);
+            assert_eq!(
+                (v["detail"]["pod"].as_str(), v["detail"]["node"].as_str()),
+                (Some("fs-abc"), Some("node-1"))
+            );
+        }
     }
 }

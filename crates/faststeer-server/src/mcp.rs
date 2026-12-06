@@ -8,8 +8,8 @@
 //! authorised exactly like its REST route (§3.2: the same functions run). A refused call is a
 //! JSON-RPC error whose `data` is `{"code": <§2.6 code>, "details"?}`; messages never carry a
 //! session token. `create_session` returns the session token inside `cdpWebSocketUrl` (the only
-//! place it appears; `rmcp` itself logs tool results at debug, so the default log filter keeps it
-//! at `warn`: [`LOG_DIRECTIVE`]).
+//! place it appears; `rmcp` itself logs tool results at debug, so `serve` holds it at `warn`
+//! whatever `RUST_LOG` says: [`crate::cli::PINNED_LOG_TARGETS`]).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -42,11 +42,6 @@ use crate::redact::scrub_tokens;
 use crate::refusal;
 use crate::sessions::{self, CreateSession};
 use crate::state::AppState;
-
-/// Log filter directive added to the default filter: `rmcp` logs whole tool results at debug
-/// and trace, and the result of `create_session` carries a session token. With `RUST_LOG` set,
-/// keep `rmcp` at `warn` or above.
-pub const LOG_DIRECTIVE: &str = "rmcp=warn";
 
 /// Route of the MCP endpoint.
 pub const ROUTE: &str = "/mcp";
