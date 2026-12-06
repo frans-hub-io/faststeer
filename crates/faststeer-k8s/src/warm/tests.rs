@@ -1262,3 +1262,278 @@ fn quantities_compare_by_value() {
         assert_eq!(quantity_millis(bad), None, "{bad}");
     }
 }
+
+/// The warm pod of the kind cluster test (agnhost stands in for the Playwright server, no init
+/// containers, live view off) as built and hooked.
+fn cluster_test_warm_pod(c: &Config, name: &str) -> Pod {
+    let mut p = build_warm_pod("playwright-1.65", c, name, "faststeer-wa").unwrap();
+    let s = p.spec.as_mut().unwrap();
+    s.init_containers = None;
+    s.containers[0].command = None;
+    s.containers[0].args = Some(vec!["netexec".into(), "--http-port=3000".into()]);
+    p
+}
+
+fn cluster_test_config() -> Config {
+    let mut c = cfg();
+    c.sessions.service_account_name = "default".into();
+    c.playwright.live_view = false;
+    c.playwright.versions[0].image = AGNHOST.into();
+    c.playwright.versions[0].server_image = AGNHOST.into();
+    c.playwright.versions[0].browsers = vec![BrowserName::Chromium];
+    c
+}
+
+const AGNHOST: &str = "registry.k8s.io/e2e-test-images/agnhost:2.53";
+
+/// Regression (kind, Kubernetes 1.36, night 4): every warm pod of the cluster test was deleted
+/// right after its create, because the comparison added `initContainers: null` to a pod without
+/// init containers and then found it "different". `created` is the spec a real 1.36.7 API
+/// server stored for that pod (requests defaulted from limits, no `procMount`, no
+/// `supplementalGroupsPolicy`); the checks at create and at claim both accept it, and still
+/// refuse a node chosen at create.
+#[test]
+fn a_warm_pod_without_init_containers_as_a_real_1_36_api_server_stores_it() {
+    let c = cluster_test_config();
+    let name = warm_pod_name(&c.sessions.instance, "playwright-1.65", 0);
+    let sent = cluster_test_warm_pod(&c, &name);
+    let mut created = sent.clone();
+    created.metadata.uid = Some("ecebf832-4273-4cf3-983f-88df9a00e2be".into());
+    created.spec = Some(
+        serde_json::from_value(json!({
+            "activeDeadlineSeconds": 90060,
+            "automountServiceAccountToken": false,
+            "containers": [
+                {
+                    "args": [
+                        "netexec",
+                        "--http-port=3000"
+                    ],
+                    "env": [
+                        {
+                            "name": "HOME",
+                            "value": "/tmp"
+                        },
+                        {
+                            "name": "KUBERNETES_SERVICE_HOST"
+                        },
+                        {
+                            "name": "KUBERNETES_SERVICE_PORT"
+                        },
+                        {
+                            "name": "KUBERNETES_SERVICE_PORT_HTTPS"
+                        },
+                        {
+                            "name": "KUBERNETES_PORT"
+                        },
+                        {
+                            "name": "KUBERNETES_PORT_443_TCP"
+                        },
+                        {
+                            "name": "KUBERNETES_PORT_443_TCP_PROTO"
+                        },
+                        {
+                            "name": "KUBERNETES_PORT_443_TCP_PORT"
+                        },
+                        {
+                            "name": "KUBERNETES_PORT_443_TCP_ADDR"
+                        }
+                    ],
+                    "image": "registry.k8s.io/e2e-test-images/agnhost:2.53",
+                    "imagePullPolicy": "IfNotPresent",
+                    "livenessProbe": {
+                        "failureThreshold": 3,
+                        "periodSeconds": 10,
+                        "successThreshold": 1,
+                        "tcpSocket": {
+                            "port": 3000
+                        },
+                        "timeoutSeconds": 1
+                    },
+                    "name": "browser",
+                    "ports": [
+                        {
+                            "containerPort": 3000,
+                            "name": "playwright",
+                            "protocol": "TCP"
+                        }
+                    ],
+                    "readinessProbe": {
+                        "failureThreshold": 60,
+                        "periodSeconds": 1,
+                        "successThreshold": 1,
+                        "tcpSocket": {
+                            "port": 3000
+                        },
+                        "timeoutSeconds": 1
+                    },
+                    "resources": {
+                        "limits": {
+                            "cpu": "2",
+                            "ephemeral-storage": "1Gi",
+                            "memory": "1Gi"
+                        },
+                        "requests": {
+                            "cpu": "250m",
+                            "ephemeral-storage": "1Gi",
+                            "memory": "384Mi"
+                        }
+                    },
+                    "securityContext": {
+                        "allowPrivilegeEscalation": false,
+                        "capabilities": {
+                            "drop": [
+                                "ALL"
+                            ]
+                        },
+                        "readOnlyRootFilesystem": true
+                    },
+                    "startupProbe": {
+                        "failureThreshold": 60,
+                        "periodSeconds": 1,
+                        "successThreshold": 1,
+                        "tcpSocket": {
+                            "port": 3000
+                        },
+                        "timeoutSeconds": 1
+                    },
+                    "terminationMessagePath": "/dev/termination-log",
+                    "terminationMessagePolicy": "File",
+                    "volumeMounts": [
+                        {
+                            "mountPath": "/tmp",
+                            "name": "tmp"
+                        },
+                        {
+                            "mountPath": "/dev/shm",
+                            "name": "shm"
+                        },
+                        {
+                            "mountPath": "/faststeer",
+                            "name": "faststeer",
+                            "readOnly": true
+                        }
+                    ]
+                }
+            ],
+            "dnsPolicy": "ClusterFirst",
+            "enableServiceLinks": false,
+            "preemptionPolicy": "PreemptLowerPriority",
+            "priority": 0,
+            "restartPolicy": "Never",
+            "schedulerName": "default-scheduler",
+            "securityContext": {
+                "fsGroup": 1001,
+                "runAsGroup": 1001,
+                "runAsNonRoot": true,
+                "runAsUser": 1001,
+                "seccompProfile": {
+                    "type": "RuntimeDefault"
+                }
+            },
+            "serviceAccount": "default",
+            "serviceAccountName": "default",
+            "terminationGracePeriodSeconds": 3,
+            "tolerations": [
+                {
+                    "effect": "NoExecute",
+                    "key": "node.kubernetes.io/not-ready",
+                    "operator": "Exists",
+                    "tolerationSeconds": 300
+                },
+                {
+                    "effect": "NoExecute",
+                    "key": "node.kubernetes.io/unreachable",
+                    "operator": "Exists",
+                    "tolerationSeconds": 300
+                }
+            ],
+            "volumes": [
+                {
+                    "emptyDir": {
+                        "sizeLimit": "512Mi"
+                    },
+                    "name": "tmp"
+                },
+                {
+                    "emptyDir": {
+                        "medium": "Memory",
+                        "sizeLimit": "256Mi"
+                    },
+                    "name": "shm"
+                },
+                {
+                    "emptyDir": {
+                        "sizeLimit": "64Mi"
+                    },
+                    "name": "faststeer"
+                }
+            ]
+        }))
+        .unwrap(),
+    );
+    created.status =
+        Some(serde_json::from_value(json!({"phase": "Pending", "qosClass": "Burstable"})).unwrap());
+    assert_eq!(runs_as_created(&created, &sent), Ok(()));
+
+    // Scheduled and Ready: claimable by a request whose own pod is the same.
+    let now = Utc::now();
+    let mut want = build_session_pod(&request(&c), &c, now).unwrap();
+    {
+        let s = want.spec.as_mut().unwrap();
+        s.init_containers = None;
+        s.containers[0].command = None;
+        s.containers[0].args = Some(vec!["netexec".into(), "--http-port=3000".into()]);
+    }
+    let shape = shape_digest(&want);
+    assert_eq!(shape, shape_digest(&sent));
+    let mut live = created.clone();
+    live.metadata
+        .annotations
+        .get_or_insert_with(Default::default)
+        .insert(WARM_SHAPE_ANNOTATION.into(), shape.clone());
+    live.metadata.creation_timestamp = Some(kt(now - chrono::Duration::seconds(30)));
+    live.spec.as_mut().unwrap().node_name = Some("faststeer-cluster-control-plane".into());
+    let t = (now - chrono::Duration::seconds(30)).to_rfc3339();
+    live.status = Some(
+        serde_json::from_value(
+            json!({"phase": "Running", "podIP": "10.244.0.17", "startTime": t,
+            "conditions": [{"type": "PodScheduled", "status": "True", "lastTransitionTime": t},
+                           {"type": "Ready", "status": "True", "lastTransitionTime": t}]}),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        claim_check(&live, "playwright-1.65", &shape, &want, now),
+        Ok(())
+    );
+
+    let mut at_create = created.clone();
+    at_create.spec.as_mut().unwrap().node_name = Some("faststeer-cluster-control-plane".into());
+    assert_eq!(
+        runs_as_created(&at_create, &sent),
+        Err("nodeName set at create".into())
+    );
+    let mut extra = created.clone();
+    extra.spec.as_mut().unwrap().containers[0].tty = Some(true);
+    assert!(runs_as_created(&extra, &sent).is_err());
+}
+
+/// Diagnostics never carry a DevTools key, whatever its form.
+#[test]
+fn spec_for_log_masks_every_devtools_key() {
+    let c = cfg();
+    let mut p = build_session_pod(&request(&c), &c, Utc::now()).unwrap();
+    let key = crate::pod::devtools_key_of(&p).unwrap().to_string();
+    let log = spec_for_log(&p);
+    assert!(!log.contains(&key) && log.contains(DEVTOOLS_KEY_MASK));
+    let e = p.spec.as_mut().unwrap().containers[0]
+        .env
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|e| e.name == faststeer_core::model::DEVTOOLS_KEY_ENV)
+        .unwrap();
+    e.value = Some("NOT-A-KEY-BUT-SECRET".into());
+    assert!(!spec_for_log(&p).contains("NOT-A-KEY-BUT-SECRET"));
+}

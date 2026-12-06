@@ -21,7 +21,7 @@ use crate::record::try_record_from_pod;
 use crate::seal::{is_bound, seal_pod};
 use crate::warm::{
     MAX_CLAIM_ATTEMPTS, PlanInput, WARM_SHAPE_ANNOTATION, WarmDelete, WarmPod, claim_check,
-    claim_patch, free_ordinal, plan, runs_as_created, shape_digest, warm_pod_name,
+    claim_patch, free_ordinal, plan, runs_as_created, shape_digest, spec_for_log, warm_pod_name,
 };
 
 /// Interval of the replenish loop when nothing wakes it.
@@ -317,6 +317,12 @@ impl KubeBackend {
         };
         if sealed.is_err() {
             let name = created.metadata.name.as_deref().unwrap_or_default();
+            tracing::debug!(
+                pod = %name,
+                sent = %spec_for_log(sent),
+                created = %spec_for_log(&created),
+                "the warm pod as sent and as the API server returned it"
+            );
             if let Err(e) = self.delete_pod(name, created.metadata.uid.as_deref()).await {
                 tracing::warn!(pod = %name, error = %e, "could not delete a warm pod; the reaper deletes it");
             }

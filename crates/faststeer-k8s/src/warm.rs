@@ -157,6 +157,27 @@ fn mask_devtools_key(spec: &mut Value) {
     }
 }
 
+/// The spec of `pod` as JSON for diagnostics, with every DevTools key value replaced (well
+/// formed or not), so a log line never carries one.
+pub fn spec_for_log(pod: &Pod) -> String {
+    let mut v = serde_json::to_value(&pod.spec).unwrap_or(Value::Null);
+    for list in ["initContainers", "containers"] {
+        let cs = v.get_mut(list).and_then(Value::as_array_mut);
+        for c in cs.into_iter().flatten() {
+            let env = c.get_mut("env").and_then(Value::as_array_mut);
+            for e in env.into_iter().flatten() {
+                if e["name"] == faststeer_core::model::DEVTOOLS_KEY_ENV
+                    && let Some(m) = e.as_object_mut()
+                {
+                    m.insert("value".into(), json!(DEVTOOLS_KEY_MASK));
+                    m.remove("valueFrom");
+                }
+            }
+        }
+    }
+    v.to_string()
+}
+
 /// A Kubernetes quantity as an exact number of milli-units (rounded up below that), so `1000m`,
 /// `1` and `1e3m` or `1Gi` and `1024Mi` compare equal; `None` when it does not parse.
 fn quantity_millis(q: &str) -> Option<i128> {
@@ -443,7 +464,11 @@ fn first_difference(path: &str, a: &Value, b: &Value) -> Option<String> {
 /// removed, so the comparison sees the tag; any other image stays as it is.
 fn strip_appended_digests(live: &mut Value, want: &Value) {
     for list in ["initContainers", "containers"] {
-        let (Some(l), Some(w)) = (live[list].as_array_mut(), want[list].as_array()) else {
+        // `get_mut`, not `live[list]`: indexing would add `null` for a list the pod lacks.
+        let (Some(l), Some(w)) = (
+            live.get_mut(list).and_then(Value::as_array_mut),
+            want.get(list).and_then(Value::as_array),
+        ) else {
             continue;
         };
         for (lc, wc) in l.iter_mut().zip(w) {

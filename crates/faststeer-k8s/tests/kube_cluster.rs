@@ -129,6 +129,45 @@ async fn cleanup(client: Client, ns: &str, instance: &str) {
         .await;
 }
 
+/// Writes the broker's own log lines (`faststeer_k8s`, debug and above) to the test output, so a
+/// failure in CI shows why the broker skipped, deleted or refused something.
+struct BrokerLog;
+
+struct Fields(String);
+
+impl tracing::field::Visit for Fields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0.insert_str(0, &format!("{value:?} "));
+        } else {
+            self.0.push_str(&format!("{}={value:?} ", field.name()));
+        }
+    }
+}
+
+impl tracing::Subscriber for BrokerLog {
+    fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
+        m.target().starts_with("faststeer_k8s") && *m.level() <= tracing::Level::DEBUG
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, e: &tracing::Event<'_>) {
+        let mut f = Fields(String::new());
+        e.record(&mut f);
+        eprintln!(
+            "[broker {} {}] {}",
+            e.metadata().level(),
+            e.metadata().target(),
+            f.0.trim_end()
+        );
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 async fn run_gated<F, Fut>(name: &str, f: F)
 where
     F: FnOnce(Client, String, String) -> Fut,
@@ -140,6 +179,7 @@ where
         );
         return;
     };
+    let _ = tracing::subscriber::set_global_default(BrokerLog);
     let client = client(&path).await;
     let instance = format!("fs-it-{}", &SessionId::generate().as_str()[..8]);
     let run = tokio::spawn(f(client.clone(), ns.clone(), instance.clone())).await;
@@ -393,6 +433,7 @@ async fn attach_idle_and_cdp(client: Client, ns: String, instance: String) {
     let CreateOutcome::Created(_) = b.create(&c).await.expect("create cdp") else {
         panic!("no slot for the CDP session");
     };
+    let cdp_started = std::time::Instant::now();
     let ready = match b.wait_ready(&c.id, Duration::from_secs(240)).await {
         Ok(ready) => ready,
         Err(e) => {
@@ -413,6 +454,7 @@ async fn attach_idle_and_cdp(client: Client, ns: String, instance: String) {
             panic!("the CDP session did not become ready: {e:?}\n{logs}");
         }
     };
+    eprintln!("CDP session ready after {:?}", cdp_started.elapsed());
     assert_eq!(ready.spec.image.port, faststeer_k8s::DEVTOOLS_PORT);
     let live = pods.get(&c.id.pod_name()).await.expect("cdp pod");
     let browser = &live.spec.as_ref().expect("spec").containers[0];
@@ -446,30 +488,45 @@ async fn attach_idle_and_cdp(client: Client, ns: String, instance: String) {
             broker_image.as_deref()
         )]
     );
-    // Without the key nothing answers, not even through the API server's pod proxy.
-    let path = format!(
-        "/api/v1/namespaces/{ns}/pods/{}:{}/proxy/json/version",
-        c.id.pod_name(),
-        faststeer_k8s::DEVTOOLS_PORT
-    );
-    let unkeyed = client
-        .request_text(http::Request::get(path).body(Vec::new()).expect("request"))
-        .await;
-    assert!(
-        unkeyed
-            .as_ref()
-            .map_or(true, |b| !b.contains("webSocketDebuggerUrl")),
-        "{unkeyed:?}"
-    );
+    // With the key the forwarder relays to Chrome, with another key nothing answers. Checked
+    // first, while the session is surely alive: an explicit session nobody attaches to is
+    // ended as idle after 300 s, and slow steps before this check once let that happen.
     if let Some(ip) = ready.pod_ip
         && std::env::var("FASTSTEER_TEST_POD_NETWORK").is_ok_and(|v| v == "1")
     {
         let addr = std::net::SocketAddr::new(ip, faststeer_k8s::DEVTOOLS_PORT);
         let t = Duration::from_secs(5);
-        assert!(faststeer_k8s::json_version_answers(addr, Some(key), t).await);
+        if !faststeer_k8s::json_version_answers(addr, Some(key), t).await {
+            panic!(
+                "the forwarder did not relay a keyed /json/version {:?} after the create\n{}",
+                cdp_started.elapsed(),
+                cdp_diagnostics(&b, &pods, &c.id, addr, key).await
+            );
+        }
         let wrong = "0".repeat(64);
         assert!(!faststeer_k8s::json_version_answers(addr, Some(&wrong), t).await);
         assert_eq!(b.devtools_key(addr).as_deref(), Some(key));
+    }
+    // Without the key nothing answers, not even through the API server's pod proxy. The
+    // request is bounded: no answer at all is as good as a refusal.
+    let path = format!(
+        "/api/v1/namespaces/{ns}/pods/{}:{}/proxy/json/version",
+        c.id.pod_name(),
+        faststeer_k8s::DEVTOOLS_PORT
+    );
+    let proxy_started = std::time::Instant::now();
+    let unkeyed = tokio::time::timeout(
+        Duration::from_secs(20),
+        client.request_text(http::Request::get(path).body(Vec::new()).expect("request")),
+    )
+    .await;
+    eprintln!(
+        "unkeyed /json/version through the API server proxy: {:?} after {:?}",
+        unkeyed.as_ref().map(|r| r.as_ref().map(|b| b.len())),
+        proxy_started.elapsed()
+    );
+    if let Ok(Ok(body)) = &unkeyed {
+        assert!(!body.contains("webSocketDebuggerUrl"), "{body}");
     }
     b.attach(&c.id).await.expect("attach cdp");
     b.detach(&c.id).await.expect("detach cdp");
@@ -555,8 +612,8 @@ fn warm_request(cfg: &Config, replica: &str) -> SessionSpec {
     s
 }
 
-async fn warm_ready(b: &KubeBackend, want: u32, what: &str) {
-    tokio::time::timeout(Duration::from_secs(180), async {
+async fn warm_ready(b: &KubeBackend, pods: &Api<Pod>, want: u32, what: &str) {
+    let ok = tokio::time::timeout(Duration::from_secs(180), async {
         loop {
             if b.status().warm.first().is_some_and(|w| w.ready >= want) {
                 return;
@@ -564,8 +621,39 @@ async fn warm_ready(b: &KubeBackend, want: u32, what: &str) {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     })
-    .await
-    .unwrap_or_else(|_| panic!("{what}: no Ready warm pod within 180 seconds"));
+    .await;
+    if ok.is_err() {
+        // The broker's own lines above say why it skipped or deleted warm pods; these are the
+        // warm pods as the API server has them now (DevTools keys masked).
+        let selector = "faststeer.franshub.io/warm=true";
+        let dump: Vec<String> = pods
+            .list(&ListParams::default().labels(selector))
+            .await
+            .map(|l| l.items)
+            .unwrap_or_default()
+            .iter()
+            .map(|p| {
+                format!(
+                    "{} uid={:?} deleting={} seal={:?} status={}\nspec={}",
+                    p.metadata.name.as_deref().unwrap_or_default(),
+                    p.metadata.uid,
+                    p.metadata.deletion_timestamp.is_some(),
+                    annotations(p).get("faststeer.franshub.io/seal").map(|v| v
+                        .split('.')
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .join(".")),
+                    serde_json::to_string(&p.status).unwrap_or_default(),
+                    faststeer_k8s::warm::spec_for_log(p)
+                )
+            })
+            .collect();
+        panic!(
+            "{what}: no Ready warm pod within 180 seconds; pool {:?}\nwarm pods in the cluster:\n{}",
+            b.status().warm,
+            dump.join("\n")
+        );
+    }
 }
 
 async fn warm_pool(client: Client, ns: String, instance: String) {
@@ -618,8 +706,8 @@ async fn warm_pool(client: Client, ns: String, instance: String) {
     };
 
     // Both replicas replenish one pool of one pod: the names collide instead of overshooting.
-    warm_ready(&a, 1, "first fill").await;
-    warm_ready(&b, 1, "first fill seen by the second replica").await;
+    warm_ready(&a, &pods, 1, "first fill").await;
+    warm_ready(&b, &pods, 1, "first fill seen by the second replica").await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     let warm = warm_pods().await;
     let live: Vec<&Pod> = warm
@@ -725,7 +813,7 @@ async fn warm_pool(client: Client, ns: String, instance: String) {
     );
 
     // The pool is replenished under another name.
-    warm_ready(&a, 1, "replenish").await;
+    warm_ready(&a, &pods, 1, "replenish").await;
     let fresh = warm_pods().await;
     assert!(
         fresh
@@ -814,6 +902,70 @@ async fn warm_pool(client: Client, ns: String, instance: String) {
     );
     let _ = pods.delete(&warm_name, &DeleteParams::default()).await;
     shutdown.cancel();
+}
+
+/// What the broker and the cluster say about a CDP session whose keyed check failed.
+async fn cdp_diagnostics(
+    b: &KubeBackend,
+    pods: &Api<Pod>,
+    id: &SessionId,
+    addr: std::net::SocketAddr,
+    key: &str,
+) -> String {
+    let mut out = String::new();
+    let rec = b.get(id);
+    out.push_str(&format!(
+        "record: state={:?} pod_ip={:?} end_reason={:?}\n",
+        rec.as_ref().map(|r| r.state),
+        rec.as_ref().and_then(|r| r.pod_ip),
+        rec.as_ref().and_then(|r| r.end_reason)
+    ));
+    out.push_str(&format!(
+        "broker key for {addr}: {}\n",
+        match b.devtools_key(addr) {
+            Some(k) if k == key => "the pod's key",
+            Some(_) => "ANOTHER key",
+            None => "none",
+        }
+    ));
+    match pods.get_opt(&id.pod_name()).await {
+        Ok(Some(p)) => {
+            let s = p.status.clone().unwrap_or_default();
+            out.push_str(&format!(
+                "pod: phase={:?} podIP={:?} deleting={} conditions={:?}\n",
+                s.phase,
+                s.pod_ip,
+                p.metadata.deletion_timestamp.is_some(),
+                s.conditions
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|c| format!("{}={}", c.type_, c.status))
+                    .collect::<Vec<_>>()
+            ));
+            out.push_str(&format!(
+                "key in the pod now: {}\n",
+                if faststeer_k8s::devtools_key_of(&p) == Some(key) {
+                    "the same"
+                } else {
+                    "DIFFERENT"
+                }
+            ));
+        }
+        Ok(None) => out.push_str("pod: gone\n"),
+        Err(e) => out.push_str(&format!("pod: {e}\n")),
+    }
+    let params = kube::api::LogParams {
+        container: Some("browser".into()),
+        tail_lines: Some(40),
+        ..Default::default()
+    };
+    out.push_str(&format!(
+        "browser log:\n{}",
+        pods.logs(&id.pod_name(), &params)
+            .await
+            .unwrap_or_else(|e| format!("<no logs: {e}>"))
+    ));
+    out
 }
 
 /// The seal key of the warm pool test's replicas.
