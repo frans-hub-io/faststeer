@@ -21,7 +21,10 @@ env:
   RUST_TOOLCHAIN: 1.99.1
   NODE_VERSION: 24.22.3
   HELM_VERSION: v3.22.1
-  HELM_UNITTEST_VERSION: v1.2.1
+  HELM_UNITTEST_VERSION: 1.2.1
+  HELM_UNITTEST_SHA256: 48e86ecc1467b009630e5954375e5d8494139f73b466df5fe8c04fa45b634939
+  CARGO_DENY_VERSION: 0.22.3
+  CARGO_DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
   KUBECONFORM_VERSION: v0.8.0
   KUBECONFORM_SHA256: 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883
   CILIUM_VERSION: 1.20.5
@@ -29,7 +32,6 @@ env:
   KIND_VERSION: v0.33.0
   KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
   KUBERNETES_SCHEMA_VERSIONS: 1.36.0
-  MKDOCS_MATERIAL_VERSION: 9.8.1
   NO_MKDOCS_2_WARNING: "1"
   npm_config_fetch_retries: "5"
   npm_config_fetch_retry_mintimeout: "20000"
@@ -113,6 +115,27 @@ jobs:
       - name: test
         run: cargo test --workspace --locked --no-fail-fast
 
+  deny:
+    name: cargo-deny
+    needs: detect
+    if: needs.detect.outputs.workspace == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: install cargo-deny
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/fetch.sh" sha256 "$CARGO_DENY_SHA256" "$RUNNER_TEMP/cargo-deny.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          tar -xzf "$RUNNER_TEMP/cargo-deny.tar.gz" -C "$RUNNER_TEMP" --strip-components=1 "cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl/cargo-deny"
+          sudo install -m 0755 "$RUNNER_TEMP/cargo-deny" /usr/local/bin/cargo-deny
+      - name: advisories, bans, licenses, sources
+        run: cargo-deny --locked check advisories bans licenses sources
+
   helm:
     name: helm lint, unittest, kubeconform
     runs-on: ubuntu-24.04
@@ -136,7 +159,11 @@ jobs:
           done
       - name: unit tests
         run: |
-          bash "$GITHUB_WORKSPACE/.github/scripts/retry.sh" helm plugin install https://github.com/helm-unittest/helm-unittest.git --version "$HELM_UNITTEST_VERSION"
+          bash "$GITHUB_WORKSPACE/.github/scripts/fetch.sh" sha256 "$HELM_UNITTEST_SHA256" "$RUNNER_TEMP/helm-unittest.tgz" \
+            "https://github.com/helm-unittest/helm-unittest/releases/download/v${HELM_UNITTEST_VERSION}/helm-unittest-linux-amd64-${HELM_UNITTEST_VERSION}.tgz"
+          plugin_dir="$(helm env HELM_PLUGINS)/unittest"
+          mkdir -p "$plugin_dir"
+          tar -xzf "$RUNNER_TEMP/helm-unittest.tgz" -C "$plugin_dir"
           helm unittest .
       - name: install kubeconform
         run: |
@@ -150,7 +177,9 @@ jobs:
             out="$RUNNER_TEMP/render/$(basename "$f")"
             helm template faststeer . --namespace qa -f "$f" \
               --kube-version 1.36.0 \
-              --api-versions gateway.networking.k8s.io/v1 > "$out"
+              --api-versions gateway.networking.k8s.io/v1 \
+              --api-versions admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy \
+              --api-versions admissionregistration.k8s.io/v1/ValidatingAdmissionPolicyBinding > "$out"
             for k in $KUBERNETES_SCHEMA_VERSIONS; do
               echo "::group::kubeconform $f kubernetes $k"
               "$RUNNER_TEMP/kubeconform" -strict -summary -kubernetes-version "$k" \
@@ -172,7 +201,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.13"
-      - run: bash .github/scripts/retry.sh pip install "mkdocs-material==${MKDOCS_MATERIAL_VERSION}"
+      - run: bash .github/scripts/retry.sh pip install --require-hashes --no-deps -r .github/requirements/docs.txt
       - run: mkdocs build --strict
 
   kind-slice:

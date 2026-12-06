@@ -1,7 +1,7 @@
 {{- $root := . -}}
 {{- $s := .Values.networkPolicy.sessions -}}
 {{- if $s.enabled }}
-{{- $except := concat $s.deniedCIDRs $s.clusterCIDRs $s.serviceCIDRs $s.nodeCIDRs -}}
+{{- $except := include "faststeer.egressExcept" $root | fromJson -}}
 {{- range $team := .Values.teams }}
 {{- $egress := default dict $team.egress -}}
 {{- $internet := include "faststeer.teamInternet" (dict "root" $root "team" $team) -}}
@@ -31,19 +31,21 @@ spec:
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
-            {{- if $except }}
+            {{- if $except.v4 }}
             except:
-              {{- range $except }}
+              {{- range $except.v4 }}
               - {{ . }}
               {{- end }}
             {{- end }}
         {{- if $s.ipv6 }}
         - ipBlock:
             cidr: ::/0
+            {{- if $except.v6 }}
             except:
-              - fc00::/7
-              - fe80::/10
-              - ::1/128
+              {{- range $except.v6 }}
+              - {{ . }}
+              {{- end }}
+            {{- end }}
         {{- end }}
     {{- end }}
     {{- range $rule := $rules }}

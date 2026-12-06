@@ -69,16 +69,33 @@ networkPolicy:
     enabled: true
     ports:
       - 3000
-      - 9222
     egress:
       internet: true
+    cdpPort: 9222
     deniedCIDRs:
+      - 0.0.0.0/8
       - 10.0.0.0/8
-      - 172.16.0.0/12
-      - 192.168.0.0/16
       - 100.64.0.0/10
-      - 169.254.0.0/16
       - 127.0.0.0/8
+      - 169.254.0.0/16
+      - 172.16.0.0/12
+      - 192.0.0.0/24
+      - 192.168.0.0/16
+      - 198.18.0.0/15
+      - 224.0.0.0/4
+      - 240.0.0.0/4
+    deniedCIDRsV6:
+      - ::/128
+      - ::1/128
+      - ::ffff:0:0/96
+      - 64:ff9b::/96
+      - 64:ff9b:1::/48
+      - 100::/64
+      - 2001::/32
+      - 2002::/16
+      - fc00::/7
+      - fe80::/10
+      - ff00::/8
     clusterCIDRs: []
     serviceCIDRs: []
     nodeCIDRs: []
@@ -90,12 +107,26 @@ networkPolicy:
   broker:
     enabled: true
     ingressFrom: []
-    metricsFrom: []
+    metricsFrom:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: monitoring
+    fromEntities: []
   cilium:
     enabled: false
 
 rbac:
   nodeRead: false
+
+security:
+  requireSeparateSessionsNamespace: false
+  requireImageDigests: false
+  admissionPolicy:
+    enabled: auto
+    secrets: true
+    validationActions:
+      - Deny
+    extraImages: []
 
 prepull:
   enabled: true

@@ -1,0 +1,111 @@
+{{- if include "faststeer.admissionEnabled" . }}
+{{- $ap := .Values.security.admissionPolicy -}}
+{{- $fullname := include "faststeer.fullname" . -}}
+{{- $sa := include "faststeer.serviceAccountName" . -}}
+{{- $brokerUser := printf "system:serviceaccount:%s:%s" .Release.Namespace $sa -}}
+{{- $sessionsNs := include "faststeer.sessionsNamespace" . -}}
+{{- $images := list (include "faststeer.image" .) -}}
+{{- range .Values.config.playwright.versions -}}
+{{- $images = concat $images (list .image .serverImage) -}}
+{{- end -}}
+{{- $cdp := default dict .Values.config.cdp -}}
+{{- if $cdp.image -}}{{- $images = append $images $cdp.image -}}{{- end -}}
+{{- $images = uniq (concat $images $ap.extraImages) -}}
+{{- $name := printf "%s-%s-session-pods" $fullname .Release.Namespace -}}
+{{- $lbl := "faststeer.franshub.io" -}}
+{{- $containerRule := `has(c.securityContext) && has(c.securityContext.allowPrivilegeEscalation) && c.securityContext.allowPrivilegeEscalation == false && (!has(c.securityContext.privileged) || c.securityContext.privileged == false) && has(c.securityContext.readOnlyRootFilesystem) && c.securityContext.readOnlyRootFilesystem == true && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && 'ALL' in c.securityContext.capabilities.drop && !has(c.securityContext.capabilities.add) && (!has(c.securityContext.runAsNonRoot) || c.securityContext.runAsNonRoot == true) && (!has(c.securityContext.runAsUser) || c.securityContext.runAsUser != 0) && (!has(c.securityContext.seccompProfile) || c.securityContext.seccompProfile.type == 'RuntimeDefault') && (!has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0)) && !has(c.envFrom) && (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !(has(e.valueFrom.secretKeyRef) || has(e.valueFrom.configMapKeyRef)))) && c.image in variables.allowedImages` -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "faststeer.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: broker-service-account
+      expression: {{ printf "request.userInfo.username == %s" ($brokerUser | toJson) | quote }}
+  variables:
+    - name: allowedImages
+      expression: {{ $images | toJson | quote }}
+  validations:
+    - expression: {{ printf "has(object.metadata.name) && object.metadata.name.startsWith('fs-')" | quote }}
+      message: session pods are named fs-<id>
+    - expression: {{ printf "has(object.metadata.labels) && 'app.kubernetes.io/managed-by' in object.metadata.labels && object.metadata.labels['app.kubernetes.io/managed-by'] == 'faststeer' && '%s/session' in object.metadata.labels && object.metadata.labels['%s/session'] == 'true' && '%s/schema' in object.metadata.labels && '%s/instance' in object.metadata.labels && object.metadata.labels['%s/instance'] == %s && ('%s/probe' in object.metadata.labels || ('%s/team' in object.metadata.labels && '%s/session-id' in object.metadata.labels))" $lbl $lbl $lbl $lbl $lbl (include "faststeer.sessionInstance" . | squote) $lbl $lbl $lbl | quote }}
+      message: session pods need the managed-by, session, schema, instance and team or probe labels of this installation
+    - expression: {{ printf "object.spec.serviceAccountName == %s" ($.Values.sessions.serviceAccount.name | default "faststeer-session" | squote) | quote }}
+      message: session pods run as the session service account
+    - expression: {{ "has(object.spec.automountServiceAccountToken) && object.spec.automountServiceAccountToken == false" | quote }}
+      message: session pods must not mount a service account token
+    - expression: {{ "(!has(object.spec.hostNetwork) || object.spec.hostNetwork == false) && (!has(object.spec.hostPID) || object.spec.hostPID == false) && (!has(object.spec.hostIPC) || object.spec.hostIPC == false) && (request.operation != 'CREATE' || !has(object.spec.nodeName))" | quote }}
+      message: session pods must not use host namespaces or pick a node directly
+    - expression: {{ "!has(object.spec.volumes) || object.spec.volumes.all(v, has(v.emptyDir))" | quote }}
+      message: session pods may only use emptyDir volumes
+    - expression: {{ "has(object.spec.securityContext) && has(object.spec.securityContext.runAsNonRoot) && object.spec.securityContext.runAsNonRoot == true && has(object.spec.securityContext.seccompProfile) && object.spec.securityContext.seccompProfile.type == 'RuntimeDefault' && !has(object.spec.securityContext.sysctls)" | quote }}
+      message: session pods must run as non-root with the RuntimeDefault seccomp profile and no sysctls
+    - expression: {{ printf "object.spec.containers.all(c, %s)" $containerRule | quote }}
+      message: containers must be unprivileged, drop all capabilities, use a read-only root filesystem, bind no host ports, reference no Secret or ConfigMap and use an allowed image
+    - expression: {{ printf "!has(object.spec.initContainers) || object.spec.initContainers.all(c, %s)" $containerRule | quote }}
+      message: init containers must satisfy the same rules as containers
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "faststeer.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $name }}
+  validationActions:
+    {{- toYaml $ap.validationActions | nindent 4 }}
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $sessionsNs }}
+{{- if and $ap.secrets (include "faststeer.storeIsKube" .) }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $fullname }}-{{ .Release.Namespace }}-store-secrets
+  labels:
+    {{- include "faststeer.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["secrets"]
+  matchConditions:
+    - name: broker-service-account
+      expression: {{ printf "request.userInfo.username == %s" ($brokerUser | toJson) | quote }}
+  validations:
+    - expression: {{ printf "request.operation == 'DELETE' || (has(object.metadata.labels) && '%s/store' in object.metadata.labels && object.metadata.labels['%s/store'] != '' && 'app.kubernetes.io/managed-by' in object.metadata.labels && object.metadata.labels['app.kubernetes.io/managed-by'] == 'faststeer')" $lbl $lbl | quote }}
+      message: the broker may only write Secrets that carry the store labels
+    - expression: {{ printf "request.operation == 'CREATE' || (has(oldObject.metadata.labels) && '%s/store' in oldObject.metadata.labels && 'app.kubernetes.io/managed-by' in oldObject.metadata.labels && oldObject.metadata.labels['app.kubernetes.io/managed-by'] == 'faststeer')" $lbl | quote }}
+      message: the broker may only change or delete Secrets that carry the store labels
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $fullname }}-{{ .Release.Namespace }}-store-secrets
+  labels:
+    {{- include "faststeer.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $fullname }}-{{ .Release.Namespace }}-store-secrets
+  validationActions:
+    {{- toYaml $ap.validationActions | nindent 4 }}
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace }}
+{{- end }}
+{{- end }}

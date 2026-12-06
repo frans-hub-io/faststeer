@@ -1,0 +1,159 @@
+suite: session admission policy
+templates:
+  - templates/admissionpolicy.yaml
+release:
+  name: fs
+  namespace: qa
+capabilities:
+  apiVersions:
+    - admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy
+    - admissionregistration.k8s.io/v1/ValidatingAdmissionPolicyBinding
+values:
+  - ../ci/separate-namespace-values.yaml
+tests:
+  - it: is rendered when the API is served
+    asserts:
+      - hasDocuments:
+          count: 4
+      - isKind:
+          of: ValidatingAdmissionPolicy
+        documentIndex: 0
+      - isKind:
+          of: ValidatingAdmissionPolicyBinding
+        documentIndex: 1
+
+  - it: renders without the API check when forced on
+    capabilities:
+      apiVersions: []
+    set:
+      security.admissionPolicy.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 4
+
+  - it: is absent when switched off
+    set:
+      security.admissionPolicy.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: applies only to the broker service account
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.matchConditions[0].expression
+          value: request.userInfo.username == "system:serviceaccount:qa:fs-faststeer"
+      - equal:
+          path: spec.failurePolicy
+          value: Fail
+      - equal:
+          path: spec.matchConstraints.resourceRules[0].resources
+          value: [pods]
+
+  - it: binds to the sessions namespace and denies by default
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: spec.matchResources.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]
+          value: faststeer-sessions
+      - equal:
+          path: spec.validationActions
+          value: [Deny]
+      - equal:
+          path: spec.policyName
+          value: fs-faststeer-qa-session-pods
+
+  - it: allows a warn-only rollout
+    documentIndex: 1
+    set:
+      security.admissionPolicy.validationActions: [Warn, Audit]
+    asserts:
+      - equal:
+          path: spec.validationActions
+          value: [Warn, Audit]
+
+  - it: allows exactly the configured images
+    documentIndex: 0
+    set:
+      security.admissionPolicy.extraImages:
+        - registry.example.com/browsers/custom:1.0@sha256:0000000000000000000000000000000000000000000000000000000000000003
+    asserts:
+      - matchRegex:
+          path: spec.variables[0].expression
+          pattern: 'docker.io/franshub/faststeer:0.1.0'
+      - matchRegex:
+          path: spec.variables[0].expression
+          pattern: 'faststeer-playwright-server:1.65.1'
+      - matchRegex:
+          path: spec.variables[0].expression
+          pattern: 'headless-shell:159'
+      - matchRegex:
+          path: spec.variables[0].expression
+          pattern: 'registry.example.com/browsers/custom'
+
+  - it: requires the hardened pod shape
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: spec.validations[3].expression
+          pattern: 'automountServiceAccountToken == false'
+      - matchRegex:
+          path: spec.validations[4].expression
+          pattern: 'hostNetwork.*hostPID.*hostIPC'
+      - matchRegex:
+          path: spec.validations[5].expression
+          pattern: 'has\(v.emptyDir\)'
+      - matchRegex:
+          path: spec.validations[6].expression
+          pattern: "seccompProfile.type == 'RuntimeDefault'"
+      - matchRegex:
+          path: spec.validations[7].expression
+          pattern: "privileged.*readOnlyRootFilesystem.*'ALL' in c.securityContext.capabilities.drop.*c.image in variables.allowedImages"
+      - matchRegex:
+          path: spec.validations[8].expression
+          pattern: "initContainers.all"
+
+  - it: requires the labels and service account of this installation
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: spec.validations[1].expression
+          pattern: "labels\\['faststeer.franshub.io/instance'\\] == 'fs'"
+      - matchRegex:
+          path: spec.validations[2].expression
+          pattern: "faststeer-session"
+
+  - it: confines Secret writes of the broker to the store labels
+    documentIndex: 2
+    asserts:
+      - equal:
+          path: spec.matchConstraints.resourceRules[0].resources
+          value: [secrets]
+      - equal:
+          path: spec.matchConstraints.resourceRules[0].operations
+          value: [CREATE, UPDATE, DELETE]
+      - matchRegex:
+          path: spec.validations[0].expression
+          pattern: "faststeer.franshub.io/store"
+
+  - it: binds the Secret policy to the release namespace
+    documentIndex: 3
+    asserts:
+      - equal:
+          path: spec.matchResources.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]
+          value: qa
+
+  - it: skips the Secret policy with the memory store
+    set:
+      config.platform.store: memory
+    asserts:
+      - hasDocuments:
+          count: 2
+
+  - it: skips the Secret policy when switched off
+    set:
+      security.admissionPolicy.secrets: false
+    asserts:
+      - hasDocuments:
+          count: 2

@@ -8,6 +8,7 @@ yanked = "deny"
 unmaintained = "workspace"
 ignore = [
   { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; no drop-in replacement in the dependency tree yet" },
+  { id = "RUSTSEC-2026-0600", reason = "affects only the openssl-tls connector of kube-client, which this workspace does not compile in (rustls-tls); drop with the kube 5.2 update" },
   { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml is pulled in by serde_yaml_ng; replacement tracked separately" },
 ]
 

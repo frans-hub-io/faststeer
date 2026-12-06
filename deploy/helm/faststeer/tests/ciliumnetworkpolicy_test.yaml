@@ -17,10 +17,10 @@ tests:
       - hasDocuments:
           count: 0
 
-  - it: renders one policy per team with FQDN rules
+  - it: renders one policy per team with FQDN rules and one for the broker
     asserts:
       - hasDocuments:
-          count: 2
+          count: 3
       - isKind:
           of: CiliumNetworkPolicy
         documentIndex: 0
@@ -79,6 +79,13 @@ tests:
               protocol: TCP
         documentIndex: 1
 
+  - it: renders no broker policy without entities
+    set:
+      networkPolicy.broker.fromEntities: []
+    asserts:
+      - hasDocuments:
+          count: 2
+
   - it: skips CIDR and namespace rules, which stay in the standard policy
     documentIndex: 1
     asserts:
@@ -94,3 +101,115 @@ tests:
       - equal:
           path: metadata.namespace
           value: faststeer-sessions
+
+  - it: denies the private, reserved and metadata ranges next to every FQDN allow
+    documentIndex: 0
+    asserts:
+      - contains:
+          path: spec.egressDeny
+          content:
+            toCIDRSet:
+              - cidr: 169.254.0.0/16
+      - contains:
+          path: spec.egressDeny
+          content:
+            toCIDRSet:
+              - cidr: 10.0.0.0/8
+      - contains:
+          path: spec.egressDeny
+          content:
+            toCIDRSet:
+              - cidr: fc00::/7
+      - contains:
+          path: spec.egressDeny
+          content:
+            toCIDRSet:
+              - cidr: ::ffff:0:0/96
+
+  - it: adds cluster, service and node ranges to the deny list
+    documentIndex: 0
+    set:
+      networkPolicy.sessions.clusterCIDRs: [198.51.100.0/24]
+      networkPolicy.sessions.serviceCIDRs: ["2001:db8:2::/112"]
+    asserts:
+      - contains:
+          path: spec.egressDeny
+          content:
+            toCIDRSet:
+              - cidr: 198.51.100.0/24
+      - contains:
+          path: spec.egressDeny
+          content:
+            toCIDRSet:
+              - cidr: 2001:db8:2::/112
+
+  - it: keeps the CIDR allow of the same team out of the deny
+    documentIndex: 0
+    set:
+      teams:
+        - name: agents
+          egress:
+            internet: false
+            allow:
+              - fqdn: api.example.com
+              - cidr: 10.20.0.0/16
+                ports: [8443]
+              - cidr: 100.64.0.0/10
+    asserts:
+      - contains:
+          path: spec.egressDeny
+          content:
+            toCIDRSet:
+              - cidr: 10.0.0.0/8
+                except:
+                  - 10.20.0.0/16
+      - notContains:
+          path: spec.egressDeny
+          content:
+            toCIDRSet:
+              - cidr: 100.64.0.0/10
+      - contains:
+          path: spec.egressDeny
+          content:
+            toCIDRSet:
+              - cidr: 172.16.0.0/12
+
+  - it: refuses IPv6 CIDR allows next to FQDN allows
+    set:
+      teams:
+        - name: agents
+          egress:
+            allow:
+              - fqdn: api.example.com
+              - cidr: 2001:db8:9::/48
+    asserts:
+      - failedTemplate:
+          errorPattern: IPv6 cidr rules cannot be combined with fqdn rules
+
+  - it: refuses a wildcard without two labels after it
+    set:
+      teams:
+        - name: agents
+          egress:
+            allow:
+              - fqdn: "*.com"
+    asserts:
+      - failedTemplate:
+          errorPattern: needs at least two labels after the wildcard
+
+  - it: renders a broker policy for Cilium entities such as ingress
+    asserts:
+      - equal:
+          path: metadata.name
+          value: fs-faststeer-broker
+        documentIndex: 2
+      - equal:
+          path: spec.ingress[0].fromEntities
+          value: [ingress]
+        documentIndex: 2
+      - equal:
+          path: spec.ingress[0].toPorts[0].ports
+          value:
+            - port: "8080"
+              protocol: TCP
+        documentIndex: 2
