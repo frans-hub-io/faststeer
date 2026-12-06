@@ -110,6 +110,7 @@ pub fn create_session_doc() {}
         ("limit" = Option<u32>, Query, description = "Page size, default 50, clamped to 1..limits.listMax (at most 200)"),
         ("after" = Option<String>, Query, description = "The next value of the previous page"),
         ("ended" = Option<bool>, Query, description = "true: recently ended sessions seen by this replica"),
+        ("ref" = Option<String>, Query, description = "Only sessions with this client ref (exact match)"),
     ),
     responses(
         (status = 200, description = "A page of sessions", body = SessionListDoc),
@@ -245,6 +246,210 @@ pub fn cdp_json_doc() {}
     security(("sessionToken" = []), ("bearer" = []))
 )]
 pub fn cdp_browser_doc() {}
+
+/// `GET /api/v1/sessions/{id}/events`.
+#[utoipa::path(
+    get,
+    path = "/api/v1/sessions/{id}/events",
+    tag = "sessions",
+    description = "Audit events of one session recorded by the replica that answers, oldest first, at most 100 (live sessions and sessions recently ended there). Allowed like reading the session (owner, session token, sessions:read in the team). session.denied records are not listed; callers other than the owner see navigation URLs reduced to their origin.",
+    params(("id" = String, Path, description = "Session id")),
+    responses(
+        (status = 200, description = "Events", body = SessionEventListDoc),
+        (status = 401, description = "No valid credentials or session token", body = ApiErrorBody),
+        (status = 404, description = "No such session visible to the caller", body = ApiErrorBody),
+        (status = 429, description = "Too many failed session token checks, with Retry-After", body = ApiErrorBody),
+    ),
+    security(("bearer" = []), ("sessionToken" = []))
+)]
+pub fn session_events_doc() {}
+
+/// `GET /api/v1/sessions/{id}/screencast`.
+#[utoipa::path(
+    get,
+    path = "/api/v1/sessions/{id}/screencast",
+    tag = "live view",
+    description = "WebSocket with the read-only live view of a Chromium session: its owner, or a member of its team with sessions:watch (session tokens cannot watch). Sign-in cookie (with Origin) or bearer token. Refused on the handshake: foreign Host 421, foreign Origin or a cookie without Origin 403, no valid credentials 401, shutting down 503. Refused after the upgrade (an LiveViewError message, then a close code, because a browser cannot read the handshake status): not allowed to watch 4403, no such session visible 4404, viewer limit 4429 (reason viewer_limit; liveView.maxViewersPerSession per session, liveView.maxViewersPerUser per user, per replica), no live view for the session 4409 (reason `live view not available for this session`) or not ready yet 4409 (reason session_not_ready), browser unreachable 1011. A request that is not a WebSocket upgrade gets these as JSON (403, 404, 429, 400). Server messages are JSON text frames: LiveViewTargets, LiveViewFrame (followed by one binary frame with the JPEG), LiveViewEnded (then close 1000), LiveViewError. The only client message is LiveViewSelect (at most 1024 bytes); anything else closes the socket with 1008, a larger message with 1009, and nothing of it reaches the browser. Frames come at most liveView.maxFps per second at most liveView.maxWidth x liveView.maxHeight; a slow viewer gets the newest frames (2 buffered, older ones dropped). Opening and closing are audited (session.view.start, session.view.end).",
+    params(("id" = String, Path, description = "Session id")),
+    responses(
+        (status = 101, description = "Switching protocols"),
+        (status = 400, description = "Not a WebSocket request", body = ApiErrorBody),
+        (status = 401, description = "No valid credentials", body = ApiErrorBody),
+        (status = 403, description = "Foreign Origin or a cookie without Origin; without an upgrade also a session token or not allowed to watch", body = ApiErrorBody),
+        (status = 404, description = "Without an upgrade: no such session visible to the caller", body = ApiErrorBody),
+        (status = 429, description = "Too many failed session token checks; without an upgrade also the viewer limits (rate_limited per session with Retry-After, user_limit per user)", body = ApiErrorBody),
+        (status = 503, description = "Shutting down", body = ApiErrorBody),
+    ),
+    security(("bearer" = []))
+)]
+pub fn screencast_doc() {}
+
+/// `GET /api/v1/audit`.
+#[utoipa::path(
+    get,
+    path = "/api/v1/audit",
+    tag = "audit",
+    description = "Audit query (audit:read). It needs the PostgreSQL platform store, which this version does not offer: every authenticated request answers 404 not_found, and Info.auth.auditQuery is false. Audit events go to the log output (target audit) and OTLP.",
+    responses(
+        (status = 401, description = "No valid credentials", body = ApiErrorBody),
+        (status = 404, description = "No queryable audit store", body = ApiErrorBody),
+    ),
+    security(("bearer" = []))
+)]
+pub fn audit_doc() {}
+
+/// `GET /r/{ref}`.
+#[utoipa::path(
+    get,
+    path = "/r/{ref}",
+    tag = "sessions",
+    description = "Link by client ref (X-FastSteer-Ref), for test reports: redirects to the page of the newest session with this ref in the caller's teams with sessions:read (live or recently ended on the answering replica), otherwise to the session list filtered by the ref. A caller that is not signed in goes to the list page, which asks for a sign-in.",
+    params(("ref" = String, Path, description = "Client ref: 1-64 of A-Z, a-z, 0-9, '.', '_', '-'")),
+    responses(
+        (status = 302, description = "Location: <publicUrl>/sessions/<id> or <publicUrl>/sessions?ref=<ref>"),
+        (status = 400, description = "Invalid ref", body = ApiErrorBody),
+    ),
+    security((), ("bearer" = []))
+)]
+pub fn by_ref_doc() {}
+
+/// `POST /mcp`.
+#[utoipa::path(
+    post,
+    path = "/mcp",
+    tag = "mcp",
+    description = "Model Context Protocol endpoint (Streamable HTTP, stateless, JSON answers). Tools: list_browsers {}, create_session {team?, ttlSeconds?, ref?, labels?} -> {sessionId, cdpWebSocketUrl, viewUrl, expiresAt}, list_sessions {team?, mine?, limit? (1-50)} -> {items: [SessionView]}, get_session {sessionId} -> SessionView, end_session {sessionId} -> {ended: true}. Each tool is allowed like its REST route. A refused call is a JSON-RPC error whose data.code is the API error code. Origin must be absent or an allowed origin (403); body at most 262144 bytes (413). GET /mcp is part of Streamable HTTP and has no server stream in stateless mode.",
+    request_body(content = String, description = "A JSON-RPC message", content_type = "application/json"),
+    responses(
+        (status = 200, description = "JSON-RPC answer"),
+        (status = 202, description = "Notification accepted"),
+        (status = 401, description = "No valid credentials", body = ApiErrorBody),
+        (status = 403, description = "Foreign Origin", body = ApiErrorBody),
+        (status = 413, description = "Body over 262144 bytes"),
+    ),
+    security(("bearer" = []))
+)]
+pub fn mcp_doc() {}
+
+/// A platform audit event.
+#[derive(ToSchema)]
+#[schema(as = AuditEvent)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct AuditEventDoc {
+    /// Event number on the answering replica (increasing).
+    id: i64,
+    /// When.
+    at: String,
+    /// Who: principal name, or the session id for session tokens.
+    principal: String,
+    /// `user`, `token`, `apiToken`, `sessionToken`, `system` or `none`.
+    principal_kind: Option<String>,
+    /// Role names, comma-separated.
+    roles: String,
+    /// Team.
+    scope: Option<String>,
+    /// `session.create`, `session.attach`, `session.view.start`, `session.end`, ...
+    action: String,
+    /// Action details (never tokens, cookies, headers or full URLs).
+    #[schema(value_type = Object)]
+    detail: serde_json::Value,
+}
+
+/// Events of a session.
+#[derive(ToSchema)]
+#[schema(as = SessionEventList)]
+#[allow(dead_code)]
+pub struct SessionEventListDoc {
+    /// Events, oldest first.
+    items: Vec<AuditEventDoc>,
+}
+
+/// A page target in the live view.
+#[derive(ToSchema)]
+#[schema(as = LiveViewTarget)]
+#[allow(dead_code)]
+pub struct LiveViewTargetDoc {
+    /// CDP target id.
+    id: String,
+    /// URL; only its origin unless the viewer owns the session.
+    url: String,
+    /// Title.
+    title: String,
+    /// Always `page`.
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+/// Live view server message: the page targets (sent at once and on every change).
+#[derive(ToSchema)]
+#[schema(as = LiveViewTargets)]
+#[allow(dead_code)]
+pub struct LiveViewTargetsDoc {
+    /// `targets`.
+    #[serde(rename = "type")]
+    kind: String,
+    /// Targets.
+    items: Vec<LiveViewTargetDoc>,
+}
+
+/// Live view server message: one frame follows as a binary message (JPEG).
+#[derive(ToSchema)]
+#[schema(as = LiveViewFrame)]
+#[allow(dead_code)]
+pub struct LiveViewFrameDoc {
+    /// `frame`.
+    #[serde(rename = "type")]
+    kind: String,
+    /// The target shown.
+    target: String,
+    /// Device width in CSS pixels.
+    width: u32,
+    /// Device height in CSS pixels.
+    height: u32,
+    /// When the broker received the frame (RFC 3339).
+    at: String,
+}
+
+/// Live view server message: the session ended; the socket closes with 1000.
+#[derive(ToSchema)]
+#[schema(as = LiveViewEnded)]
+#[allow(dead_code)]
+pub struct LiveViewEndedDoc {
+    /// `ended`.
+    #[serde(rename = "type")]
+    kind: String,
+    /// End reason (`client_closed`, `idle_timeout`, ...).
+    reason: String,
+}
+
+/// Live view server message: the live view cannot run; the socket closes right after (4403 not
+/// allowed, 4404 no such session, 4429 viewer limit, 4409 no live view or not ready yet, 1011
+/// browser not reachable).
+#[derive(ToSchema)]
+#[schema(as = LiveViewError)]
+#[allow(dead_code)]
+pub struct LiveViewErrorDoc {
+    /// `error`.
+    #[serde(rename = "type")]
+    kind: String,
+    /// API error code (`forbidden`, `not_found`, `rate_limited`, `user_limit`, `bad_request` for no live view, `session_not_ready`, `upstream_unavailable`).
+    code: String,
+    /// Message (`live view not available for this session`, ...).
+    message: String,
+}
+
+/// Live view client message: show another page target.
+#[derive(ToSchema)]
+#[schema(as = LiveViewSelect)]
+#[allow(dead_code)]
+pub struct LiveViewSelectDoc {
+    /// `select`.
+    #[serde(rename = "type")]
+    kind: String,
+    /// A target id from the last LiveViewTargets.
+    target: String,
+}
 
 /// `CreateSession`.
 #[derive(ToSchema)]
@@ -512,11 +717,14 @@ pub struct TeamListDoc {
         crate::info::get_info, playwright_doc, playwright_minor_doc,
         create_session_doc, list_sessions_doc, get_session_doc, delete_session_doc, rotate_token_doc, teams_doc,
         cdp_implicit_doc, cdp_json_doc, cdp_browser_doc,
+        session_events_doc, screencast_doc, audit_doc, by_ref_doc, mcp_doc,
     ),
     components(schemas(
         Info, PlaywrightInfo, CdpInfo, LiveViewInfo, EgressInfo, PrepullInfo, LimitsInfo, AuthInfo, ApiErrorBody,
         CreateSessionDoc, TtlDoc, OwnerDoc, LinksDoc, SessionViewDoc, SessionUrlsDoc, CreatedSessionDoc, TokenRotatedDoc,
         SessionListDoc, TeamQueueDoc, TeamTtlDoc, EgressRuleDoc, TeamEgressDoc, TeamInfoDoc, TeamListDoc,
+        AuditEventDoc, SessionEventListDoc, LiveViewTargetDoc, LiveViewTargetsDoc, LiveViewFrameDoc,
+        LiveViewEndedDoc, LiveViewErrorDoc, LiveViewSelectDoc,
     )),
     modifiers(&Bearer),
     tags(
@@ -524,6 +732,9 @@ pub struct TeamListDoc {
         (name = "sessions", description = "Sessions and teams"),
         (name = "playwright", description = "Playwright connections"),
         (name = "cdp", description = "Chrome DevTools Protocol connections"),
+        (name = "live view", description = "Read-only live view of a session"),
+        (name = "mcp", description = "Model Context Protocol endpoint for agents"),
+        (name = "audit", description = "Audit query"),
     )
 )]
 pub struct ApiDoc;
@@ -565,6 +776,11 @@ mod tests {
             "/cdp",
             "/cdp/{id}/json/version",
             "/cdp/{id}/devtools/browser",
+            "/api/v1/sessions/{id}/events",
+            "/api/v1/sessions/{id}/screencast",
+            "/api/v1/audit",
+            "/r/{ref}",
+            "/mcp",
         ] {
             assert!(v["paths"].get(p).is_some(), "{p}");
         }
@@ -615,6 +831,29 @@ mod tests {
         let team = TeamPolicy::builtin(faststeer_core::ids::TeamName::parse("web").unwrap());
         let egress = serde_json::to_value(&team.egress).unwrap();
         assert_eq!(props(&doc, "TeamEgress"), keys(&egress));
+        let ev = franshub_access::AuditEvent {
+            id: 0,
+            at: chrono::Utc::now(),
+            principal: "alice@example.com".into(),
+            principal_kind: Some("user".into()),
+            roles: String::new(),
+            scope: Some("web".into()),
+            action: "session.create".into(),
+            detail: serde_json::json!({"sessionId": spec.id.as_str()}),
+        };
+        assert_eq!(
+            props(&doc, "AuditEvent"),
+            keys(&crate::events::view(&ev, true))
+        );
+        let target = crate::live_view::TargetInfo {
+            id: faststeer_core::ids::TargetId::parse("ABCDEF0123456789ABCDEF0123456789").unwrap(),
+            url: "https://example.com/".into(),
+            title: "t".into(),
+            kind: "page".into(),
+        };
+        let tm = crate::live_view::targets_message(&[target], false);
+        assert_eq!(props(&doc, "LiveViewTargets"), keys(&tm));
+        assert_eq!(props(&doc, "LiveViewTarget"), keys(&tm["items"][0]));
         assert_eq!(
             props(&doc, "CreateSession"),
             [

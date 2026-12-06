@@ -369,7 +369,9 @@ pub async fn authorize(
     }
 }
 
-fn authorize_principal(
+/// [`authorize`] for an authenticated principal (MCP): 404 for sessions it may not see, 403 for
+/// visible sessions it may not act on (§3.2). Denials are audited with `route`.
+pub fn authorize_principal(
     s: &AppState,
     p: Principal,
     raw_id: &str,

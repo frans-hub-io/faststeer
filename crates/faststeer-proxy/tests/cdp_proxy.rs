@@ -629,6 +629,13 @@ async fn screencast_follows_targets_and_acks() {
         ),
         "{rest:?}"
     );
+    for m in &rest {
+        let method = m["method"].as_str().unwrap_or("");
+        assert!(
+            screencast::method_allowed(method),
+            "the live view sent {method}"
+        );
+    }
     assert!(sc.frames.recv().await.is_none() || sc.frames.recv().await.is_none());
 }
 

@@ -36,6 +36,23 @@ pub const MAX_URL: usize = 2048;
 /// Longest `title` kept for a target, in bytes.
 pub const MAX_TITLE: usize = 256;
 
+/// The CDP methods the live-view connection sends; anything else is refused before it is
+/// written. None of them navigates, evaluates script, sends input or changes what the
+/// session's own client sees.
+pub const ALLOWED_METHODS: &[&str] = &[
+    "Target.setDiscoverTargets",
+    "Target.attachToTarget",
+    "Target.detachFromTarget",
+    "Page.startScreencast",
+    "Page.stopScreencast",
+    "Page.screencastFrameAck",
+];
+
+/// Whether the live-view connection may send `method` (exact name).
+pub fn method_allowed(method: &str) -> bool {
+    ALLOWED_METHODS.contains(&method)
+}
+
 /// Screencast settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LiveViewOptions {
@@ -226,6 +243,11 @@ impl Task {
         session: Option<&str>,
         params: Value,
     ) -> Result<i64, ProxyError> {
+        if !method_allowed(method) {
+            return Err(ProxyError::BadResponse(
+                "the live view may only send screencast and target discovery commands",
+            ));
+        }
         let id = self.next_id;
         self.next_id += 1;
         let mut m = json!({"id": id, "method": method, "params": params});
@@ -492,5 +514,33 @@ impl Task {
             jpeg: Bytes::from(jpeg),
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cdp::{CdpPolicy, Verdict, inspect};
+
+    #[test]
+    fn only_screencast_methods_and_each_passes_the_client_filter() {
+        let policy = CdpPolicy::default();
+        for m in ALLOWED_METHODS {
+            assert!(method_allowed(m));
+            let params = serde_json::value::RawValue::from_string("{}".into()).unwrap();
+            assert_eq!(inspect(m, Some(&params), &policy), Verdict::Forward, "{m}");
+        }
+        for m in [
+            "Runtime.evaluate",
+            "Page.navigate",
+            "Input.dispatchKeyEvent",
+            "Target.createTarget",
+            "Target.closeTarget",
+            "Browser.close",
+            "page.startScreencast",
+            "",
+        ] {
+            assert!(!method_allowed(m), "{m}");
+        }
     }
 }

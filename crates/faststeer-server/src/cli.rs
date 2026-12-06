@@ -209,6 +209,7 @@ async fn run(loaded: setup::Loaded, replica: ReplicaEnv) -> anyhow::Result<()> {
         LogFormat::Text => franshub_observe::LogFormat::Text,
     };
     let mut tc = TelemetryConfig::new("faststeer", format);
+    tc.default_filter = format!("{},{}", tc.default_filter, crate::mcp::LOG_DIRECTIVE);
     tc.build_info = Some((m::BUILD_INFO.to_string(), crate::VERSION.to_string()));
     tc.histogram_buckets = m::LONG_DURATION_HISTOGRAMS
         .iter()
@@ -263,6 +264,8 @@ async fn run(loaded: setup::Loaded, replica: ReplicaEnv) -> anyhow::Result<()> {
         proxy: Arc::new(Proxy::default()),
         cdp: Arc::new(Cdp::default()),
         replica: replica.replica,
+        live_view: Arc::new(crate::live_view::RealLiveView),
+        fastproof: crate::fastproof::Signals::from_config(&cfg, stop.clone()),
     };
     let metrics = franshub_observe::metrics_router(telemetry.prometheus.clone());
     let result = app::serve(

@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::audit::{self, Actor};
+use crate::events::SessionEvents;
 
 /// What the server keeps about a session it holds a connection for.
 #[derive(Debug)]
@@ -107,6 +108,7 @@ pub struct ServerHooks {
     next_conn: AtomicU64,
     tasks: TaskTracker,
     open: AtomicUsize,
+    events: Arc<SessionEvents>,
     me: Weak<ServerHooks>,
 }
 
@@ -190,6 +192,7 @@ impl ServerHooks {
             next_conn: AtomicU64::new(1),
             tasks: TaskTracker::new(),
             open: AtomicUsize::new(0),
+            events: Arc::new(SessionEvents::default()),
             me: me.clone(),
         })
     }
@@ -434,7 +437,8 @@ impl ServerHooks {
         }
     }
 
-    /// Proxied connections open on this replica.
+    /// Proxied control and `/json` connections open on this replica (live views are not counted:
+    /// they close when the replica starts draining).
     pub fn open_connections(&self) -> usize {
         self.open.load(Ordering::Relaxed)
     }
@@ -454,15 +458,21 @@ impl ServerHooks {
         self.tasks.reopen();
     }
 
+    /// The audit events of each session seen by this replica (`/api/v1/sessions/{id}/events`).
+    pub fn events(&self) -> &SessionEvents {
+        &self.events
+    }
+
     /// Records an audit event in the background.
     pub fn audit(&self, actor: Actor, rec: AuditRecord) {
         let platform = self.platform.clone();
-        self.spawn(async move { audit::record(&platform, &actor, rec).await });
+        let events = self.events.clone();
+        self.spawn(async move { record(&platform, &events, &actor, rec).await });
     }
 
     /// Records an audit event now (keeps the order of a request's events).
     pub async fn audit_now(&self, actor: &Actor, rec: AuditRecord) {
-        audit::record(&self.platform, actor, rec).await;
+        record(&self.platform, &self.events, actor, rec).await;
     }
 
     /// Ends a session in the background: backend call, metrics, `session.end`.
@@ -475,9 +485,10 @@ impl ServerHooks {
     fn end_after(&self, first: Option<(Actor, AuditRecord)>, e: SessionEnd) {
         let backend = self.backend.clone();
         let platform = self.platform.clone();
+        let events = self.events.clone();
         self.spawn(async move {
             if let Some((actor, rec)) = first {
-                audit::record(&platform, &actor, rec).await;
+                record(&platform, &events, &actor, rec).await;
             }
             if !e.already_ended
                 && let Err(err) = backend.end(&e.id, e.reason, e.by.as_ref()).await
@@ -498,7 +509,7 @@ impl ServerHooks {
                 e.by.as_ref().map(|o| o.name.as_str()),
                 seconds,
             );
-            audit::record(&platform, &e.actor, rec).await;
+            record(&platform, &events, &e.actor, rec).await;
         });
     }
 
@@ -514,9 +525,18 @@ impl ServerHooks {
     }
 }
 
+/// Records an audit event through the platform and keeps it in the session's event ring.
+async fn record(platform: &Platform, events: &SessionEvents, actor: &Actor, rec: AuditRecord) {
+    let e = audit::event(actor, &rec);
+    events.push(&e);
+    platform.audit(e).await;
+}
+
 impl ProxyHooks for ServerHooks {
     fn on_open(&self, c: &ConnInfo) {
-        self.open.fetch_add(1, Ordering::Relaxed);
+        if c.kind != ConnKind::LiveView {
+            self.open.fetch_add(1, Ordering::Relaxed);
+        }
         metrics::gauge!(m::PROXY_CONNECTIONS_ACTIVE, "kind" => c.kind.metric_label())
             .increment(1.0);
         if let Some(meta) = self.lock().get_mut(&c.session) {
@@ -542,7 +562,9 @@ impl ProxyHooks for ServerHooks {
     }
 
     fn on_close(&self, c: &ConnInfo, stats: ConnStats, cause: CloseCause) {
-        self.open.fetch_sub(1, Ordering::Relaxed);
+        if c.kind != ConnKind::LiveView {
+            self.open.fetch_sub(1, Ordering::Relaxed);
+        }
         let kind = c.kind.metric_label();
         metrics::gauge!(m::PROXY_CONNECTIONS_ACTIVE, "kind" => kind).decrement(1.0);
         metrics::counter!(m::PROXY_BYTES_TOTAL, "kind" => kind, "direction" => direction::TO_BROWSER)

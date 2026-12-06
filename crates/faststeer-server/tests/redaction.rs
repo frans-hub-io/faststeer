@@ -115,6 +115,85 @@ async fn fs_n8_token_in_url_never_reaches_logs_spans_audit_or_errors() {
     assert_eq!(app.state.redactor.scrub(&format!("x {token} y")), "x *** y");
 }
 
+fn mcp_call(name: &str, args: serde_json::Value) -> Body {
+    Body::from(
+        json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": name, "arguments": args}})
+            .to_string(),
+    )
+}
+
+/// The MCP and live-view paths add no token leak: `create_session` returns the session token in
+/// its answer only (never in logs, spans or audit), a token passed as an argument is not echoed in
+/// the error, and a session token presented to the live view is refused without echoing it.
+#[tokio::test]
+async fn mcp_and_live_view_keep_tokens_out_of_logs() {
+    let (logs, _guard) = capture_logs_with(
+        tracing_subscriber::filter::Targets::new()
+            .with_default(tracing::Level::TRACE)
+            .with_target("rmcp", tracing::Level::WARN),
+    );
+    assert_eq!(faststeer_server::mcp::LOG_DIRECTIVE, "rmcp=warn");
+    let app = TestApp::basic();
+    let post = |body: Body| {
+        bearer(req("POST", "/mcp"), CI_TOKEN)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .body(body)
+            .unwrap()
+    };
+    let (s, _, body) = app
+        .send(post(mcp_call("create_session", json!({"team": "web"}))))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let url = v["result"]["structuredContent"]["cdpWebSocketUrl"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{body}"))
+        .to_string();
+    let token = url
+        .split("/t/")
+        .nth(1)
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(token.starts_with("fss_"));
+    let id = v["result"]["structuredContent"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, _, body) = app
+        .send(post(mcp_call("get_session", json!({"sessionId": token}))))
+        .await;
+    assert!(!body.contains(&token), "MCP error echoes the token: {body}");
+    let (_, _, body) = app
+        .send(post(mcp_call(
+            "end_session",
+            json!({"sessionId": id, "token": token}),
+        )))
+        .await;
+    assert!(!body.contains(&token), "MCP error echoes the token: {body}");
+    let (s, _, body) = app
+        .send(
+            ws_req(&format!("/api/v1/sessions/{id}/screencast"))
+                .header("x-faststeer-session-token", token.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(!body.contains(&token));
+    app.state.hooks.idle().await;
+    let text = logs.text();
+    assert!(text.contains("route=/mcp"), "{text}");
+    assert!(!text.contains(&token), "token in the logs:\n{text}");
+    assert!(!text.contains("fss_"), "{text}");
+    for line in app.lines.lock().unwrap().iter() {
+        assert!(!line.contains("fss_"), "audit: {line}");
+    }
+}
+
 /// Log output captured on this thread (current-thread runtimes: spawned tasks included), with
 /// span fields, at TRACE.
 struct Logs(Arc<Mutex<Vec<u8>>>);
@@ -139,15 +218,25 @@ impl std::io::Write for LogWriter {
 }
 
 fn capture_logs() -> (Logs, tracing::subscriber::DefaultGuard) {
+    capture_logs_with(
+        tracing_subscriber::filter::Targets::new().with_default(tracing::Level::TRACE),
+    )
+}
+
+/// [`capture_logs`] with the production rule for a dependency's target (as the default filter
+/// sets it).
+fn capture_logs_with(
+    targets: tracing_subscriber::filter::Targets,
+) -> (Logs, tracing::subscriber::DefaultGuard) {
     use tracing_subscriber::fmt::format::FmtSpan;
+    use tracing_subscriber::layer::SubscriberExt;
     let buf = Arc::new(Mutex::new(Vec::new()));
     let w = buf.clone();
-    let sub = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
+    let fmt = tracing_subscriber::fmt::layer()
         .with_span_events(FmtSpan::NEW | FmtSpan::CLOSE)
         .with_ansi(false)
-        .with_writer(move || LogWriter(w.clone()))
-        .finish();
+        .with_writer(move || LogWriter(w.clone()));
+    let sub = tracing_subscriber::registry().with(fmt).with(targets);
     let guard = tracing::subscriber::set_default(sub);
     tracing::callsite::rebuild_interest_cache();
     (Logs(buf), guard)

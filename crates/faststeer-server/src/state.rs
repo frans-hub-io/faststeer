@@ -19,8 +19,10 @@ use url::Url;
 
 use crate::cdp_proxy::CdpProxy;
 use crate::edge::TrustedProxies;
+use crate::fastproof::Signals;
 use crate::guard::HostAllowList;
 use crate::hooks::ServerHooks;
+use crate::live_view::{LiveViewConnector, Viewers};
 use crate::proxy::PlaywrightProxy;
 use crate::ratelimit::Buckets;
 use crate::redact::SessionRedactor;
@@ -88,6 +90,14 @@ pub struct Inner {
     pub public_url: Url,
     /// Cancelled at shutdown (the proxies' `Stop::shutdown`).
     pub shutdown: CancellationToken,
+    /// Cancelled when the replica starts draining (closes live views).
+    pub drain: CancellationToken,
+    /// Opens the broker's screencast connections.
+    pub live_view: Arc<dyn LiveViewConnector>,
+    /// Open live views on this replica.
+    pub viewers: Viewers,
+    /// FastProof signals, when `fastproof.url` is set.
+    pub fastproof: Option<Arc<Signals>>,
     draining: AtomicBool,
 }
 
@@ -119,6 +129,10 @@ pub struct Wiring {
     pub cdp: Arc<dyn CdpProxy>,
     /// This replica.
     pub replica: ReplicaId,
+    /// Screencast client of the live view.
+    pub live_view: Arc<dyn LiveViewConnector>,
+    /// FastProof signals ([`Signals::from_config`]); `None` sends none.
+    pub fastproof: Option<Arc<Signals>>,
 }
 
 /// `session.denied` records of anonymous callers kept per client address per minute; the rest
@@ -165,6 +179,13 @@ impl AppState {
         if tokio::runtime::Handle::try_current().is_ok() {
             hooks.follow_ends(wiring.backend.subscribe(), shutdown.clone());
             scheduler.follow_ends(wiring.backend.subscribe(), shutdown.clone());
+            if let Some(sig) = &wiring.fastproof {
+                sig.follow(
+                    wiring.backend.subscribe(),
+                    cfg.team_policies(),
+                    shutdown.clone(),
+                );
+            }
         }
         let public_url =
             cfg.server.public_url.clone().unwrap_or_else(|| {
@@ -194,6 +215,10 @@ impl AppState {
             perms,
             redactor: SessionRedactor,
             shutdown,
+            drain: CancellationToken::new(),
+            live_view: wiring.live_view,
+            viewers: Viewers::default(),
+            fastproof: wiring.fastproof,
             draining: AtomicBool::new(false),
         }))
     }
@@ -207,6 +232,7 @@ impl AppState {
     /// requests answer `503 unavailable`.
     pub fn start_draining(&self) {
         self.draining.store(true, Ordering::Relaxed);
+        self.drain.cancel();
         self.scheduler.drain();
     }
 

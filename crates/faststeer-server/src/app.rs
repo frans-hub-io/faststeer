@@ -19,7 +19,9 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::state::{AppState, Wiring};
-use crate::{cdp, edge, guard, info, openapi, ops, playwright, redact, sessions};
+use crate::{
+    cdp, edge, events, guard, info, live_view, mcp, openapi, ops, playwright, redact, sessions, ui,
+};
 
 /// Longest wait for session ends and audit writes once the connections are closed.
 pub const FINAL_FLUSH: Duration = Duration::from_secs(5);
@@ -39,7 +41,9 @@ async fn not_found() -> ApiError {
     ApiError::not_found("route")
 }
 
-/// The main router: Playwright, CDP, the REST API, the platform routes, the OpenAPI document.
+/// The main router: Playwright, CDP, the REST API, the live view, MCP, the platform routes, the
+/// OpenAPI document and the embedded UI (its catch-all route serves the UI's client-side routes;
+/// every API route above takes precedence).
 ///
 /// Outermost first: [`edge::header_limits`] (431 over §9), [`redact::strip_path_token`] (before
 /// routing, so the path token never reaches the router, extractors or `OriginalUri`),
@@ -61,6 +65,7 @@ pub fn router(state: AppState) -> Router {
     let hosts = state.hosts.clone();
     let trusted = state.trusted_proxies.clone();
     let logins = state.logins.clone();
+    let mcp = mcp::router(&state);
     let routes = Router::new()
         .route(playwright::ROUTE, get(playwright::connect_latest))
         .route(playwright::ROUTE_MINOR, get(playwright::connect_minor))
@@ -73,10 +78,16 @@ pub fn router(state: AppState) -> Router {
             get(sessions::get_one).delete(sessions::delete_one),
         )
         .route(sessions::ROUTE_TOKEN, post(sessions::rotate_token))
+        .route(events::ROUTE, get(events::list))
+        .route(live_view::ROUTE, get(live_view::screencast))
         .route(sessions::ROUTE_TEAMS, get(sessions::teams))
+        .route(sessions::ROUTE_AUDIT, get(sessions::audit_query))
+        .route(sessions::ROUTE_REF, get(sessions::by_ref))
         .route("/api/openapi.json", get(openapi_json))
+        .merge(mcp)
         .merge(franshub_auth::routes::<AppState>())
         .merge(oidc)
+        .merge(ui::router::<AppState>())
         .fallback(not_found)
         .with_state(state)
         .layer(middleware::from_fn_with_state(headers, security_headers))
