@@ -10,8 +10,19 @@
 //! carry their expiry in the `faststeer.franshub.io/expires-at` annotation. Every update is a
 //! replace conditioned on `resourceVersion`, every delete carries a UID precondition. Errors and
 //! logs never contain record contents or Secret names.
+//!
+//! Lookups by sign-in cookie, login state and managed-token hash (S2-09): every replica
+//! remembers the keys the API
+//! did not know for [`NEGATIVE_TTL`] (at most [`NEGATIVE_CAPACITY`] of them), so a flood of the
+//! same unknown cookies costs one Secret read per key and replica, not one per request. Keys that
+//! exist are never cached: a sign-out or expiry still takes effect on every replica at once. A
+//! session or login created on this replica is forgotten from the cache at once (and an unknown
+//! answer of a read that raced the create is not remembered); one created on another replica is
+//! hidden from this one at most for the TTL, and only if this replica was asked for its key
+//! before it existed: keys are SHA-256 of 256-bit random values handed out only after the
+//! create, so a client cannot present one earlier.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -45,6 +56,78 @@ const KIND_LOGIN: &str = "login";
 const CAS_ATTEMPTS: usize = 5;
 const LOGIN_RECOUNT: Duration = Duration::from_secs(10);
 const LIST_MAX: usize = 10_000;
+/// How long a replica answers "unknown" for a key without asking the API again (S2-09).
+pub const NEGATIVE_TTL: Duration = Duration::from_secs(30);
+/// Most unknown keys a replica remembers; the oldest are forgotten first.
+pub const NEGATIVE_CAPACITY: usize = 16_384;
+
+/// Unknown store keys with their expiry, oldest first (every entry has the same TTL).
+struct NegativeCache {
+    ttl: Duration,
+    capacity: usize,
+    expires: HashMap<String, Instant>,
+    order: VecDeque<(String, Instant)>,
+    /// Bumped by every create on this replica; a read that started before one does not
+    /// remember its "unknown".
+    epoch: u64,
+}
+
+impl NegativeCache {
+    fn new(ttl: Duration, capacity: usize) -> Self {
+        Self {
+            ttl,
+            capacity: capacity.max(1),
+            expires: HashMap::new(),
+            order: VecDeque::new(),
+            epoch: 0,
+        }
+    }
+
+    fn pop_front(&mut self) {
+        if let Some((k, at)) = self.order.pop_front()
+            && self.expires.get(&k) == Some(&at)
+        {
+            self.expires.remove(&k);
+        }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while self.order.front().is_some_and(|(_, at)| *at <= now) {
+            self.pop_front();
+        }
+    }
+
+    /// `None` when `key` is known to be unknown, else the epoch to pass to [`Self::remember`].
+    fn check(&mut self, key: &str, now: Instant) -> Option<u64> {
+        self.expire(now);
+        if self.expires.contains_key(key) {
+            None
+        } else {
+            Some(self.epoch)
+        }
+    }
+
+    fn remember(&mut self, key: String, epoch: u64, now: Instant) {
+        if epoch != self.epoch || self.ttl.is_zero() {
+            return;
+        }
+        self.expire(now);
+        if self.expires.contains_key(&key) {
+            return;
+        }
+        while self.expires.len() >= self.capacity || self.order.len() >= 2 * self.capacity {
+            self.pop_front();
+        }
+        let at = now + self.ttl;
+        self.expires.insert(key.clone(), at);
+        self.order.push_back((key, at));
+    }
+
+    fn forget(&mut self, key: &str) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.expires.remove(key);
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -158,6 +241,7 @@ pub struct KubeSecretStore {
     max_logins: u64,
     api_timeout: Duration,
     logins: Mutex<LoginCount>,
+    negative: Mutex<NegativeCache>,
 }
 
 impl std::fmt::Debug for KubeSecretStore {
@@ -253,7 +337,37 @@ impl KubeSecretStore {
             max_logins: DEFAULT_MAX_LOGINS,
             api_timeout: Duration::from_secs(10),
             logins: Mutex::new(LoginCount::default()),
+            negative: Mutex::new(NegativeCache::new(NEGATIVE_TTL, NEGATIVE_CAPACITY)),
         }
+    }
+
+    /// Replaces the per-replica cache of unknown keys ([`NEGATIVE_TTL`] and
+    /// [`NEGATIVE_CAPACITY`] by default); a zero `ttl` turns it off.
+    pub fn with_negative_cache(mut self, ttl: Duration, capacity: usize) -> Self {
+        self.negative = Mutex::new(NegativeCache::new(ttl, capacity));
+        self
+    }
+
+    fn negative(&self) -> std::sync::MutexGuard<'_, NegativeCache> {
+        self.negative.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The Secret `name` of `kind` for the store key `cache_key`, answered from the cache of
+    /// unknown keys when it is there; an unknown answer is remembered.
+    async fn lookup(
+        &self,
+        cache_key: String,
+        name: &str,
+        kind: &str,
+    ) -> anyhow::Result<Option<Secret>> {
+        let Some(epoch) = self.negative().check(&cache_key, Instant::now()) else {
+            return Ok(None);
+        };
+        let s = self.get_secret(name, kind).await?;
+        if s.is_none() {
+            self.negative().remember(cache_key, epoch, Instant::now());
+        }
+        Ok(s)
     }
 
     /// Bounds pending logins (approximately across replicas: each counts at most every 10 s).
@@ -597,10 +711,13 @@ impl TokenStore for KubeSecretStore {
             None,
             record,
         );
-        match self
+        let ck = format!("{KIND_TOKEN}:{}", t.sha256);
+        self.negative().forget(&ck);
+        let created = self
             .call("create", self.secrets.create(&PostParams::default(), &s))
-            .await
-        {
+            .await;
+        self.negative().forget(&ck);
+        match created {
             Ok(_) => Ok(true),
             Err(e) => {
                 if let Err(r) = self.release_name(&t.name, t.id).await {
@@ -625,10 +742,14 @@ impl TokenStore for KubeSecretStore {
         if !is_sha256_hex(sha256) {
             return Ok(None);
         }
-        self.get_secret(&token_secret_name(sha256), KIND_TOKEN)
-            .await?
-            .map(|s| decode::<StoredToken>(&s).map(Into::into))
-            .transpose()
+        self.lookup(
+            format!("{KIND_TOKEN}:{sha256}"),
+            &token_secret_name(sha256),
+            KIND_TOKEN,
+        )
+        .await?
+        .map(|s| decode::<StoredToken>(&s).map(Into::into))
+        .transpose()
     }
 
     async fn list(&self) -> anyhow::Result<Vec<ApiToken>> {
@@ -709,6 +830,8 @@ impl SessionStore for KubeSecretStore {
         expires_at: DateTime<Utc>,
     ) -> anyhow::Result<()> {
         check_key(key)?;
+        let ck = format!("{KIND_SESSION}:{key}");
+        self.negative().forget(&ck);
         let s = self.secret(
             session_secret_name(key),
             KIND_SESSION,
@@ -716,17 +839,24 @@ impl SessionStore for KubeSecretStore {
             Some(expires_at),
             encode(record)?,
         );
-        self.put(s).await
+        let r = self.put(s).await;
+        // A read that ran while the Secret was being created may have remembered it as unknown.
+        self.negative().forget(&ck);
+        r
     }
 
     async fn session(&self, key: &str) -> anyhow::Result<Option<SessionRecord>> {
         if !is_sha256_hex(key) {
             return Ok(None);
         }
-        self.get_secret(&session_secret_name(key), KIND_SESSION)
-            .await?
-            .map(|s| decode(&s))
-            .transpose()
+        self.lookup(
+            format!("{KIND_SESSION}:{key}"),
+            &session_secret_name(key),
+            KIND_SESSION,
+        )
+        .await?
+        .map(|s| decode(&s))
+        .transpose()
     }
 
     async fn touch_session(
@@ -740,7 +870,11 @@ impl SessionStore for KubeSecretStore {
         }
         for _ in 0..CAS_ATTEMPTS {
             let Some(s) = self
-                .get_secret(&session_secret_name(key), KIND_SESSION)
+                .lookup(
+                    format!("{KIND_SESSION}:{key}"),
+                    &session_secret_name(key),
+                    KIND_SESSION,
+                )
                 .await?
             else {
                 return Ok(());
@@ -774,7 +908,11 @@ impl SessionStore for KubeSecretStore {
         }
         for _ in 0..CAS_ATTEMPTS {
             let Some(s) = self
-                .get_secret(&session_secret_name(key), KIND_SESSION)
+                .lookup(
+                    format!("{KIND_SESSION}:{key}"),
+                    &session_secret_name(key),
+                    KIND_SESSION,
+                )
                 .await?
             else {
                 return Ok(None);
@@ -812,6 +950,8 @@ impl SessionStore for KubeSecretStore {
                 anyhow::bail!("too many pending logins");
             }
         }
+        let ck = format!("{KIND_LOGIN}:{key}");
+        self.negative().forget(&ck);
         let s = self.secret(
             login_secret_name(key),
             KIND_LOGIN,
@@ -819,7 +959,9 @@ impl SessionStore for KubeSecretStore {
             Some(expires),
             encode(login)?,
         );
-        self.put(s).await?;
+        let r = self.put(s).await;
+        self.negative().forget(&ck);
+        r?;
         self.logins.lock().unwrap_or_else(|e| e.into_inner()).count += 1;
         Ok(())
     }
@@ -832,7 +974,14 @@ impl SessionStore for KubeSecretStore {
         if !is_sha256_hex(key) {
             return Ok(None);
         }
-        let Some(s) = self.get_secret(&login_secret_name(key), KIND_LOGIN).await? else {
+        let Some(s) = self
+            .lookup(
+                format!("{KIND_LOGIN}:{key}"),
+                &login_secret_name(key),
+                KIND_LOGIN,
+            )
+            .await?
+        else {
             return Ok(None);
         };
         let login: PendingLogin = decode(&s)?;

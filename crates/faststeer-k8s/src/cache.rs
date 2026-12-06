@@ -15,7 +15,7 @@ use kube::runtime::watcher::Event;
 use sha2::{Digest, Sha256};
 
 use crate::record::{pod_failure, to_chrono, try_record_from_pod};
-use crate::seal::{SealKey, verify_pod};
+use crate::seal::{SealError, SealKey, SealState, inspect};
 use crate::warm::{accept_warm, is_unclaimed};
 
 /// One live session pod.
@@ -43,6 +43,16 @@ pub(crate) struct Cache {
     pub instance: String,
     /// When set, only pods with a valid seal are sessions (K-04).
     pub seal: Option<SealKey>,
+    /// Pods with a valid seal of an earlier release (`v1`, not bound to the UID) count only when
+    /// they were created before this time: the replica's start. A rolling update keeps the
+    /// sessions and warm pods that exist, and a copy of such a pod made later is refused (S2-03).
+    pub legacy_before: Option<DateTime<Utc>>,
+    /// Pods of this installation by name whose seal verifies but is not accepted: pending
+    /// (created, not yet bound to the UID) or of an earlier release created after
+    /// `legacy_before`. They are never sessions or warm pods; the reaper deletes them when they
+    /// were left behind.
+    pub unbound: BTreeMap<String, Arc<Pod>>,
+    unbound_init: Option<BTreeMap<String, Arc<Pod>>>,
     pub live: BTreeMap<SessionId, Entry>,
     /// Live sessions whose pod this cache saw Ready at least once (any watch event, relist,
     /// own write or create answer), so a session that is Ready and fails between two reaper
@@ -78,6 +88,7 @@ impl Cache {
         Self {
             instance,
             seal,
+            legacy_before: Some(Utc::now()),
             ..Default::default()
         }
     }
@@ -95,12 +106,64 @@ impl Cache {
             .any(|r| &r.spec.id == id && r.pod_uid != uid)
     }
 
+    /// Whether the pod's seal makes it this installation's: bound to its UID, or of an earlier
+    /// release and created before [`Cache::legacy_before`]. `Ok` without a key.
+    fn seal_ok(&self, pod: &Pod) -> Result<(), SealError> {
+        let Some(key) = &self.seal else {
+            return Ok(());
+        };
+        match inspect(key, pod)? {
+            SealState::Bound => Ok(()),
+            SealState::Legacy
+                if pod
+                    .metadata
+                    .creation_timestamp
+                    .as_ref()
+                    .zip(self.legacy_before)
+                    .is_some_and(|(c, before)| to_chrono(c) < before) =>
+            {
+                Ok(())
+            }
+            SealState::Legacy => Err(SealError::Legacy),
+            SealState::Pending => Err(SealError::Pending),
+        }
+    }
+
+    /// The pod, if its seal verifies but is not accepted (pending or a late earlier-release
+    /// seal).
+    fn unbound_from(&self, pod: &Pod) -> Option<Arc<Pod>> {
+        match self.seal_ok(pod) {
+            Err(e @ (SealError::Pending | SealError::Legacy)) => {
+                tracing::debug!(
+                    pod = pod.metadata.name.as_deref().unwrap_or_default(),
+                    seal = %e,
+                    "a pod of this installation whose seal is not bound to it is not used"
+                );
+                Some(Arc::new(pod.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Removes an unbound pod by name (any UID when `uid` is `None`).
+    fn drop_unbound(&mut self, name: &str, uid: Option<&str>) {
+        if self
+            .unbound
+            .get(name)
+            .is_some_and(|p| uid.is_none() || p.metadata.uid.as_deref() == uid)
+        {
+            self.unbound.remove(name);
+        }
+    }
+
     /// The pod as an unclaimed warm pod of this installation, if it is one.
     fn warm_from(&self, pod: &Pod) -> Option<Arc<Pod>> {
         if !is_unclaimed(pod) {
             return None;
         }
-        match accept_warm(pod, &self.instance, self.seal.as_ref()) {
+        let accepted = accept_warm(pod, &self.instance, None)
+            .and_then(|()| self.seal_ok(pod).map_err(crate::warm::WarmRefusal::Seal));
+        match accepted {
             Ok(()) => Some(Arc::new(pod.clone())),
             Err(e) => {
                 tracing::warn!(
@@ -126,13 +189,12 @@ impl Cache {
     }
 
     fn entry_from(&self, pod: Pod) -> Option<(SessionId, Entry)> {
-        if let Some(key) = &self.seal
-            && pod
-                .metadata
-                .labels
-                .as_ref()
-                .is_some_and(|l| l.contains_key(label::SESSION_ID))
-            && let Err(e) = verify_pod(key, &pod)
+        if pod
+            .metadata
+            .labels
+            .as_ref()
+            .is_some_and(|l| l.contains_key(label::SESSION_ID))
+            && let Err(e) = self.seal_ok(&pod)
         {
             tracing::warn!(
                 pod = pod.metadata.name.as_deref().unwrap_or_default(),
@@ -175,9 +237,16 @@ impl Cache {
             Event::Init => {
                 self.pods_init = Some(BTreeMap::new());
                 self.warm_init = Some(BTreeMap::new());
+                self.unbound_init = Some(BTreeMap::new());
             }
             Event::InitApply(pod) => {
-                if let Some(w) = self.warm_from(&pod) {
+                if let Some(u) = self.unbound_from(&pod) {
+                    if let (Some(buf), Some(name)) =
+                        (self.unbound_init.as_mut(), pod.metadata.name.clone())
+                    {
+                        buf.insert(name, u);
+                    }
+                } else if let Some(w) = self.warm_from(&pod) {
                     if let (Some(buf), Some(name)) =
                         (self.warm_init.as_mut(), pod.metadata.name.clone())
                     {
@@ -203,6 +272,7 @@ impl Cache {
             }
             Event::InitDone => {
                 self.warm = self.warm_init.take().unwrap_or_default();
+                self.unbound = self.unbound_init.take().unwrap_or_default();
                 ch.warm_changed = true;
                 let mut next = self.pods_init.take().unwrap_or_default();
                 let old = std::mem::take(&mut self.live);
@@ -234,6 +304,19 @@ impl Cache {
                 self.pods_synced = true;
             }
             Event::Apply(pod) => {
+                if let Some(u) = self.unbound_from(&pod) {
+                    if let Some(name) = pod.metadata.name.clone() {
+                        if self.drop_warm(&name, None) {
+                            ch.warm_changed = true;
+                        }
+                        self.unbound.insert(name, u);
+                    }
+                    self.pods_watch_ok = true;
+                    return ch;
+                }
+                if let Some(name) = pod.metadata.name.as_deref() {
+                    self.drop_unbound(name, None);
+                }
                 if let Some(w) = self.warm_from(&pod) {
                     if let Some(name) = pod.metadata.name.clone() {
                         self.warm.insert(name, w);
@@ -271,10 +354,11 @@ impl Cache {
                 }
             }
             Event::Delete(pod) => {
-                if let Some(name) = pod.metadata.name.as_deref()
-                    && self.drop_warm(name, pod.metadata.uid.as_deref())
-                {
-                    ch.warm_changed = true;
+                if let Some(name) = pod.metadata.name.as_deref() {
+                    self.drop_unbound(name, pod.metadata.uid.as_deref());
+                    if self.drop_warm(name, pod.metadata.uid.as_deref()) {
+                        ch.warm_changed = true;
+                    }
                 }
                 if let Some((id, mut e)) = self.entry_from(pod) {
                     let same = self
@@ -750,6 +834,105 @@ mod tests {
         copy.metadata.uid = Some("u-copy".into());
         let ch = c.apply_pod_event(Event::Apply(copy), now);
         assert!(ch.events.is_empty() && !c.live.contains_key(&id));
+    }
+
+    fn kt(t: DateTime<Utc>) -> k8s_openapi::apimachinery::pkg::apis::meta::v1::Time {
+        serde_json::from_value(json!(t.to_rfc3339())).unwrap()
+    }
+
+    /// S2-03: a replica that restarted has an empty ended ring, so the first-seen and ended-id
+    /// rules cannot refuse a copy of a session pod that ended before the restart. The seal is
+    /// bound to the pod's UID, so the copy (same name, labels and annotations, seal included,
+    /// created within the seal's skew) is still not a session.
+    #[test]
+    fn s2_03_a_restarted_replica_refuses_a_replayed_session_pod() {
+        use crate::seal::{SealKey, seal_pod};
+        let key = SealKey::new(&[7u8; 32]).unwrap();
+        let created = Utc::now() - chrono::Duration::minutes(3);
+        let (id, mut original) = pod("u-original");
+        original.metadata.creation_timestamp = Some(kt(created));
+        seal_pod(&key, &mut original, created);
+        // The replica that created it accepted it.
+        let mut before = Cache::new("faststeer".into(), Some(key.clone()));
+        before.apply_pod_event(Event::Init, created);
+        before.apply_pod_event(Event::InitDone, created);
+        before.apply_pod_event(Event::Apply(original.clone()), created);
+        assert!(before.live.contains_key(&id));
+
+        // The session ended and its pod is gone; the replica restarts with an empty cache.
+        let mut after = Cache::new("faststeer".into(), Some(key.clone()));
+        let now = Utc::now();
+        after.apply_pod_event(Event::Init, now);
+        after.apply_pod_event(Event::InitDone, now);
+        let mut copy = original.clone();
+        copy.metadata.uid = Some("u-attacker".into());
+        copy.metadata.creation_timestamp = Some(kt(created + chrono::Duration::minutes(2)));
+        let ch = after.apply_pod_event(Event::Apply(copy.clone()), now);
+        assert!(ch.events.is_empty() && !after.live.contains_key(&id));
+        assert!(
+            after.unbound.is_empty(),
+            "a copy is not even an unbound pod"
+        );
+        // Also when it is listed on the restart, and when offered as this replica's create.
+        let mut relisted = Cache::new("faststeer".into(), Some(key));
+        relisted.apply_pod_event(Event::Init, now);
+        relisted.apply_pod_event(Event::InitApply(copy.clone()), now);
+        relisted.apply_pod_event(Event::InitDone, now);
+        assert!(!relisted.live.contains_key(&id));
+        assert!(relisted.insert_created(copy).is_none());
+    }
+
+    /// S2-03: a pod with a pending seal (created, not yet bound to its UID) is never a session
+    /// or a warm pod; it is kept aside for the reaper until its bound seal arrives. A seal of
+    /// an earlier release counts only for pods created before the replica started (a rolling
+    /// update), never for one created later.
+    #[test]
+    fn s2_03_pending_and_late_legacy_seals_are_kept_aside() {
+        use crate::seal::{SealKey, legacy_seal, seal_pod};
+        let key = SealKey::new(&[7u8; 32]).unwrap();
+        let now = Utc::now();
+        let mut c = Cache::new("faststeer".into(), Some(key.clone()));
+        c.legacy_before = Some(now);
+        c.apply_pod_event(Event::Init, now);
+        c.apply_pod_event(Event::InitDone, now);
+
+        let spec = playwright_spec("web");
+        let mut built = build_session_pod(&spec, &config(), now).unwrap();
+        seal_pod(&key, &mut built, now);
+        let mut pending = built.clone();
+        pending.metadata.uid = Some("u-new".into());
+        pending.metadata.creation_timestamp = Some(kt(now));
+        let ch = c.apply_pod_event(Event::Apply(pending.clone()), now);
+        assert!(ch.events.is_empty() && !c.live.contains_key(&spec.id));
+        assert!(c.unbound.contains_key(&spec.id.pod_name()));
+        assert!(c.insert_created(pending.clone()).is_none());
+        // The bound seal arrives: a session, no longer aside.
+        let mut bound = pending.clone();
+        seal_pod(&key, &mut bound, now);
+        let ch = c.apply_pod_event(Event::Apply(bound.clone()), now);
+        assert_eq!(kinds(&ch), vec![("upserted", SessionState::Starting)]);
+        assert!(c.unbound.is_empty());
+
+        // Earlier release: accepted when created before the start, aside when created after.
+        let (old_id, mut old) = pod("u-old");
+        old.metadata.creation_timestamp = Some(kt(now - chrono::Duration::minutes(5)));
+        legacy_seal(&key, &mut old, now - chrono::Duration::minutes(5));
+        c.apply_pod_event(Event::Apply(old), now);
+        assert!(c.live.contains_key(&old_id));
+        let (late_id, mut late) = pod("u-late");
+        late.metadata.creation_timestamp = Some(kt(now + chrono::Duration::seconds(5)));
+        legacy_seal(&key, &mut late, now + chrono::Duration::seconds(5));
+        c.apply_pod_event(Event::Apply(late.clone()), now);
+        assert!(!c.live.contains_key(&late_id));
+        assert!(c.unbound.contains_key(&late_id.pod_name()));
+        // Deleted: gone from the side set too.
+        c.apply_pod_event(Event::Delete(late), now);
+        assert!(!c.unbound.contains_key(&late_id.pod_name()));
+        // A relist rebuilds the set.
+        c.apply_pod_event(Event::Init, now);
+        c.apply_pod_event(Event::InitApply(pending), now);
+        c.apply_pod_event(Event::InitDone, now);
+        assert!(c.unbound.contains_key(&spec.id.pod_name()));
     }
 
     /// K-10: slot Lease names carry the instance, so two installations with the same team name

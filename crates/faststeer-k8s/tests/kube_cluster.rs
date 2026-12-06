@@ -540,6 +540,7 @@ async fn warm_pool(client: Client, ns: String, instance: String) {
                 broker_namespace: Some(ns.clone()),
                 warm_interval: Some(Duration::from_secs(1)),
                 reaper_interval: Some(Duration::from_secs(3)),
+                seal_key: Some(warm_seal_key()),
                 ..Default::default()
             },
         )
@@ -695,7 +696,72 @@ async fn warm_pool(client: Client, ns: String, instance: String) {
         .await
         .expect("list slots");
     assert!(slots.items.is_empty(), "every slot is released");
+
+    // S2-03: someone who can create pods re-creates the claimed pod under its name with its
+    // labels and annotations (seal included) once it is gone. A replica that starts now (an
+    // empty cache, no memory of the session) does not take it for a session: the seal is
+    // bound to the original pod's UID.
+    let gone = tokio::time::timeout(Duration::from_secs(90), async {
+        while pods
+            .get_opt(&warm_name)
+            .await
+            .expect("get the claimed pod")
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await;
+    assert!(gone.is_ok(), "the claimed pod is deleted");
+    let mut copy = Pod::default();
+    copy.metadata.name = Some(warm_name.clone());
+    copy.metadata.labels = p.metadata.labels.clone();
+    let mut ann = p.metadata.annotations.clone().unwrap_or_default();
+    for k in [
+        annotation::END_REASON,
+        annotation::END_MESSAGE,
+        annotation::ENDED_BY,
+    ] {
+        ann.remove(k);
+    }
+    copy.metadata.annotations = Some(ann);
+    copy.spec = p.spec.clone();
+    if let Some(s) = copy.spec.as_mut() {
+        s.node_name = None;
+    }
+    pods.create(&Default::default(), &copy)
+        .await
+        .expect("create the copy");
+    let c = KubeBackend::start_with(
+        client.clone(),
+        cfg.clone(),
+        ReplicaId {
+            pod_name: "faststeer-wc".into(),
+            pod_uid: String::new(),
+        },
+        shutdown.clone(),
+        StartOptions {
+            pod_hook: Some(agnhost_hook()),
+            broker_namespace: Some(ns.clone()),
+            seal_key: Some(warm_seal_key()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start");
+    assert!(c.wait_synced(Duration::from_secs(30)).await);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        c.get(&claimed.id).is_none(),
+        "a replayed session pod is not a session"
+    );
+    let _ = pods.delete(&warm_name, &DeleteParams::default()).await;
     shutdown.cancel();
+}
+
+/// The seal key of the warm pool test's replicas.
+fn warm_seal_key() -> faststeer_k8s::SealKey {
+    faststeer_k8s::SealKey::new(&[b's'; 40]).expect("seal key")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

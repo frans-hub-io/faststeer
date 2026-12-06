@@ -17,6 +17,15 @@ struct FakeSecrets {
     /// Replaces that answer 409 before touching anything (after bumping the stored version).
     conflicts: usize,
     fail_creates: bool,
+    /// Reads of single Secrets by name.
+    gets: BTreeMap<String, usize>,
+}
+
+impl FakeSecrets {
+    fn counted_get(&mut self, name: &str) -> Option<&Value> {
+        *self.gets.entry(name.to_string()).or_default() += 1;
+        self.items.get(name)
+    }
 }
 
 type Shared = Arc<StdMutex<FakeSecrets>>;
@@ -81,7 +90,7 @@ fn handle(s: &Shared, method: &str, path: &str, query: &str, body: Value) -> (u1
                 json!({"apiVersion": "v1", "kind": "SecretList", "metadata": {"resourceVersion": f.rv.to_string()}, "items": items}),
             )
         }
-        ("GET", false) => match f.items.get(&name) {
+        ("GET", false) => match f.counted_get(&name) {
             Some(v) => (200, v.clone()),
             None => status(404, "NotFound"),
         },
@@ -129,6 +138,11 @@ fn handle(s: &Shared, method: &str, path: &str, query: &str, body: Value) -> (u1
 
 async fn store() -> (KubeSecretStore, Shared) {
     let shared: Shared = Arc::default();
+    (store_on(shared.clone()).await, shared)
+}
+
+/// A store (one replica) on the fake `shared`.
+async fn store_on(shared: Shared) -> KubeSecretStore {
     let s2 = shared.clone();
     let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
         let s = s2.clone();
@@ -152,7 +166,7 @@ async fn store() -> (KubeSecretStore, Shared) {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let client =
         Client::try_from(kube::Config::new(format!("http://{addr}").parse().unwrap())).unwrap();
-    (KubeSecretStore::new(client, "fs", "faststeer"), shared)
+    KubeSecretStore::new(client, "fs", "faststeer")
 }
 
 fn token(name: &str, now: DateTime<Utc>, days: i64) -> ApiToken {
@@ -511,4 +525,135 @@ async fn errors_name_no_secret_and_no_key() {
     let meta = sec["metadata"].to_string();
     assert!(!meta.contains("secret-id-token") && !meta.contains("alice"));
     assert!(sec["data"]["record"].is_string());
+}
+
+fn reads(shared: &Shared) -> usize {
+    shared.lock().unwrap().gets.values().sum()
+}
+
+/// S2-09: anonymous requests with made-up sign-in cookies (or login states) cost at most one
+/// Secret read per unknown key and replica within the TTL, whatever their number; existing
+/// sessions are never cached, so a sign-out on another replica takes effect at once; a session
+/// created on this replica is found at once even when its key was looked up as unknown before.
+#[tokio::test]
+async fn s2_09_unknown_cookies_are_read_once_per_key() {
+    let shared: Shared = Arc::default();
+    let a = store_on(shared.clone()).await;
+    let b = store_on(shared.clone()).await;
+    let at = now();
+    let exp = at + chrono::Duration::hours(1);
+
+    // 1000 requests over 100 random cookies: one read per cookie.
+    let cookies: Vec<String> = (0..100)
+        .map(|_| digest(&Uuid::new_v4().to_string()))
+        .collect();
+    for i in 0..1000 {
+        assert!(a.session(&cookies[i % 100]).await.unwrap().is_none());
+    }
+    assert_eq!(reads(&shared), 100);
+    assert!(shared.lock().unwrap().gets.values().all(|n| *n == 1));
+    // The same for touches, deletes and login states (another cache key per kind).
+    for c in &cookies {
+        a.touch_session(c, at, exp).await.unwrap();
+        assert!(a.delete_session(c).await.unwrap().is_none());
+        assert!(a.take_login(c, at).await.unwrap().is_none());
+        assert!(a.take_login(c, at).await.unwrap().is_none());
+    }
+    assert_eq!(reads(&shared), 200);
+    // 1000 distinct cookies: never more than one read each.
+    shared.lock().unwrap().gets.clear();
+    for _ in 0..1000 {
+        let c = digest(&Uuid::new_v4().to_string());
+        assert!(a.session(&c).await.unwrap().is_none());
+        assert!(a.session(&c).await.unwrap().is_none());
+    }
+    assert_eq!(reads(&shared), 1000);
+
+    // A session created on this replica under a key it had looked up is found at once.
+    let mine = &cookies[0];
+    a.create_session(mine, &session_record(at), exp)
+        .await
+        .unwrap();
+    assert_eq!(a.session(mine).await.unwrap().unwrap(), session_record(at));
+    // Hits are never cached: every lookup reads, and a sign-out on another replica counts at
+    // once.
+    shared.lock().unwrap().gets.clear();
+    for _ in 0..3 {
+        assert!(a.session(mine).await.unwrap().is_some());
+    }
+    assert_eq!(reads(&shared), 3);
+    assert!(b.delete_session(mine).await.unwrap().is_some());
+    assert!(a.session(mine).await.unwrap().is_none());
+    // A login state put on this replica is found at once too.
+    a.put_login(&cookies[1], &login(), exp).await.unwrap();
+    assert!(a.take_login(&cookies[1], at).await.unwrap().is_some());
+
+    // Bearer tokens with made-up values: one read per hash; a token created here is found.
+    shared.lock().unwrap().gets.clear();
+    let t = token("ci", at, 30);
+    for _ in 0..50 {
+        assert!(a.by_hash(&t.sha256).await.unwrap().is_none());
+    }
+    assert_eq!(reads(&shared), 1);
+    assert!(a.create(&t, at).await.unwrap());
+    assert_eq!(a.by_hash(&t.sha256).await.unwrap().unwrap().id, t.id);
+}
+
+/// S2-09: the cache is bounded (oldest first) and its entries expire; a session created on
+/// another replica under a key this replica remembered as unknown is found after the TTL.
+#[tokio::test]
+async fn s2_09_unknown_keys_expire_and_are_bounded() {
+    let shared: Shared = Arc::default();
+    let a = store_on(shared.clone())
+        .await
+        .with_negative_cache(Duration::from_millis(300), 10);
+    let b = store_on(shared.clone()).await;
+    let at = now();
+    let exp = at + chrono::Duration::hours(1);
+    let keys: Vec<String> = (0..11).map(|i| digest(&format!("k{i}"))).collect();
+    for k in &keys {
+        assert!(a.session(k).await.unwrap().is_none());
+    }
+    assert_eq!(reads(&shared), 11);
+    // The first key was pushed out by the eleventh; the others are still remembered.
+    assert!(a.session(&keys[0]).await.unwrap().is_none());
+    assert!(a.session(&keys[5]).await.unwrap().is_none());
+    assert_eq!(reads(&shared), 12);
+    assert!(a.negative().expires.len() <= 10);
+
+    b.create_session(&keys[5], &session_record(at), exp)
+        .await
+        .unwrap();
+    assert!(
+        a.session(&keys[5]).await.unwrap().is_none(),
+        "hidden for at most the TTL"
+    );
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(
+        a.session(&keys[5]).await.unwrap().unwrap(),
+        session_record(at)
+    );
+    // A zero TTL turns the cache off.
+    let off = store_on(shared.clone())
+        .await
+        .with_negative_cache(Duration::ZERO, 10);
+    shared.lock().unwrap().gets.clear();
+    assert!(off.session(&keys[7]).await.unwrap().is_none());
+    assert!(off.session(&keys[7]).await.unwrap().is_none());
+    assert_eq!(reads(&shared), 2);
+}
+
+/// A read that raced a create on the same replica does not remember the key as unknown.
+#[test]
+fn s2_09_a_read_that_raced_a_create_is_not_remembered() {
+    let mut n = NegativeCache::new(Duration::from_secs(30), 4);
+    let t = Instant::now();
+    let epoch = n.check("s:k", t).unwrap();
+    n.forget("s:k");
+    n.remember("s:k".into(), epoch, t);
+    assert!(n.check("s:k", t).is_some());
+    let epoch = n.check("s:k", t).unwrap();
+    n.remember("s:k".into(), epoch, t);
+    assert!(n.check("s:k", t).is_none());
+    assert!(n.check("s:k", t + Duration::from_secs(31)).is_some());
 }

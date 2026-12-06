@@ -18,10 +18,10 @@ use super::{CallError, KubeBackend};
 use crate::pod::{build_session_pod, build_warm_pod_from, warm_template};
 use crate::reaper::{Liveness, STARTUP_SLACK};
 use crate::record::try_record_from_pod;
-use crate::seal::seal_pod;
+use crate::seal::{is_bound, seal_pod};
 use crate::warm::{
     MAX_CLAIM_ATTEMPTS, PlanInput, WARM_SHAPE_ANNOTATION, WarmDelete, WarmPod, claim_check,
-    claim_patch, free_ordinal, plan, shape_digest, warm_pod_name,
+    claim_patch, free_ordinal, plan, runs_as_created, shape_digest, warm_pod_name,
 };
 
 /// Interval of the replenish loop when nothing wakes it.
@@ -130,14 +130,24 @@ impl KubeBackend {
             if !c.synced() {
                 return Vec::new();
             }
+            // A warm pod sealed by an earlier release is never claimed here: the plan sees no
+            // shape, so it is deleted as stale unless a live replica of that release made it.
+            let sealed = self.opts.seal_key.is_some();
             let pods: Vec<WarmPod> = c
                 .warm
                 .values()
-                .filter_map(|p| WarmPod::from_pod(p))
+                .filter_map(|p| {
+                    let mut w = WarmPod::from_pod(p)?;
+                    if sealed && !is_bound(p) {
+                        w.shape = None;
+                    }
+                    Some(w)
+                })
                 .collect();
             let used: BTreeSet<String> = c
                 .warm
                 .keys()
+                .chain(c.unbound.keys())
                 .cloned()
                 .chain(c.live.values().map(|e| e.record.pod_name.clone()))
                 .collect();
@@ -257,7 +267,15 @@ impl KubeBackend {
                     .await
                 {
                     Ok(created) => {
-                        self.lock().insert_warm(created);
+                        let sealed = match self.seal_created_warm(&pod, created).await {
+                            Ok(p) => p,
+                            Err(e) => {
+                                tracing::warn!(image = %key, pod = %name, error = %e, "deleted a warm pod this replica could not seal");
+                                self.warm_state().failed(key, now);
+                                break;
+                            }
+                        };
+                        self.lock().insert_warm(sealed);
                         actions.push(WarmAction::Created(name));
                     }
                     // Another replica replenishes this key right now; look again next round.
@@ -279,6 +297,44 @@ impl KubeBackend {
         actions
     }
 
+    /// The warm pod this replica's create of `sent` returned, checked and sealed: it must run as
+    /// sent with no node chosen at create ([`runs_as_created`]: a mutating admission that
+    /// changed it makes the pod useless), and with a seal key its seal is bound to its UID
+    /// ([`KubeBackend::bind_seal`]). On an error the pod is deleted (UID precondition).
+    async fn seal_created_warm(&self, sent: &Pod, created: Pod) -> Result<Pod, String> {
+        let checked = runs_as_created(&created, sent)
+            .map_err(|d| format!("the cluster changed the pod at create: {d}"));
+        let sealed = match (checked, &self.opts.seal_key) {
+            (Err(e), _) => Err(e),
+            (Ok(()), Some(k)) => self.bind_seal(k, &created).await.map_err(|e| e.to_string()),
+            (Ok(()), None) => return Ok(created),
+        };
+        if sealed.is_err() {
+            let name = created.metadata.name.as_deref().unwrap_or_default();
+            if let Err(e) = self.delete_pod(name, created.metadata.uid.as_deref()).await {
+                tracing::warn!(pod = %name, error = %e, "could not delete a warm pod; the reaper deletes it");
+            }
+        }
+        sealed
+    }
+
+    /// Why the cached warm pod `p` cannot serve a request for `key` whose pod would be `want`,
+    /// or `Ok`: [`claim_check`], and with a seal key a seal bound to the pod's UID (a warm pod
+    /// sealed by an earlier release is never claimed).
+    fn warm_claim_check(
+        &self,
+        p: &Pod,
+        key: &str,
+        shape: &str,
+        want: &Pod,
+        now: DateTime<Utc>,
+    ) -> Result<(), String> {
+        if self.opts.seal_key.is_some() && !is_bound(p) {
+            return Err("sealed by an earlier release".into());
+        }
+        claim_check(p, key, shape, want, now)
+    }
+
     /// Claims a Ready warm pod for `spec`, whose own pod would be `want` (built, hooked; the
     /// caller already holds the team slot). Candidates are the warm pods of the image whose
     /// shape equals `want`'s and that run as built, tried in random order (so replicas rarely
@@ -297,7 +353,7 @@ impl KubeBackend {
         let all: Vec<Arc<Pod>> = self.lock().warm.values().cloned().collect();
         let mut candidates = Vec::new();
         for p in all {
-            match claim_check(&p, &spec.image.key, &shape, want, now) {
+            match self.warm_claim_check(&p, &spec.image.key, &shape, want, now) {
                 Ok(()) => candidates.push(p),
                 Err(reason) => tracing::debug!(
                     pod = p.metadata.name.as_deref().unwrap_or_default(),
@@ -412,7 +468,7 @@ impl KubeBackend {
             .map(|p| {
                 (
                     p.metadata.name.clone().unwrap_or_default(),
-                    claim_check(p, &spec.image.key, &shape, &want, now),
+                    self.warm_claim_check(p, &spec.image.key, &shape, &want, now),
                 )
             })
             .collect()

@@ -16,7 +16,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::{CallError, KubeBackend};
 use crate::reaper::{
-    Liveness, NodeHealth, REAPER_INTERVAL, REAPER_JITTER, ReapContext, Verdict, decide, slot_leaked,
+    Liveness, NodeHealth, REAPER_INTERVAL, REAPER_JITTER, ReapContext, Verdict, decide,
+    slot_leaked, unbound_expired,
 };
 use crate::record::{to_chrono, try_record_from_pod};
 
@@ -38,6 +39,7 @@ pub(crate) enum Action {
     End(SessionId, EndReason),
     Finish(SessionId),
     SlotReleased(String),
+    UnboundDeleted(String),
 }
 
 fn condition<'a>(pod: &'a Pod, kind: &str) -> Option<&'a k8s_openapi::api::core::v1::PodCondition> {
@@ -267,7 +269,44 @@ impl KubeBackend {
             }
         }
         actions.extend(self.reap_slots(now).await);
+        actions.extend(self.reap_unbound(now, listed).await);
         actions
+    }
+
+    /// Deletes the pods whose seal verifies but is not accepted once [`unbound_expired`] says so
+    /// (UID precondition; a pod re-sealed meanwhile has left the set).
+    async fn reap_unbound(&self, now: DateTime<Utc>, listed: bool) -> Vec<Action> {
+        let pods: Vec<Arc<Pod>> = self.lock().unbound.values().cloned().collect();
+        let mut out = Vec::new();
+        for p in pods {
+            let creator = p
+                .metadata
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get(annotation::CREATED_BY))
+                .map(|c| {
+                    if listed {
+                        self.replicas()
+                            .liveness(c, self.replica.pod_name.as_str(), now)
+                    } else {
+                        Liveness::Alive
+                    }
+                });
+            if !unbound_expired(&p, crate::seal::is_pending(&p), creator, now) {
+                continue;
+            }
+            let name = p.metadata.name.clone().unwrap_or_default();
+            match self.delete_pod(&name, p.metadata.uid.as_deref()).await {
+                Ok(()) => {
+                    metrics::counter!(m::REAPER_ACTIONS_TOTAL, m::label::REASON => "unbound_seal")
+                        .increment(1);
+                    tracing::info!(pod = %name, "reaper deleted a pod whose seal is not bound to it");
+                    out.push(Action::UnboundDeleted(name));
+                }
+                Err(e) => tracing::warn!(pod = %name, error = %e, "reaper could not delete a pod"),
+            }
+        }
+        out
     }
 
     /// Liveness of the creator and of every attached replica.

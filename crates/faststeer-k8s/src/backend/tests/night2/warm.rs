@@ -152,7 +152,8 @@ fn make_warm_ready(fake: &Fake) {
         }
         let start = labels::format_time(Utc::now() - chrono::Duration::seconds(20));
         p["status"] = json!({"phase": "Running", "podIP": "198.51.100.20", "startTime": start,
-            "conditions": [{"type": "Ready", "status": "True", "lastTransitionTime": start}]});
+            "conditions": [{"type": "PodScheduled", "status": "True", "lastTransitionTime": start},
+                           {"type": "Ready", "status": "True", "lastTransitionTime": start}]});
         p["spec"]["nodeName"] = json!("node-a");
         p["metadata"]["resourceVersion"] = json!(rv);
     }
@@ -516,9 +517,11 @@ async fn claim_conflicts_refusals_and_slot_release() {
     assert!(!rec.warm);
     assert_eq!(rec.pod_name, spec3.id.pod_name());
     let c = calls_of(&calls);
-    assert_eq!(c.len(), 3, "{c:?}");
+    assert_eq!(c.len(), 4, "{c:?}");
     assert!(c[1].starts_with(&format!("PATCH {PODS}/{first}")));
     assert!(c[2].starts_with(&format!("POST {PODS}")));
+    // The seal of the created pod is bound to its UID.
+    assert!(c[3].starts_with(&format!("PATCH {PODS}/{}", spec3.id.pod_name())));
 }
 
 /// Warm pods that are not sessions stay out of reach, and only sealed warm pods of this
@@ -557,7 +560,12 @@ async fn unclaimed_and_forged_warm_pods_are_not_sessions() {
         panic!("not created");
     };
     assert!(!rec.warm);
-    assert!(calls_of(&calls).iter().all(|c| !c.starts_with("PATCH")));
+    assert!(
+        calls_of(&calls)
+            .iter()
+            .all(|c| !c.starts_with(&format!("PATCH {PODS}/{name}"))),
+        "the forged warm pod is never patched"
+    );
 
     // A real warm pod is not a session: no record, no attach, no token rotation.
     let (b2, _) = backend_on(&fake, cfg.clone(), "faststeer-1", StartOptions::default()).await;
@@ -646,5 +654,207 @@ async fn a_shadow_of_a_claimed_session_is_ignored() {
     assert_eq!(
         b.get(&spec.id).unwrap().pod_ip,
         Some("198.51.100.20".parse().unwrap())
+    );
+}
+
+/// S2-03: a warm pod whose seal cannot be bound (the cluster refuses the re-seal) is deleted
+/// at once and the key backs off; one that a mutating admission changed at create (here: a
+/// node chosen at create) is deleted without being sealed. Neither is ever a warm pod.
+#[tokio::test]
+async fn s2_03_warm_pods_are_sealed_with_their_uid_or_deleted() {
+    let fake: Fake = Arc::default();
+    let cfg = warm_config(2, 1);
+    let (b, calls) = backend_on(&fake, cfg.clone(), "faststeer-0", sealed()).await;
+    let name = warm_pod_name("faststeer", KEY, 0);
+    let now = Utc::now();
+    assert_eq!(
+        b.warm_round(now).await,
+        vec![WarmAction::Created(name.clone())]
+    );
+    let c = calls_of(&calls);
+    assert_eq!(
+        c,
+        vec![format!("POST {PODS}?"), format!("PATCH {PODS}/{name}?")]
+    );
+    let sent: Pod = serde_json::from_value(body_of(&calls, "POST ")).unwrap();
+    assert_eq!(
+        verify_pod(&seal_key(), &sent),
+        Err(crate::seal::SealError::Pending)
+    );
+    let bind = body_of(&calls, "PATCH ");
+    let stored = fake.lock().unwrap().pods[&name].clone();
+    assert_eq!(bind["metadata"]["uid"], stored["metadata"]["uid"]);
+    assert!(
+        bind.get("spec").is_none(),
+        "the re-seal changes only the seal"
+    );
+    assert_eq!(
+        bind["metadata"]["annotations"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        vec![SEAL_ANNOTATION]
+    );
+    let stored: Pod = serde_json::from_value(stored).unwrap();
+    assert_eq!(verify_pod(&seal_key(), &stored), Ok(()));
+    assert_eq!(b.lock().warm.len(), 1);
+
+    // The re-seal is refused (an admission policy without the re-seal rule).
+    let fake: Fake = Arc::default();
+    let (b, calls) = backend_on(&fake, cfg.clone(), "faststeer-0", sealed()).await;
+    fake.lock().unwrap().hook = Some(Arc::new(|_: &mut FakeState, call: &str, _: &Value| {
+        call.starts_with("PATCH ")
+            .then(|| status(422, "Invalid", "denied by the admission policy"))
+    }));
+    assert!(b.warm_round(now).await.is_empty());
+    assert_eq!(
+        calls_of(&calls),
+        vec![
+            format!("POST {PODS}?"),
+            format!("PATCH {PODS}/{name}?"),
+            format!("DELETE {PODS}/{name}?"),
+        ]
+    );
+    assert!(fake.lock().unwrap().pods.is_empty());
+    assert!(b.lock().warm.is_empty());
+    calls.lock().unwrap().clear();
+    assert!(
+        b.warm_round(now + chrono::Duration::seconds(1))
+            .await
+            .is_empty()
+    );
+    assert!(calls_of(&calls).is_empty(), "the key backs off");
+
+    // A node chosen at create: deleted, never sealed.
+    let fake: Fake = Arc::default();
+    let (b, calls) = backend_on(&fake, cfg.clone(), "faststeer-0", sealed()).await;
+    fake.lock().unwrap().hook = Some(Arc::new(|st: &mut FakeState, call: &str, body: &Value| {
+        if !call.starts_with(&format!("POST {PODS}")) {
+            return None;
+        }
+        let mut body = body.clone();
+        body["spec"]["nodeName"] = json!("node-the-attacker-controls");
+        st.hook = None;
+        let r = fake_responder_once(st, call, &body);
+        Some(r)
+    }));
+    assert!(b.warm_round(now).await.is_empty());
+    assert_eq!(
+        calls_of(&calls),
+        vec![format!("POST {PODS}?"), format!("DELETE {PODS}/{name}?")]
+    );
+    assert!(b.lock().warm.is_empty());
+}
+
+/// Creates a pod in the fake as its POST handler does (for hooks that change the request).
+fn fake_responder_once(st: &mut FakeState, _call: &str, body: &Value) -> (u16, Value) {
+    st.uid += 1;
+    let uid = format!("pod-uid-{}", st.uid);
+    let rv = st.bump();
+    let mut v = created(body, &uid).1;
+    crate::test_support::api_server_defaults(&mut v);
+    v["metadata"]["resourceVersion"] = json!(rv);
+    v["metadata"]["creationTimestamp"] = json!(labels::format_time(Utc::now()));
+    st.pods
+        .insert(body["metadata"]["name"].as_str().unwrap().into(), v.clone());
+    (201, v)
+}
+
+/// S2-03, rolling update: a warm pod sealed by an earlier release is never claimed by a replica
+/// with a key; it counts as stale, so the plan deletes it once its creator is gone.
+#[tokio::test]
+async fn s2_03_warm_pods_of_an_earlier_release_are_not_claimed() {
+    let fake: Fake = Arc::default();
+    let _leases = with_lease_store(&fake);
+    let cfg = warm_config(2, 1);
+    let (old, _) = backend_on(&fake, cfg.clone(), "faststeer-old", StartOptions::default()).await;
+    let name = warm_pod_name("faststeer", KEY, 0);
+    old.warm_round(Utc::now()).await;
+    {
+        // What the earlier release wrote: a `v1` seal, issued at the creation.
+        let mut st = fake.lock().unwrap();
+        let p = st.pods.get_mut(&name).unwrap();
+        let mut pod: Pod = serde_json::from_value(p.clone()).unwrap();
+        let created = crate::record::to_chrono(pod.metadata.creation_timestamp.as_ref().unwrap());
+        crate::seal::legacy_seal(&seal_key(), &mut pod, created);
+        *p = serde_json::to_value(&pod).unwrap();
+    }
+    make_warm_ready(&fake);
+    let (b, calls) = backend_on(&fake, cfg.clone(), "faststeer-0", sealed()).await;
+    b.lock().legacy_before = Some(Utc::now() + chrono::Duration::seconds(5));
+    relist(&b, &fake);
+    assert_eq!(
+        b.lock().warm.len(),
+        1,
+        "accepted: it existed before the start"
+    );
+    let spec = request(&cfg, "faststeer-0");
+    assert_eq!(
+        b.warm_candidates(&spec),
+        vec![(name.clone(), Err("sealed by an earlier release".into()))]
+    );
+    calls.lock().unwrap().clear();
+    let CreateOutcome::Created(rec) = b.create(&spec).await.unwrap() else {
+        panic!("not created");
+    };
+    assert!(!rec.warm);
+    assert!(
+        calls_of(&calls)
+            .iter()
+            .all(|c| !c.starts_with(&format!("PATCH {PODS}/{name}")))
+    );
+    // While its creator may be alive it is kept and not counted: a bound one is created.
+    assert_eq!(
+        b.warm_round(Utc::now()).await,
+        vec![WarmAction::Created(warm_pod_name("faststeer", KEY, 1))]
+    );
+    // Its creator is not a live replica: deleted as stale.
+    assert!(b.refresh_replicas().await);
+    let actions = b.warm_round(Utc::now()).await;
+    assert!(
+        actions.contains(&WarmAction::Deleted(name.clone(), WarmDelete::Stale)),
+        "{actions:?}"
+    );
+}
+
+/// S2-03: a pod left with a pending seal (its creator died between the create and the re-seal)
+/// is deleted by any replica's reaper after the grace, with its UID as precondition; a fresh one
+/// is left to its creator.
+#[tokio::test]
+async fn s2_03_the_reaper_deletes_pods_left_with_a_pending_seal() {
+    let fake: Fake = Arc::default();
+    let cfg = warm_config(2, 0);
+    let (b, calls) = backend_on(&fake, cfg.clone(), "faststeer-0", sealed()).await;
+    let put = |uid: &str, age: i64| -> String {
+        let spec = request(&cfg, "faststeer-gone");
+        let mut pod = crate::pod::build_session_pod(&spec, &cfg, Utc::now()).unwrap();
+        let created = Utc::now() - chrono::Duration::seconds(age);
+        crate::seal::seal_pod(&seal_key(), &mut pod, created);
+        let name = spec.id.pod_name();
+        let mut v = serde_json::to_value(&pod).unwrap();
+        v["metadata"]["uid"] = json!(uid);
+        v["metadata"]["resourceVersion"] = json!("1");
+        v["metadata"]["creationTimestamp"] = json!(labels::format_time(created));
+        fake.lock().unwrap().pods.insert(name.clone(), v);
+        name
+    };
+    let left = put("uid-left", 120);
+    let fresh = put("uid-fresh", 5);
+    relist(&b, &fake);
+    assert!(b.list(&SessionFilter::default()).is_empty());
+    assert_eq!(b.lock().unbound.len(), 2);
+    calls.lock().unwrap().clear();
+    let actions = b.reap_once(Utc::now()).await;
+    assert!(
+        actions.contains(&crate::backend::reap::Action::UnboundDeleted(left.clone())),
+        "{actions:?}"
+    );
+    let del = body_of(&calls, &format!("DELETE {PODS}/{left}"));
+    assert_eq!(del["preconditions"]["uid"], "uid-left");
+    assert!(
+        calls_of(&calls)
+            .iter()
+            .all(|c| !c.starts_with(&format!("DELETE {PODS}/{fresh}")))
     );
 }

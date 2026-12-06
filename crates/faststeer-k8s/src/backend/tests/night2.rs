@@ -46,6 +46,11 @@ impl FakeState {
         {
             return status(409, "Conflict", "the object has been modified");
         }
+        if let Some(want) = body["metadata"]["uid"].as_str()
+            && p["metadata"]["uid"] != want
+        {
+            return status(409, "Conflict", "Precondition failed: UID in precondition");
+        }
         let mut body = body.clone();
         if let Some(m) = body["metadata"].as_object_mut() {
             m.remove("resourceVersion");

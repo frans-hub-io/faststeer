@@ -10,7 +10,7 @@ use faststeer_core::labels::{annotation, encode_end_message};
 use faststeer_core::{EndReason, SessionRecord, SessionState};
 use k8s_openapi::api::core::v1::Pod;
 
-use crate::record::{pod_failure, timeout_failure};
+use crate::record::{pod_failure, timeout_failure, to_chrono};
 
 /// Base interval of the reaper.
 pub const REAPER_INTERVAL: Duration = Duration::from_secs(10);
@@ -24,6 +24,9 @@ pub const STARTUP_SLACK: Duration = Duration::from_secs(30);
 pub const FINISH_END_AFTER: Duration = Duration::from_secs(15);
 /// How long a slot Lease may exist without a pod of its holder.
 pub const SLOT_LEAK_AFTER: Duration = Duration::from_secs(60);
+/// How long a pod may keep a pending seal (created, not yet bound to its UID) before a reaper
+/// deletes it: its creating replica binds it within one API call or deletes it.
+pub const PENDING_SEAL_GRACE: Duration = Duration::from_secs(60);
 /// How long a node may be not ready before its sessions are `node_lost`.
 pub const NODE_NOT_READY_AFTER: Duration = Duration::from_secs(40);
 
@@ -289,6 +292,27 @@ pub fn slot_leaked(
         return false;
     }
     holder_ended || lease_created.is_some_and(|c| secs(now - c) >= SLOT_LEAK_AFTER)
+}
+
+/// Whether a reaper deletes a pod of this installation whose seal verifies but is not accepted
+/// (S2-03; the cache's `unbound` pods): with a pending seal, once it is older than
+/// [`PENDING_SEAL_GRACE`] (its creator never bound it); with an earlier release's seal, once its
+/// creating replica is dead (`creator`; a pod without a creator counts as dead). Such a pod is
+/// never a session or a claimable warm pod; deleting it frees its name and its node resources.
+pub fn unbound_expired(
+    pod: &Pod,
+    pending: bool,
+    creator: Option<Liveness>,
+    now: DateTime<Utc>,
+) -> bool {
+    if pod.metadata.deletion_timestamp.is_some() {
+        return false;
+    }
+    if pending {
+        let created = pod.metadata.creation_timestamp.as_ref().map(to_chrono);
+        return created.is_some_and(|c| secs(now - c) >= PENDING_SEAL_GRACE);
+    }
+    !matches!(creator, Some(Liveness::Alive))
 }
 
 #[cfg(test)]
