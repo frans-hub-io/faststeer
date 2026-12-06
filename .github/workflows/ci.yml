@@ -234,6 +234,10 @@ jobs:
         with:
           python-version: "3.13"
       - run: bash .github/scripts/retry.sh pip install --require-hashes --no-deps -r .github/requirements/docs.txt
+      - name: API reference matches the OpenAPI schema
+        run: |
+          python -I docs/tools/gen_api_reference.py schemas/openapi.json > "$RUNNER_TEMP/api.md"
+          diff -u docs/api.md "$RUNNER_TEMP/api.md"
       - run: mkdocs build --strict
 
   images:
