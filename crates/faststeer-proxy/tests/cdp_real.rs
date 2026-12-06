@@ -307,7 +307,12 @@ async fn raw_cdp_like_puppeteer() {
     let created: Value = serde_json::from_str(&body).unwrap();
     front_ws(&f, created["webSocketDebuggerUrl"].as_str().unwrap());
     let (s5, _) = http("GET", &format!("{}/json/protocol", f.http())).await;
-    assert_eq!(s5, 200);
+    assert_eq!(s5, 404);
+    let (s6, _) = http("GET", &format!("{}/json/version", f.http())).await;
+    assert_eq!(
+        s6, 200,
+        "the browser must still answer after /json/protocol"
+    );
 
     let (sc, ctl) = screencast::start(c.addr, LiveViewOptions::default())
         .await

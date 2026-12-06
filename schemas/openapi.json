@@ -928,7 +928,7 @@
           "cdp"
         ],
         "summary": "`GET /cdp/{id}/json/version`.",
-        "description": "DevTools /json/version of an explicit CDP session, with webSocketDebuggerUrl rewritten to the broker. The same works for /json/list, /json, /json/protocol, PUT /json/new?<url>, /json/activate/{target} and /json/close/{target}, and under /cdp/{id}/t/{token}/ with the session token in the path. Authentication: the session token (X-FastSteer-Session-Token or Authorization: Bearer fss_...) or the owner's Authorization. Every session token failure is the same 401.",
+        "description": "DevTools /json/version of an explicit CDP session, with webSocketDebuggerUrl rewritten to the broker. The same works for /json/list, /json, PUT /json/new?<url>, /json/activate/{target} and /json/close/{target} (/json/protocol answers 404), and under /cdp/{id}/t/{token}/ with the session token in the path. Authentication: the session token (X-FastSteer-Session-Token or Authorization: Bearer fss_...) or the owner's Authorization. Every session token failure is the same 401.",
         "operationId": "cdp_json_doc",
         "parameters": [
           {

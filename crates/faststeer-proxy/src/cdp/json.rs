@@ -19,8 +19,6 @@ use crate::{CloseCause, ConnInfo, ConnStats, ProxyError, ProxyHooks, pod_http};
 
 /// Largest `/json/version`, `/json/list`, `/json/new` answer read from the pod.
 pub const MAX_JSON_BODY: usize = 4 * 1024 * 1024;
-/// Largest `/json/protocol` answer read from the pod (Chrome's is about 1.6 MB).
-pub const MAX_PROTOCOL_BODY: usize = 16 * 1024 * 1024;
 
 const JSON_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -206,7 +204,9 @@ fn json_response(status: StatusCode, body: Vec<u8>) -> Response<Body> {
 ///   is not contacted. An allowed URL calls `on_navigation(c, url, "json/new")` (the audit `via`
 ///   of [`NavigationVia::JsonNew`]) and is forwarded re-encoded, so the pod opens exactly the
 ///   checked URL. More than 8 KiB of query is a `400`.
-/// - `Protocol`, `Activate`, `Close`: passed through.
+/// - `Protocol`: answered `404` here and never sent to the pod (the headless shell of CDP
+///   session pods aborts on it); clients use the protocol definition they bundle.
+/// - `Activate`, `Close`: passed through.
 ///
 /// The pod request has `Host: <pod address>` and no `Origin`; pod failures are `502`/`504`
 /// texts that name the session, never the pod address. `on_open` and `on_close` bracket each
@@ -220,7 +220,12 @@ pub async fn proxy_json(
     let (method, path, max) = match &e {
         JsonEndpoint::Version => (Method::GET, "/json/version".to_string(), MAX_JSON_BODY),
         JsonEndpoint::List => (Method::GET, "/json/list".to_string(), MAX_JSON_BODY),
-        JsonEndpoint::Protocol => (Method::GET, "/json/protocol".to_string(), MAX_PROTOCOL_BODY),
+        JsonEndpoint::Protocol => {
+            return text(
+                StatusCode::NOT_FOUND,
+                "FastSteer: /json/protocol is not offered; use the protocol definition bundled with your CDP client.",
+            );
+        }
         JsonEndpoint::Activate(id) => (Method::GET, format!("/json/activate/{id}"), MAX_JSON_BODY),
         JsonEndpoint::Close(id) => (Method::GET, format!("/json/close/{id}"), MAX_JSON_BODY),
         JsonEndpoint::New(query) => {

@@ -27,8 +27,8 @@ pub use inspect::{
     download_path_allowed, inspect, is_pod_local, upload_path_allowed,
 };
 pub use json::{
-    JsonEndpoint, MAX_JSON_BODY, MAX_PROTOCOL_BODY, RewriteError, decode_new_url, proxy_json,
-    rewrite_discovery, rewrite_ws_url,
+    JsonEndpoint, MAX_JSON_BODY, RewriteError, decode_new_url, proxy_json, rewrite_discovery,
+    rewrite_ws_url,
 };
 pub use ws::proxy_ws;
 

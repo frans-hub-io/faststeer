@@ -443,9 +443,14 @@ async fn json_endpoints_are_rewritten() {
         assert!(v[0].get("devtoolsFrontendUrl").is_none());
         assert!(!body.contains(&b.addr.to_string()));
     }
+    while b.seen.try_recv().is_ok() {}
     let (s, body) = http("GET", &format!("{}/json/protocol", f.http())).await;
-    assert_eq!(s, 200);
-    assert!(body.contains("\"domains\""));
+    assert_eq!(s, 404, "{body}");
+    assert!(body.contains("not offered"), "{body}");
+    assert!(
+        b.seen.try_recv().is_err(),
+        "/json/protocol must not reach the browser"
+    );
 
     let (s, body) = http("GET", &format!("{}/json/activate/{PAGE_A}", f.http())).await;
     assert_eq!((s, body.as_str()), (200, "Target activated"));

@@ -112,7 +112,7 @@ impl EndpointError {
         match self {
             EndpointError::Unknown => ErrorReply::new(
                 ErrorCode::NotFound,
-                "No such DevTools endpoint; use /json/version, /json/list, /json/protocol, /json/new, /json/activate/<target>, /json/close/<target>, /devtools/browser or /devtools/page/<target>.",
+                "No such DevTools endpoint; use /json/version, /json/list, /json/new, /json/activate/<target>, /json/close/<target>, /devtools/browser or /devtools/page/<target>.",
             ),
             EndpointError::UsePut => {
                 ErrorReply::new(ErrorCode::BadRequest, "Use PUT for /json/new.")
