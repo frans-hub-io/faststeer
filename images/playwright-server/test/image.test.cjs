@@ -1,8 +1,7 @@
 'use strict';
 const assert = require('node:assert/strict');
-const { spawn, execFileSync } = require('node:child_process');
+const { spawn, spawnSync, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
-const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
@@ -10,7 +9,7 @@ const { test } = require('node:test');
 const here = path.resolve(__dirname, '..');
 const script = path.join(here, 'make-browsers-path.sh');
 const runServer = path.join(here, 'run-server.cjs');
-const { startDevtoolsForward, FORWARD_PORT, DEVTOOLS_PORT } = require(runServer);
+const { forwarderArgs } = require(runServer);
 
 function tmp() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'fs-image-'));
@@ -37,7 +36,7 @@ function mirror() {
   const src = path.join(tmp(), 'ms-playwright');
   const dst = path.join(tmp(), 'browsers');
   fakeBrowsers(src);
-  execFileSync('sh', [script, src, dst], { env: { PATH: process.env.PATH, FASTSTEER_CDP_PORT: '9222' } });
+  execFileSync('sh', [script, src, dst], { env: { PATH: process.env.PATH } });
   return { src, dst };
 }
 
@@ -53,8 +52,8 @@ test('Chromium executables become wrappers that add only the loopback DevTools p
     assert.ok(st.isFile() && !st.isSymbolicLink(), `${rel} is not a regular file`);
     assert.equal(st.mode & 0o777, 0o755);
     const text = fs.readFileSync(wrapper, 'utf8');
-    assert.equal(text, `#!/bin/sh\nexec "${path.join(src, rel)}" "$@" --remote-debugging-port=6000\n`);
-    assert.doesNotMatch(text, /remote-debugging-address|remote-allow-origins|9222/);
+    assert.equal(text, `#!/bin/sh\nexec '${path.join(src, rel)}' "$@" --remote-debugging-port=6000\n`);
+    assert.doesNotMatch(text, /remote-debugging-address|remote-allow-origins/);
     const out = execFileSync(wrapper, ['--headless', 'a b']).toString().trim().split('\n');
     assert.deepEqual(out, ['--headless', 'a b', '--remote-debugging-port=6000']);
   }
@@ -73,94 +72,20 @@ test('everything else is linked unchanged', () => {
   }
 });
 
+test('a Chromium path with characters outside [A-Za-z0-9._/-] is refused, not written into a wrapper', () => {
+  for (const bad of ['a"b', 'a$(touch x)b', 'a`id`b', "a'b", 'a b']) {
+    const src = path.join(tmp(), 'ms-playwright');
+    const dst = path.join(tmp(), 'browsers');
+    writeExe(path.join(src, 'chromium-1200', bad, 'chrome'), '#!/bin/sh\n');
+    const r = spawnSync('sh', [script, src, dst], { env: { PATH: process.env.PATH }, encoding: 'utf8' });
+    assert.notEqual(r.status, 0, bad);
+    assert.match(r.stderr, /refusing a path outside/);
+    assert.ok(!fs.existsSync(path.join(dst, 'chromium-1200', bad, 'chrome')), bad);
+  }
+});
+
 test('a missing source directory fails', () => {
   assert.throws(() => execFileSync('sh', [script, path.join(tmp(), 'missing'), path.join(tmp(), 'out')], { stdio: 'pipe' }));
-});
-
-test('the fixed ports match the session pod contract', () => {
-  assert.equal(FORWARD_PORT, 6665);
-  assert.equal(DEVTOOLS_PORT, 6000);
-});
-
-function listen(server, port = 0, host = '127.0.0.1') {
-  return new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(port, host, () => resolve(server.address().port));
-  });
-}
-
-function connect(port) {
-  return new Promise((resolve, reject) => {
-    const s = net.connect({ host: '127.0.0.1', port }, () => resolve(s));
-    s.once('error', reject);
-  });
-}
-
-function closed(socket) {
-  return new Promise((resolve) => {
-    if (socket.destroyed) resolve();
-    socket.once('close', resolve);
-  });
-}
-
-async function forwarder(targetPort) {
-  const server = startDevtoolsForward({ listenHost: '127.0.0.1', listenPort: 0, targetPort });
-  await new Promise((resolve) => server.once('listening', resolve));
-  return server;
-}
-
-test('the forwarder relays bytes both ways', async () => {
-  const echo = net.createServer((s) => s.pipe(s));
-  const target = await listen(echo);
-  const fwd = await forwarder(target);
-  const c = await connect(fwd.address().port);
-  const got = new Promise((resolve) => c.once('data', (d) => resolve(d.toString())));
-  c.write('GET /json/version HTTP/1.1\r\n\r\n');
-  assert.equal(await got, 'GET /json/version HTTP/1.1\r\n\r\n');
-  c.destroy();
-  fwd.close();
-  echo.close();
-});
-
-test('a refused upstream closes the client side', async () => {
-  const probe = net.createServer();
-  const dead = await listen(probe);
-  probe.close();
-  const fwd = await forwarder(dead);
-  const c = await connect(fwd.address().port);
-  c.on('error', () => {});
-  await closed(c);
-  fwd.close();
-});
-
-test('an upstream that drops the connection closes the client side', async () => {
-  const sockets = [];
-  const target = net.createServer((s) => sockets.push(s));
-  const port = await listen(target);
-  const fwd = await forwarder(port);
-  const c = await connect(fwd.address().port);
-  c.on('error', () => {});
-  for (let i = 0; i < 50 && sockets.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
-  sockets[0].destroy();
-  await closed(c);
-  fwd.close();
-  target.close();
-});
-
-test('a client that resets closes the upstream side', async () => {
-  const sockets = [];
-  const target = net.createServer((s) => {
-    s.on('error', () => {});
-    sockets.push(s);
-  });
-  const port = await listen(target);
-  const fwd = await forwarder(port);
-  const c = await connect(fwd.address().port);
-  for (let i = 0; i < 50 && sockets.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
-  c.resetAndDestroy();
-  await closed(sockets[0]);
-  fwd.close();
-  target.close();
 });
 
 function fakeInstall() {
@@ -194,15 +119,31 @@ function start(file, env) {
   return { child, ready, exited, output: () => out };
 }
 
-async function portFree(port) {
-  const s = net.createServer();
-  try {
-    await listen(s, port, '0.0.0.0');
-    s.close();
-    return true;
-  } catch {
-    return false;
+function fakeForwarder() {
+  const dir = tmp();
+  const bin = path.join(dir, 'faststeer');
+  writeExe(
+    bin,
+    [
+      '#!/bin/sh',
+      'out=$(dirname "$0")',
+      'printf "%s\\n" "$@" > "$out/args"',
+      'printf "%s" "$FASTSTEER_DEVTOOLS_KEY" > "$out/key"',
+      "trap 'echo term > \"$out/term\"; exit 0' TERM",
+      'echo $$ > "$out/pid"',
+      'while :; do sleep 0.05; done',
+      '',
+    ].join('\n'),
+  );
+  return { bin, dir };
+}
+
+async function waitFor(file) {
+  for (let i = 0; i < 200; i++) {
+    if (fs.existsSync(file)) return true;
+    await new Promise((r) => setTimeout(r, 25));
   }
+  return false;
 }
 
 test('the launcher passes the arguments to the Playwright CLI and exits on SIGTERM', async () => {
@@ -214,41 +155,50 @@ test('the launcher passes the arguments to the Playwright CLI and exits on SIGTE
   assert.equal(code, 0);
 });
 
-test('without FASTSTEER_DEVTOOLS_FORWARD nothing listens on 6665', async (t) => {
-  if (!(await portFree(FORWARD_PORT))) return t.skip('port 6665 is in use on this machine');
-  const run = start(fakeInstall(), {});
+test('the launcher has no DevTools forwarder of its own', () => {
+  assert.doesNotMatch(fs.readFileSync(runServer, 'utf8'), /node:net|createServer|\.listen\(/);
+  assert.deepEqual(forwarderArgs(), ['devtools-forward', '--listen', '0.0.0.0:6665', '--to', '127.0.0.1:6000']);
+});
+
+test('without FASTSTEER_DEVTOOLS_FORWARD the forwarder binary is not started', async () => {
+  const fwd = fakeForwarder();
+  const run = start(fakeInstall(), { FASTSTEER_DEVTOOLS_FORWARDER: fwd.bin, FASTSTEER_DEVTOOLS_KEY: 'k' });
   await run.ready;
-  await assert.rejects(connect(FORWARD_PORT));
+  await new Promise((r) => setTimeout(r, 200));
+  assert.ok(!fs.existsSync(path.join(fwd.dir, 'pid')));
   run.child.kill('SIGTERM');
   await run.exited;
 });
 
-test('with FASTSTEER_DEVTOOLS_FORWARD=1 the launcher forwards 6665 to 127.0.0.1:6000 and still exits on SIGTERM', async (t) => {
-  if (!(await portFree(FORWARD_PORT)) || !(await portFree(DEVTOOLS_PORT))) {
-    return t.skip('port 6665 or 6000 is in use on this machine');
-  }
-  const held = [];
-  const devtools = net.createServer((s) => {
-    held.push(s);
-    s.on('error', () => {});
-    s.write('devtools');
+test('with FASTSTEER_DEVTOOLS_FORWARD=1 the launcher runs the forwarder binary with the key in its environment and stops it on SIGTERM', async () => {
+  const fwd = fakeForwarder();
+  const key = 'ab'.repeat(32);
+  const run = start(fakeInstall(), {
+    FASTSTEER_DEVTOOLS_FORWARD: '1',
+    FASTSTEER_DEVTOOLS_FORWARDER: fwd.bin,
+    FASTSTEER_DEVTOOLS_KEY: key,
   });
-  await listen(devtools, DEVTOOLS_PORT, '127.0.0.1');
-  const run = start(fakeInstall(), { FASTSTEER_DEVTOOLS_FORWARD: '1' });
   await run.ready;
-  let c;
-  for (let i = 0; i < 50 && !c; i++) {
-    c = await connect(FORWARD_PORT).catch(() => undefined);
-    if (!c) await new Promise((r) => setTimeout(r, 50));
-  }
-  assert.ok(c, 'nothing listens on 6665');
-  c.on('error', () => {});
-  const got = await new Promise((resolve) => c.once('data', (d) => resolve(d.toString())));
-  assert.equal(got, 'devtools');
+  assert.ok(await waitFor(path.join(fwd.dir, 'pid')), 'the forwarder did not start');
+  assert.deepEqual(fs.readFileSync(path.join(fwd.dir, 'args'), 'utf8').trim().split('\n'), forwarderArgs());
+  assert.equal(fs.readFileSync(path.join(fwd.dir, 'key'), 'utf8'), key);
   run.child.kill('SIGTERM');
   const { code } = await run.exited;
   assert.equal(code, 0);
-  await closed(c);
-  for (const s of held) s.destroy();
-  devtools.close();
+  assert.ok(await waitFor(path.join(fwd.dir, 'term')), 'the forwarder was not stopped');
+  assert.doesNotMatch(run.output(), new RegExp(key));
+});
+
+test('a missing forwarder binary leaves the Playwright server running', async () => {
+  const run = start(fakeInstall(), {
+    FASTSTEER_DEVTOOLS_FORWARD: '1',
+    FASTSTEER_DEVTOOLS_FORWARDER: path.join(tmp(), 'missing'),
+  });
+  await run.ready;
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(run.child.exitCode, null);
+  assert.match(run.output(), /DevTools forwarder/);
+  run.child.kill('SIGTERM');
+  const { code } = await run.exited;
+  assert.equal(code, 0);
 });

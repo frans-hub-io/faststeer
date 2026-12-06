@@ -203,6 +203,10 @@ async fn fake_backend(cfg: Config, opts: StartOptions) -> (Arc<KubeBackend>, Cal
     let opts = StartOptions {
         api_timeout: Duration::from_millis(500),
         broker_namespace: Some(BROKER_NS.into()),
+        broker_image: opts
+            .broker_image
+            .clone()
+            .or_else(|| Some(crate::pod::DEFAULT_BROKER_IMAGE.into())),
         ..opts
     };
     let b = Arc::new(KubeBackend::new(

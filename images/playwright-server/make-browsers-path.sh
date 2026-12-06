@@ -12,10 +12,20 @@ fi
 
 mkdir -p "$dst"
 
+safe_path() {
+  case "$1" in
+    '' | *[!A-Za-z0-9._/-]*)
+      echo "make-browsers-path: refusing a path outside [A-Za-z0-9._/-]: $1" >&2
+      exit 1
+      ;;
+  esac
+}
+
 write_wrapper() {
   real=$1
   target=$2
-  printf '#!/bin/sh\nexec "%s" "$@" --remote-debugging-port=%s\n' "$real" "$port" > "$target"
+  safe_path "$real"
+  printf "#!/bin/sh\nexec '%s' \"\$@\" --remote-debugging-port=%s\n" "$real" "$port" > "$target"
   chmod 0755 "$target"
 }
 

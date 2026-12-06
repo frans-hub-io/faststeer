@@ -50,7 +50,7 @@ async fn json_version_answers_a_real_chrome() {
     let mut answered = false;
     while Instant::now() < deadline {
         let started = Instant::now();
-        if faststeer_k8s::json_version_answers(addr, Duration::from_secs(2)).await {
+        if faststeer_k8s::json_version_answers(addr, None, Duration::from_secs(2)).await {
             answered = true;
             assert!(
                 started.elapsed() < Duration::from_secs(1),

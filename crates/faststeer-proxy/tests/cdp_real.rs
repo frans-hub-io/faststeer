@@ -549,21 +549,37 @@ async fn s1_03_s1_07_real_browser_routes_to_files_are_closed() {
         return;
     };
     let port = faststeer_k8s::DEVTOOLS_PORT;
-    if TcpListener::bind(("127.0.0.1", port)).await.is_err() {
+    let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await else {
         panic!("port {port} (the pod DevTools port) is taken on this machine");
-    }
+    };
     let core = playwright_core(Path::new(&dir)).expect("no playwright-core found");
     let node = std::env::var("FASTSTEER_TEST_NODE").unwrap_or_else(|_| "node".into());
-    let c = chrome_on(
+    let chrome_port = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let chrome = chrome_on(
         &bin,
         "s1",
-        port,
+        chrome_port,
         &[
             "--remote-debugging-address=127.0.0.1",
             "--remote-debugging-port=9223",
         ],
     )
     .await;
+    // As in a pod: the keyed forwarder listens on the DevTools port in front of Chrome.
+    let key = faststeer_proxy::devtools::DevtoolsKey::parse(&"5a".repeat(32)).unwrap();
+    let fwd = listener.local_addr().unwrap();
+    faststeer_proxy::devtools::add_key_source(std::sync::Arc::new(OneKey(fwd, key.clone())));
+    tokio::spawn(faststeer_proxy::devtools_forward::serve(
+        listener,
+        faststeer_proxy::devtools_forward::ForwardConfig::new(chrome.addr, key),
+        std::sync::Arc::default(),
+        tokio_util::sync::CancellationToken::new(),
+    ));
+    let mut c = chrome;
+    c.addr = fwd;
     assert_eq!(c.addr.port(), port);
     let ok_file = if std::env::temp_dir().starts_with("/tmp") {
         let f = std::env::temp_dir().join(format!("faststeer-s1-{}.txt", std::process::id()));
@@ -628,4 +644,122 @@ async fn s1_03_s1_07_real_browser_routes_to_files_are_closed() {
         policy(m);
     }
     assert_eq!(v["filePages"], serde_json::json!([]), "{v}");
+}
+
+struct OneKey(SocketAddr, faststeer_proxy::devtools::DevtoolsKey);
+
+impl faststeer_proxy::devtools::DevtoolsKeySource for OneKey {
+    fn devtools_key(&self, addr: SocketAddr) -> Option<faststeer_proxy::devtools::DevtoolsKey> {
+        (addr == self.0).then(|| self.1.clone())
+    }
+}
+
+/// S2-02 with a real browser: the in-pod forwarder in front of Chrome's loopback DevTools. The
+/// broker's paths (readiness, `/json`, CDP WebSocket, screencast, the backend's readiness check)
+/// reach the browser through it with the key; a raw connection without the preamble gets
+/// nothing, and neither does one with another key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s2_02_the_keyed_forwarder_in_front_of_a_real_chrome() {
+    use faststeer_proxy::devtools::{DevtoolsKey, add_key_source};
+    use faststeer_proxy::devtools_forward::{ForwardConfig, ForwardStats, serve};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Ok(bin) = std::env::var("FASTSTEER_TEST_CHROME") else {
+        eprintln!("skipped: set FASTSTEER_TEST_CHROME to run against a real Chromium");
+        return;
+    };
+    let c = chrome(&bin, "forwarder").await;
+    let key_text = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+    let key = DevtoolsKey::parse(key_text).unwrap();
+    assert_eq!(
+        faststeer_k8s::devtools_preamble(key_text).unwrap(),
+        key.preamble().to_vec(),
+        "the backend's readiness check and the proxy send the same preamble"
+    );
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fwd = l.local_addr().unwrap();
+    let stats = Arc::new(ForwardStats::default());
+    let stop = tokio_util::sync::CancellationToken::new();
+    tokio::spawn(serve(
+        l,
+        ForwardConfig::new(c.addr, key.clone()),
+        stats.clone(),
+        stop.clone(),
+    ));
+
+    // Before the broker knows the key, its own paths get nothing either.
+    assert!(browser_ready(fwd, Duration::from_secs(2)).await.is_err());
+    assert!(!faststeer_k8s::json_version_answers(fwd, None, Duration::from_secs(2)).await);
+    let other = "0".repeat(64);
+    assert!(!faststeer_k8s::json_version_answers(fwd, Some(&other), Duration::from_secs(2)).await);
+
+    // A raw client without the preamble: closed, no HTTP answer, Chrome never sees it.
+    let relayed_before = stats.relayed.load(Ordering::SeqCst);
+    let mut raw = TcpStream::connect(fwd).await.unwrap();
+    raw.write_all(format!("GET /json/version HTTP/1.1\r\nHost: {fwd}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(10), raw.read_to_end(&mut buf)).await;
+    assert!(
+        read.is_ok(),
+        "the forwarder kept an unauthenticated connection open"
+    );
+    assert!(buf.is_empty(), "{}", String::from_utf8_lossy(&buf));
+    assert_eq!(stats.relayed.load(Ordering::SeqCst), relayed_before);
+
+    add_key_source(Arc::new(OneKey(fwd, key)));
+    assert!(faststeer_k8s::json_version_answers(fwd, Some(key_text), Duration::from_secs(5)).await);
+    browser_ready(fwd, Duration::from_secs(10))
+        .await
+        .expect("readiness through the forwarder");
+
+    let f = cdp_front(fwd, CdpPolicy::default(), limits(), Stop::default()).await;
+    let (s, body) = http("GET", &format!("{}/json/version", f.http())).await;
+    assert_eq!(s, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let mut b = Cdp::open(&front_ws(&f, v["webSocketDebuggerUrl"].as_str().unwrap())).await;
+    let r = b
+        .call("Target.createTarget", None, json!({"url": "about:blank"}))
+        .await;
+    let target = r["result"]["targetId"].as_str().unwrap().to_string();
+    let r = b
+        .call(
+            "Target.attachToTarget",
+            None,
+            json!({"targetId": target, "flatten": true}),
+        )
+        .await;
+    let session = r["result"]["sessionId"].as_str().unwrap().to_string();
+    let r = b
+        .call(
+            "Runtime.evaluate",
+            Some(&session),
+            json!({"expression": "document.body.style.background = 'red'; 6*7"}),
+        )
+        .await;
+    assert_eq!(r["result"]["result"]["value"], 42);
+
+    let (mut sc, ctl) = screencast::start(fwd, LiveViewOptions::default())
+        .await
+        .expect("the live view through the forwarder");
+    let frame = tokio::time::timeout(Duration::from_secs(15), sc.frames.recv())
+        .await
+        .expect("no screencast frame within 15 s")
+        .expect("screencast ended");
+    assert_eq!(&frame.jpeg[..2], &[0xff, 0xd8], "not a JPEG");
+    ctl.stop().await;
+
+    // Still nothing for a raw client while the broker's connections are open.
+    let mut raw = TcpStream::connect(fwd).await.unwrap();
+    raw.write_all(b"GET /json/list HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), raw.read_to_end(&mut buf)).await;
+    assert!(buf.is_empty());
+    assert!(stats.refused.load(Ordering::SeqCst) >= 4);
+    stop.cancel();
 }

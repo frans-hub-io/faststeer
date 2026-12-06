@@ -110,6 +110,7 @@ pub(crate) fn io_reason(e: &std::io::Error) -> String {
         ConnectionReset => "connection reset".into(),
         TimedOut => "timed out".into(),
         HostUnreachable | NetworkUnreachable => "unreachable".into(),
+        PermissionDenied => "no DevTools key is known for this session pod".into(),
         _ => e.kind().to_string(),
     }
 }

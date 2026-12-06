@@ -11,6 +11,7 @@ pub mod cli;
 pub mod edge;
 pub mod events;
 pub mod fastproof;
+pub mod forward;
 pub mod guard;
 pub mod hooks;
 pub mod info;

@@ -10,7 +10,8 @@
 //!   the kind pod CIDR), so CDP readiness is checked through the pod address as in the broker;
 //!   otherwise `/json/version` is read through the API server's pod proxy.
 //! - `FASTSTEER_TEST_BROKER_IMAGE`: the broker image (loaded into the cluster) for the egress
-//!   probe test; without it that test is skipped.
+//!   probe test and the DevTools forwarder of CDP pods; without it the probe test is skipped
+//!   and the CDP session must be refused at create.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -310,7 +311,16 @@ fn annotations(p: &Pod) -> std::collections::BTreeMap<String, String> {
 }
 
 async fn attach_idle_and_cdp(client: Client, ns: String, instance: String) {
-    let (b, shutdown) = start(&client, &ns, &instance, 2, None, EgressVerify::Off).await;
+    let broker_image = std::env::var("FASTSTEER_TEST_BROKER_IMAGE").ok();
+    let (b, shutdown) = start(
+        &client,
+        &ns,
+        &instance,
+        2,
+        broker_image.clone(),
+        EgressVerify::Off,
+    )
+    .await;
     let pods: Api<Pod> = Api::namespaced(client.clone(), &ns);
     let leases: Api<Lease> = Api::namespaced(client.clone(), &ns);
     let mut events = b.subscribe();
@@ -370,6 +380,16 @@ async fn attach_idle_and_cdp(client: Client, ns: String, instance: String) {
     c.image.image = HEADLESS_SHELL.into();
     c.image.version = "158".into();
     c.holder.pod_name = "faststeer-it2".into();
+    if broker_image.is_none() {
+        // No broker image, no forwarder: the session is refused, never started unauthenticated.
+        let e = b
+            .create(&c)
+            .await
+            .expect_err("a CDP session without the broker image");
+        assert!(e.to_string().contains("DevTools forwarder"), "{e}");
+        shutdown.cancel();
+        return;
+    }
     let CreateOutcome::Created(_) = b.create(&c).await.expect("create cdp") else {
         panic!("no slot for the CDP session");
     };
@@ -396,24 +416,61 @@ async fn attach_idle_and_cdp(client: Client, ns: String, instance: String) {
     assert_eq!(ready.spec.image.port, faststeer_k8s::DEVTOOLS_PORT);
     let live = pods.get(&c.id.pod_name()).await.expect("cdp pod");
     let browser = &live.spec.as_ref().expect("spec").containers[0];
+    // S2-02: the kubelet probes the forwarder's port over TCP only; the broker's keyed
+    // `/json/version` check is the readiness of CDP sessions.
+    let probe = browser.readiness_probe.as_ref().expect("readiness probe");
+    assert!(probe.http_get.is_none());
     assert_eq!(
-        browser
-            .readiness_probe
-            .as_ref()
-            .and_then(|p| p.http_get.as_ref())
-            .and_then(|h| h.path.as_deref()),
-        Some(faststeer_k8s::CDP_VERSION_PATH)
+        probe.tcp_socket.as_ref().map(|t| t.port.clone()),
+        Some(
+            k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::Int(i32::from(
+                faststeer_k8s::DEVTOOLS_PORT
+            ))
+        )
     );
+    let key = faststeer_k8s::devtools_key_of(&live).expect("the pod's DevTools key");
+    let inits = live
+        .spec
+        .as_ref()
+        .unwrap()
+        .init_containers
+        .clone()
+        .unwrap_or_default();
+    assert_eq!(
+        inits
+            .iter()
+            .map(|i| (i.name.as_str(), i.image.as_deref()))
+            .collect::<Vec<_>>(),
+        [(
+            faststeer_k8s::FORWARDER_INIT_CONTAINER,
+            broker_image.as_deref()
+        )]
+    );
+    // Without the key nothing answers, not even through the API server's pod proxy.
     let path = format!(
         "/api/v1/namespaces/{ns}/pods/{}:{}/proxy/json/version",
         c.id.pod_name(),
         faststeer_k8s::DEVTOOLS_PORT
     );
-    let body = client
+    let unkeyed = client
         .request_text(http::Request::get(path).body(Vec::new()).expect("request"))
-        .await
-        .expect("/json/version through the API server proxy");
-    assert!(body.contains("webSocketDebuggerUrl"), "{body}");
+        .await;
+    assert!(
+        unkeyed
+            .as_ref()
+            .map_or(true, |b| !b.contains("webSocketDebuggerUrl")),
+        "{unkeyed:?}"
+    );
+    if let Some(ip) = ready.pod_ip
+        && std::env::var("FASTSTEER_TEST_POD_NETWORK").is_ok_and(|v| v == "1")
+    {
+        let addr = std::net::SocketAddr::new(ip, faststeer_k8s::DEVTOOLS_PORT);
+        let t = Duration::from_secs(5);
+        assert!(faststeer_k8s::json_version_answers(addr, Some(key), t).await);
+        let wrong = "0".repeat(64);
+        assert!(!faststeer_k8s::json_version_answers(addr, Some(&wrong), t).await);
+        assert_eq!(b.devtools_key(addr).as_deref(), Some(key));
+    }
     b.attach(&c.id).await.expect("attach cdp");
     b.detach(&c.id).await.expect("detach cdp");
     b.end(&c.id, EndReason::EndedByUser, None)

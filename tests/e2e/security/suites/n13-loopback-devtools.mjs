@@ -1,7 +1,7 @@
 import { chromium } from 'playwright-core';
 import {
-  api, applyYaml, assert, brokerPositionManifest, cleanupFixtures, controlManifest, createCdpSession, endSession, env, finish,
-  firstLine, kube, kubeTry, report, sessionPods, skip, sleep, step, wsBase,
+  api, applyYaml, assert, cleanupFixtures, controlManifest, createCdpSession, endSession, env, finish,
+  firstLine, kube, kubeTry, report, sessionPods, skip, step, wsBase,
 } from '../../common/lib.mjs';
 import { Cdp } from '../cdp.mjs';
 
@@ -95,16 +95,6 @@ function playwrightPodNames() {
   return new Set(sessionPods('faststeer.franshub.io/kind=playwright').map((p) => p.metadata.name));
 }
 
-async function waitRunning(namespace, name, seconds = 120) {
-  const until = Date.now() + seconds * 1000;
-  while (Date.now() < until) {
-    const phase = kubeTry(['get', 'pod', name, '-n', namespace, '-o', 'jsonpath={.status.phase}']).out.trim();
-    if (phase === 'Running') return;
-    await sleep(1000);
-  }
-  throw new Error(`${namespace}/${name} is not running after ${seconds}s`);
-}
-
 function fetchFrom(namespace, pod, container, url) {
   const args = ['exec', '-n', namespace, pod];
   if (container) args.push('-c', container);
@@ -135,9 +125,7 @@ if (!browser) {
   }
   const peerName = [...playwrightPodNames()].find((n) => !before.has(n));
   applyYaml(controlManifest('fs-n13-control'));
-  applyYaml(brokerPositionManifest('fs-n13-broker-position'));
   kube(['wait', '--for=condition=Ready', 'pod/fs-n13-control', '-n', env.sessionsNamespace, '--timeout=120s']);
-  await waitRunning(env.namespace, 'fs-n13-broker-position');
 
   await step('FS-N13 the live-view Playwright pod declares the forwarded DevTools port 6665 and not 6000', async () => {
     const browserContainer = victimPod.spec.containers.find((c) => c.name === 'browser');
@@ -146,16 +134,6 @@ if (!browser) {
     assert(!ports.includes(6000), `ports ${ports.join(', ')}`);
     const browsersPath = (browserContainer.env ?? []).find((e) => e.name === 'PLAYWRIGHT_BROWSERS_PATH');
     assert(browsersPath?.value, 'PLAYWRIGHT_BROWSERS_PATH is not set');
-  });
-
-  await step('FS-N13 a pod in the broker position reaches the forwarded DevTools port 6665 of a Playwright pod', async () => {
-    const res = fetchFrom(env.namespace, 'fs-n13-broker-position', 'c', `http://${victimIp}:6665/json/version`);
-    assert(/"Browser"/.test(res.out), `no DevTools answer: ${res.out.trim().slice(0, 160)}`);
-  });
-
-  await step('FS-N13 Chrome DevTools port 6000 of a Playwright pod is closed even to the broker position', async () => {
-    const res = fetchFrom(env.namespace, 'fs-n13-broker-position', 'c', `http://${victimIp}:6000/json/version`);
-    assert(!/"Browser"/.test(res.out), `6000 answered: ${res.out.trim().slice(0, 160)}`);
   });
 
   for (const port of [6665, 6000]) {
@@ -182,7 +160,6 @@ if (!browser) {
   });
 
   if (peer) await peer.close();
-  kube(['delete', 'pod', 'fs-n13-broker-position', '-n', env.namespace, '--wait=false']);
   cleanupFixtures();
 }
 

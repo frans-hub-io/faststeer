@@ -133,6 +133,10 @@ security:
     validationActions:
       - Deny
     extraImages: []
+    lookalikePods:
+      enabled: true
+      brokerPodCreators:
+        - system:serviceaccount:kube-system:replicaset-controller
 
 prepull:
   enabled: true
