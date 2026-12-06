@@ -193,6 +193,8 @@ pub struct KubeBackend {
     prepull: Mutex<PrepullState>,
     warm: Mutex<WarmState>,
     warm_wake: Notify,
+    /// Sessions being ended by [`KubeBackend::crashed_after_ready`].
+    crash_ends: Mutex<std::collections::BTreeSet<SessionId>>,
     changed: Notify,
     events: broadcast::Sender<SessionEvent>,
     opts: StartOptions,
@@ -298,6 +300,7 @@ impl KubeBackend {
             prepull: Mutex::new(PrepullState::default()),
             warm: Mutex::new(WarmState::default()),
             warm_wake: Notify::new(),
+            crash_ends: Mutex::default(),
             changed: Notify::new(),
             events,
             opts,
@@ -414,7 +417,7 @@ impl KubeBackend {
 
     fn on_pod_event(self: &Arc<Self>, ev: watcher::Event<Pod>) {
         let now = Utc::now();
-        let (change, leaked) = {
+        let (change, leaked, crashed) = {
             let mut c = self.lock();
             if !matches!(ev, watcher::Event::Init) {
                 c.last_api_contact = Some(now);
@@ -426,9 +429,22 @@ impl KubeBackend {
                 .filter(|id| !c.slots_of(id).is_empty())
                 .cloned()
                 .collect();
-            (ch, leaked)
+            let crashed = self.crashed_after_ready(&c, &ch.events);
+            (ch, leaked, crashed)
         };
         self.publish(change.events);
+        for (id, reason, message) in crashed {
+            if !self.crash_ends().insert(id.clone()) {
+                continue;
+            }
+            let b = self.clone();
+            tokio::spawn(async move {
+                if let Err(e) = b.end_inner(&id, reason, Some(message), None).await {
+                    tracing::warn!(session_id = %id, error = %e, "could not end a session whose pod failed");
+                }
+                b.crash_ends().remove(&id);
+            });
+        }
         if change.warm_changed {
             self.warm_wake.notify_one();
         }
@@ -440,6 +456,50 @@ impl KubeBackend {
                 }
             });
         }
+    }
+
+    fn crash_ends(&self) -> MutexGuard<'_, std::collections::BTreeSet<SessionId>> {
+        self.crash_ends.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Sessions this replica created that were Ready and whose pod failed in `events`: they end
+    /// at once (`crashed`, `oom_killed`, `evicted`, or `max_ttl` for the active deadline), not at
+    /// the next reaper pass. Sessions that never were Ready are left to the creator's
+    /// `wait_ready`; other replicas' sessions to their creator, or to the reaper of any replica
+    /// within one pass.
+    fn crashed_after_ready(
+        &self,
+        c: &Cache,
+        events: &[SessionEvent],
+    ) -> Vec<(SessionId, EndReason, String)> {
+        events
+            .iter()
+            .filter_map(|ev| match ev {
+                SessionEvent::Upserted(r) => Some(r),
+                _ => None,
+            })
+            .filter_map(|r| {
+                let e = c.live.get(&r.spec.id)?;
+                let ours = e
+                    .pod
+                    .metadata
+                    .annotations
+                    .as_ref()
+                    .and_then(|a| a.get(annotation::CREATED_BY))
+                    .is_some_and(|by| *by == self.replica.pod_name);
+                let started =
+                    c.ever_ready.contains(&r.spec.id) || crate::reaper::was_attached(&e.record);
+                if !ours
+                    || !started
+                    || e.record.end_reason.is_some()
+                    || e.pod.metadata.deletion_timestamp.is_some()
+                {
+                    return None;
+                }
+                let (reason, message) = crate::reaper::ready_failure(&e.record, &e.pod)?;
+                Some((r.spec.id.clone(), reason, message))
+            })
+            .collect()
     }
 
     async fn watch_slots(self: Arc<Self>, shutdown: CancellationToken) {
@@ -658,6 +718,7 @@ impl KubeBackend {
             let rec = Arc::new(rec);
             e.record = rec.clone();
             e.pod = Arc::new(pod);
+            c.note_ready(&rec);
             SessionEvent::Upserted(rec)
         };
         self.publish(vec![event]);

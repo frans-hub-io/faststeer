@@ -28,8 +28,6 @@ const NODE_CHECK_AFTER: chrono::Duration = chrono::Duration::seconds(30);
 pub(crate) struct ReaperState {
     /// Pod UID -> first tick that saw an end reason without a deletion.
     pub ending_seen: BTreeMap<String, DateTime<Utc>>,
-    /// Session ids seen Ready by this replica.
-    pub ready_seen: BTreeSet<SessionId>,
     /// Node reads were refused (no RBAC); node checks are off.
     pub nodes_forbidden: bool,
 }
@@ -147,7 +145,10 @@ impl KubeBackend {
             return Vec::new();
         }
         let listed = self.refresh_replicas().await;
-        let entries: Vec<_> = self.lock().live.values().cloned().collect();
+        let (entries, ever_ready): (Vec<_>, BTreeSet<SessionId>) = {
+            let c = self.lock();
+            (c.live.values().cloned().collect(), c.ever_ready.clone())
+        };
         let node_names: BTreeSet<String> = entries
             .iter()
             .filter(|e| suspicious(&e.pod, now))
@@ -163,14 +164,8 @@ impl KubeBackend {
                 entries.iter().map(|e| e.record.pod_uid.as_str()).collect();
             st.ending_seen
                 .retain(|uid, _| live_uids.contains(uid.as_str()));
-            let live_ids: BTreeSet<&SessionId> =
-                entries.iter().map(|e| &e.record.spec.id).collect();
-            st.ready_seen.retain(|id| live_ids.contains(id));
             for e in &entries {
                 let r = &e.record;
-                if r.state == SessionState::Ready {
-                    st.ready_seen.insert(r.spec.id.clone());
-                }
                 let ending = r.end_reason.is_some() && e.pod.metadata.deletion_timestamp.is_none();
                 let ending_seen_since = if ending {
                     Some(*st.ending_seen.entry(r.pod_uid.clone()).or_insert(now))
@@ -201,7 +196,7 @@ impl KubeBackend {
                         .as_ref()
                         .and_then(|n| nodes.get(n).cloned())
                         .unwrap_or_default(),
-                    ready_seen: st.ready_seen.contains(&r.spec.id),
+                    ready_seen: r.state == SessionState::Ready || ever_ready.contains(&r.spec.id),
                     ending_seen_since,
                 };
                 let v = decide(r, &e.pod, &ctx);

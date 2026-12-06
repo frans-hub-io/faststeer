@@ -65,7 +65,9 @@ pub struct ReapContext {
     pub replicas: BTreeMap<String, Liveness>,
     /// Health of the pod's node.
     pub node: NodeHealth,
-    /// The pod was seen Ready by this replica at some point.
+    /// The session was Ready at some point as far as this replica knows: its watch cache saw
+    /// the pod Ready (any event, not only reaper passes). [`decide`] adds the evidence on the
+    /// pod itself ([`was_attached`]), which survives replica restarts.
     pub ready_seen: bool,
     /// Since when this replica sees an end reason on the pod without a deletion.
     pub ending_seen_since: Option<DateTime<Utc>>,
@@ -135,6 +137,32 @@ fn deadline_exceeded(pod: &Pod) -> bool {
     })
 }
 
+/// How far `idle-since` must lie after the session's creation to show a detach: covers the
+/// clock difference between the broker (which writes `idle-since` at creation) and the API
+/// server (`creationTimestamp`).
+pub const ATTACH_EVIDENCE_SLACK: chrono::Duration = chrono::Duration::seconds(5);
+
+/// Evidence on the pod that the session was Ready: a control connection was attached (attach
+/// is refused before Ready), shown by a non-empty `attachments`, a removed `idle-since` (set
+/// at creation, removed while attached) or an `idle-since` written by a detach. Read from the
+/// pod, so a replica that starts after the pod failed still sees it.
+pub fn was_attached(record: &SessionRecord) -> bool {
+    !record.attachments.is_empty()
+        || record
+            .idle_since
+            .is_none_or(|t| t > record.created_at + ATTACH_EVIDENCE_SLACK)
+}
+
+/// How a session that was Ready ended when its pod failed: `max_ttl` for the active deadline,
+/// else the failure of [`pod_failure`] (`crashed`, `oom_killed`, `evicted`, ...). `None` while
+/// the pod has not failed.
+pub fn ready_failure(record: &SessionRecord, pod: &Pod) -> Option<(EndReason, String)> {
+    if deadline_exceeded(pod) {
+        return Some((EndReason::MaxTtl, max_ttl_message(record)));
+    }
+    pod_failure(pod)
+}
+
 /// The reaper's verdict on one session pod.
 pub fn decide(record: &SessionRecord, pod: &Pod, ctx: &ReapContext) -> Verdict {
     let now = ctx.now;
@@ -177,7 +205,7 @@ pub fn decide(record: &SessionRecord, pod: &Pod, ctx: &ReapContext) -> Verdict {
         return Verdict::End(EndReason::MaxTtl, max_ttl_message(record));
     }
     if let Some((reason, message)) = pod_failure(pod) {
-        let starting = !ctx.ready_seen;
+        let starting = !(ctx.ready_seen || was_attached(record));
         if starting && creator_dead_for.is_none() && age < ctx.startup_timeout + STARTUP_SLACK {
             // The creating replica's wait_ready reports and ends start failures.
             return Verdict::Keep;
