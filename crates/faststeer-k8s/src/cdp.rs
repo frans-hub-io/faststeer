@@ -31,7 +31,13 @@ async fn fetch(addr: SocketAddr) -> Option<(u16, String)> {
     s.write_all(req.as_bytes()).await.ok()?;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
+    let mut expected: Option<usize> = None;
     loop {
+        if let Some(total) = expected
+            && buf.len() >= total
+        {
+            break;
+        }
         let n = s.read(&mut chunk).await.ok()?;
         if n == 0 {
             break;
@@ -40,11 +46,34 @@ async fn fetch(addr: SocketAddr) -> Option<(u16, String)> {
         if buf.len() > MAX_ANSWER_BYTES {
             return None;
         }
+        if expected.is_none()
+            && let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            let head = String::from_utf8_lossy(&buf[..end]);
+            if let Some(len) = content_length(&head) {
+                if len > MAX_ANSWER_BYTES {
+                    return None;
+                }
+                expected = Some(end + 4 + len);
+            }
+        }
     }
     let text = String::from_utf8_lossy(&buf);
     let (head, body) = text.split_once("\r\n\r\n")?;
     let status = head.split_whitespace().nth(1)?.parse().ok()?;
     Some((status, body.to_string()))
+}
+
+/// The `Content-Length` of a response head. Chrome keeps the connection open after answering
+/// even when asked to close it, so the answer ends where the length says.
+fn content_length(head: &str) -> Option<usize> {
+    head.lines().skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse().ok())
+            .flatten()
+    })
 }
 
 #[cfg(test)]
@@ -70,6 +99,8 @@ pub(crate) mod tests {
                         body.len()
                     );
                     let _ = s.write_all(resp.as_bytes()).await;
+                    // Like Chrome, keep the connection open after the answer.
+                    tokio::time::sleep(Duration::from_secs(30)).await;
                 });
             }
         });

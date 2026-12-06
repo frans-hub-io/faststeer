@@ -65,6 +65,19 @@ log "namespace and egress policy"
 run kubectl create namespace "$TEST_NAMESPACE" --dry-run=client -o yaml | run kubectl apply -f -
 run kubectl -n "$TEST_NAMESPACE" apply -f "$here/cluster-policy.yaml"
 
+if [ "${FASTSTEER_POD_ROUTE:-0}" = "1" ]; then
+  log "route to the pod network"
+  if [ "$DRY_RUN" = "1" ]; then
+    node_ip=198.51.100.2
+    pod_cidr=10.244.0.0/24
+  else
+    node_ip=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+    pod_cidr=$(kubectl get nodes -o jsonpath='{.items[0].spec.podCIDR}')
+  fi
+  run sudo ip route replace "$pod_cidr" via "$node_ip"
+  export FASTSTEER_TEST_POD_NETWORK=1
+fi
+
 log "cluster tests"
 run kubectl config view --minify --flatten >"$workdir/kubeconfig"
 export FASTSTEER_TEST_KUBECONFIG=$workdir/kubeconfig

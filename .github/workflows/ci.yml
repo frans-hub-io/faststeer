@@ -307,6 +307,7 @@ jobs:
       - name: run the cluster tests
         env:
           FASTSTEER_CNI: cilium
+          FASTSTEER_POD_ROUTE: "1"
         run: bash tests/kind/cluster.sh
 
   kind-e2e:
