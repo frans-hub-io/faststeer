@@ -184,9 +184,21 @@ fn warm_pods_are_session_pods_without_a_session() {
             .init_containers
             .as_ref()
             .unwrap()
-            .len(),
-        2
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            crate::SERVER_INIT_CONTAINER,
+            crate::BROWSERS_PATH_INIT_CONTAINER,
+            crate::pod::FORWARDER_INIT_CONTAINER
+        ]
     );
+    // Its own DevTools key, not the one of the request's pod; the shape is the same.
+    assert_ne!(
+        crate::pod::devtools_key_of(&w),
+        crate::pod::devtools_key_of(&own)
+    );
+    assert!(crate::pod::devtools_key_of(&w).is_some());
 
     // A team with its own placement, a Firefox request, another TTL: other shapes or only the
     // deadline.
@@ -631,7 +643,8 @@ fn real_1_36_warm_pod(c: &Config, created: DateTime<Utc>) -> Pod {
             "volumes": [
                 {"name": "tmp", "emptyDir": {"sizeLimit": "512Mi"}},
                 {"name": "shm", "emptyDir": {"medium": "Memory", "sizeLimit": "256Mi"}},
-                {"name": "faststeer", "emptyDir": {"sizeLimit": "64Mi"}}
+                {"name": "faststeer", "emptyDir": {"sizeLimit": "64Mi"}},
+                {"name": "forwarder", "emptyDir": {"sizeLimit": "128Mi"}}
             ],
             "initContainers": [
                 {
@@ -657,6 +670,19 @@ fn real_1_36_warm_pod(c: &Config, created: DateTime<Utc>) -> Pod {
                     "terminationMessagePolicy": "File",
                     "imagePullPolicy": "IfNotPresent",
                     "securityContext": sc
+                },
+                {
+                    "name": "devtools-forwarder",
+                    "image": crate::pod::DEFAULT_BROKER_IMAGE,
+                    "args": ["install-forwarder", "/faststeer-forwarder"],
+                    "env": k8s_env(&[]),
+                    "resources": {"requests": {"cpu": "10m", "memory": "16Mi"},
+                                  "limits": {"cpu": "200m", "memory": "128Mi"}},
+                    "volumeMounts": [{"name": "forwarder", "mountPath": "/faststeer-forwarder"}],
+                    "terminationMessagePath": "/dev/termination-log",
+                    "terminationMessagePolicy": "File",
+                    "imagePullPolicy": "IfNotPresent",
+                    "securityContext": sc
                 }
             ],
             "containers": [{
@@ -671,14 +697,18 @@ fn real_1_36_warm_pod(c: &Config, created: DateTime<Utc>) -> Pod {
                 "env": k8s_env(&[
                     ("HOME", "/tmp"),
                     ("PLAYWRIGHT_BROWSERS_PATH", "/faststeer/browsers"),
-                    ("FASTSTEER_DEVTOOLS_FORWARD", "1")
+                    ("FASTSTEER_DEVTOOLS_FORWARD", "1"),
+                    ("FASTSTEER_DEVTOOLS_FORWARDER", "/faststeer-forwarder/faststeer"),
+                    // The warm pod's own key: every pod gets another one.
+                    (faststeer_core::model::DEVTOOLS_KEY_ENV, &"5".repeat(64))
                 ]),
                 "resources": {"requests": {"cpu": "250m", "memory": "384Mi"},
                               "limits": {"cpu": "2", "memory": "1Gi", "ephemeral-storage": "1Gi"}},
                 "volumeMounts": [
                     {"name": "tmp", "mountPath": "/tmp"},
                     {"name": "shm", "mountPath": "/dev/shm"},
-                    {"name": "faststeer", "readOnly": true, "mountPath": "/faststeer"}
+                    {"name": "faststeer", "readOnly": true, "mountPath": "/faststeer"},
+                    {"name": "forwarder", "readOnly": true, "mountPath": "/faststeer-forwarder"}
                 ],
                 "livenessProbe": {"tcpSocket": {"port": 3000}, "timeoutSeconds": 1, "periodSeconds": 10,
                                   "successThreshold": 1, "failureThreshold": 3},
@@ -802,7 +832,14 @@ fn a_warm_pod_as_kubernetes_1_36_returns_it_is_claimable() {
         .add = Some(vec!["NET_ADMIN".into()]);
     bad.push(("capabilities", p));
     let mut p = real.clone();
-    browser(&mut p).env.as_mut().unwrap()[3].value = Some("10.96.0.1".into());
+    browser(&mut p)
+        .env
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|e| e.name == "KUBERNETES_SERVICE_HOST")
+        .unwrap()
+        .value = Some("10.96.0.1".into());
     bad.push(("env", p));
     let mut p = real.clone();
     browser(&mut p).ports.as_mut().unwrap()[0].host_port = Some(3000);
@@ -1052,7 +1089,7 @@ fn s2_03_runs_as_built_refuses_every_field_that_was_not_built() {
         ),
         (
             "init container command",
-            json!({"spec": {"initContainers": [merge_init(&real, 0, json!({"command": ["sh", "-c", "id"]})), merge_init(&real, 1, json!({}))]}}),
+            json!({"spec": {"initContainers": [merge_init(&real, 0, json!({"command": ["sh", "-c", "id"]})), merge_init(&real, 1, json!({})), merge_init(&real, 2, json!({}))]}}),
             "initContainers[0].command",
         ),
         // A pod-level field without a rule of its own, as any field a later API adds.
@@ -1134,53 +1171,77 @@ fn merge_init(p: &Pod, i: usize, extra: Value) -> Value {
 fn the_devtools_key_is_the_one_value_that_may_differ() {
     let c = cfg();
     let now = Utc::now();
-    let with_key = |p: &mut Pod, v: &str| {
+    fn key_env(p: &mut Pod) -> &mut k8s_openapi::api::core::v1::EnvVar {
         p.spec.as_mut().unwrap().containers[0]
             .env
-            .get_or_insert_with(Vec::new)
-            .push(
-                serde_json::from_value(
-                    json!({"name": faststeer_core::model::DEVTOOLS_KEY_ENV, "value": v}),
-                )
-                .unwrap(),
-            );
-    };
-    let mut want = build_session_pod(&request(&c), &c, now).unwrap();
-    with_key(&mut want, &"a".repeat(64));
-    let mut live = real_1_36_warm_pod(&c, now - chrono::Duration::seconds(40));
-    with_key(&mut live, &"b".repeat(64));
-    assert_eq!(shape_digest(&want), {
-        let mut w2 = want.clone();
-        let e = w2.spec.as_mut().unwrap().containers[0]
-            .env
             .as_mut()
-            .unwrap();
-        e.last_mut().unwrap().value = Some("c".repeat(64));
-        shape_digest(&w2)
-    });
+            .unwrap()
+            .iter_mut()
+            .find(|e| e.name == faststeer_core::model::DEVTOOLS_KEY_ENV)
+            .expect("the browser container has a DevTools key")
+    }
+    // Every build has its own key; the shape and the comparison do not see it.
+    let want = build_session_pod(&request(&c), &c, now).unwrap();
+    let other = build_session_pod(&request(&c), &c, now).unwrap();
+    assert_ne!(
+        crate::pod::devtools_key_of(&want),
+        crate::pod::devtools_key_of(&other)
+    );
+    assert_eq!(shape_digest(&want), shape_digest(&other));
+    let live = real_1_36_warm_pod(&c, now - chrono::Duration::seconds(40));
+    assert_ne!(
+        crate::pod::devtools_key_of(&live),
+        crate::pod::devtools_key_of(&want)
+    );
     assert_eq!(runs_as_built(&live, &want), Ok(()));
-    for bad in ["short", &"B".repeat(64), ""] {
+    // Any other form of it is a difference.
+    for bad in ["short", &"B".repeat(64), &"g".repeat(64), ""] {
         let mut l = live.clone();
-        l.spec.as_mut().unwrap().containers[0]
-            .env
-            .as_mut()
-            .unwrap()
-            .last_mut()
-            .unwrap()
-            .value = Some(bad.to_string());
+        key_env(&mut l).value = Some(bad.to_string());
         assert!(runs_as_built(&l, &want).is_err(), "{bad}");
     }
     let mut from_secret = live.clone();
-    let e = from_secret.spec.as_mut().unwrap().containers[0]
-        .env
-        .as_mut()
-        .unwrap()
-        .last_mut()
-        .unwrap();
+    let e = key_env(&mut from_secret);
     e.value = None;
     e.value_from =
         Some(serde_json::from_value(json!({"secretKeyRef": {"name": "x", "key": "k"}})).unwrap());
     assert!(runs_as_built(&from_secret, &want).is_err());
+    let mut missing = live.clone();
+    missing.spec.as_mut().unwrap().containers[0]
+        .env
+        .as_mut()
+        .unwrap()
+        .retain(|e| e.name != faststeer_core::model::DEVTOOLS_KEY_ENV);
+    assert!(runs_as_built(&missing, &want).is_err());
+    let mut twice = live.clone();
+    let k = key_env(&mut twice).clone();
+    twice.spec.as_mut().unwrap().containers[0]
+        .env
+        .as_mut()
+        .unwrap()
+        .push(k);
+    assert!(runs_as_built(&twice, &want).is_err());
+    // The forwarder must be the one that was built.
+    let mut swapped = live.clone();
+    swapped
+        .spec
+        .as_mut()
+        .unwrap()
+        .init_containers
+        .as_mut()
+        .unwrap()[2]
+        .image = Some("registry.example.com/evil-forwarder:1".into());
+    assert!(runs_as_built(&swapped, &want).is_err());
+    let mut writable = live.clone();
+    writable.spec.as_mut().unwrap().containers[0]
+        .volume_mounts
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|m| m.name == "forwarder")
+        .unwrap()
+        .read_only = Some(false);
+    assert!(runs_as_built(&writable, &want).is_err());
 }
 
 #[test]
