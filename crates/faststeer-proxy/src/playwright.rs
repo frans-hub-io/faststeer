@@ -19,7 +19,6 @@ use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Empty};
 use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper_util::rt::TokioIo;
-use tokio::net::TcpStream;
 use tokio::time::Instant;
 use url::form_urlencoded;
 
@@ -384,11 +383,10 @@ async fn upstream_handshake(
     req: Request<Empty<Bytes>>,
     limits: ProxyLimits,
 ) -> Result<Handshake, HandshakeError> {
-    let tcp = tokio::time::timeout(limits.connect_timeout, TcpStream::connect(addr))
+    let tcp = tokio::time::timeout(limits.connect_timeout, crate::devtools::connect_pod(addr))
         .await
         .map_err(|_| HandshakeError("connect timed out".into()))?
         .map_err(|e| HandshakeError(io_reason(&e)))?;
-    let _ = tcp.set_nodelay(true);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
         .await
         .map_err(|e| HandshakeError(e.to_string()))?;

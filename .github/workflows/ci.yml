@@ -272,6 +272,22 @@ jobs:
             docker run --rm --entrypoint /bin/sh "faststeer-playwright-server:$v" -c \
               'test -x /opt/faststeer/bin/make-browsers-path.sh && test -f /opt/faststeer/bin/run-server.cjs && test -f /opt/faststeer/node_modules/playwright-core/cli.js'
           done
+      - name: check the DevTools forwarder installer of the broker image
+        run: |
+          out="$RUNNER_TEMP/forwarder"
+          mkdir -p "$out"
+          chmod 0777 "$out"
+          docker run --rm --user 65534:65534 --read-only -v "$out:/faststeer-forwarder" faststeer:ci install-forwarder /faststeer-forwarder
+          test -x "$out/faststeer"
+          test "$(stat -c %a "$out/faststeer")" = "555"
+          size=$(stat -c %s "$out/faststeer")
+          echo "forwarder binary: $size bytes"
+          test "$size" -lt $((128 * 1024 * 1024))
+          if docker run --rm --user 65534:65534 --read-only -v "$out:/faststeer-forwarder:ro" --entrypoint /faststeer-forwarder/faststeer faststeer:ci \
+            devtools-forward --listen 127.0.0.1:6665 --to 127.0.0.1:6000; then
+            echo "the forwarder started without a key" >&2
+            exit 1
+          fi
       - name: save the images
         run: |
           docker save -o "$RUNNER_TEMP/images.tar" faststeer:ci $(sed 's/^/faststeer-playwright-server:/' images/playwright-server/versions.txt)

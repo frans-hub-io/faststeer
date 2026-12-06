@@ -15,7 +15,7 @@ use rand::seq::SliceRandom;
 use tokio_util::sync::CancellationToken;
 
 use super::{CallError, KubeBackend};
-use crate::pod::{build_session_pod, build_warm_pod_from, warm_template};
+use crate::pod::{build_session_pod_with, build_warm_pod_from_with, warm_template};
 use crate::reaper::{Liveness, STARTUP_SLACK};
 use crate::record::try_record_from_pod;
 use crate::seal::{is_bound, seal_pod};
@@ -83,7 +83,13 @@ impl KubeBackend {
     fn warm_pod(&self, key: &str, name: &str) -> Option<Pod> {
         let t = warm_template(&self.cfg, key)?;
         let t = self.gate_image(&t).unwrap_or(t);
-        let mut pod = match build_warm_pod_from(&t, &self.cfg, name, &self.replica.pod_name) {
+        let mut pod = match build_warm_pod_from_with(
+            &t,
+            &self.cfg,
+            name,
+            &self.replica.pod_name,
+            self.forwarder_image(),
+        ) {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(image = key, error = %e, "cannot build warm pods of this image");
@@ -452,10 +458,11 @@ impl KubeBackend {
     pub fn warm_candidates(&self, spec: &SessionSpec) -> Vec<(String, Result<(), String>)> {
         let gated = self.gate_image(spec);
         let spec = gated.as_ref().unwrap_or(spec);
-        let mut want = match build_session_pod(spec, &self.cfg, Utc::now()) {
-            Ok(p) => p,
-            Err(e) => return vec![(String::new(), Err(format!("the request's pod: {e}")))],
-        };
+        let mut want =
+            match build_session_pod_with(spec, &self.cfg, Utc::now(), self.forwarder_image()) {
+                Ok(p) => p,
+                Err(e) => return vec![(String::new(), Err(format!("the request's pod: {e}")))],
+            };
         want.metadata.namespace = Some(self.namespace.clone());
         if let Some(hook) = &self.opts.pod_hook {
             hook(&mut want);

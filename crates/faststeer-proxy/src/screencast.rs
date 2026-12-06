@@ -195,10 +195,9 @@ async fn connect(
     timeout: Duration,
 ) -> Result<WebSocketStream<TcpStream>, ProxyError> {
     let path = browser_ws_path(addr, timeout).await?;
-    let tcp = TcpStream::connect(addr)
+    let tcp = crate::devtools::connect_pod(addr)
         .await
         .map_err(|e| ProxyError::Connect(io_reason(&e)))?;
-    let _ = tcp.set_nodelay(true);
     let cfg = WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE))
         .max_frame_size(Some(MAX_MESSAGE));

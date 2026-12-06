@@ -9,7 +9,6 @@ use http::header::{CONTENT_TYPE, HOST, HeaderValue};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Empty};
 use hyper_util::rt::TokioIo;
-use tokio::net::TcpStream;
 
 use crate::ProxyError;
 use crate::upgrade::{AbortOnDrop, io_reason};
@@ -50,10 +49,9 @@ async fn exchange(
         HOST,
         HeaderValue::try_from(addr.to_string()).map_err(|_| ProxyError::BadResponse("host"))?,
     );
-    let tcp = TcpStream::connect(addr)
+    let tcp = crate::devtools::connect_pod(addr)
         .await
         .map_err(|e| ProxyError::Connect(io_reason(&e)))?;
-    let _ = tcp.set_nodelay(true);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
         .await
         .map_err(|_| ProxyError::Connect("HTTP handshake failed".into()))?;

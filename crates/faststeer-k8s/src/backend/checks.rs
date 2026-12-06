@@ -214,7 +214,7 @@ impl KubeBackend {
 
     /// The image of the probe: [`super::StartOptions::broker_image`], else the image of this
     /// replica's own pod (container `faststeer`, or the first one).
-    async fn broker_image(&self) -> Result<String, String> {
+    pub(super) async fn broker_image(&self) -> Result<String, String> {
         if let Some(i) = &self.opts.broker_image {
             return Ok(i.clone());
         }

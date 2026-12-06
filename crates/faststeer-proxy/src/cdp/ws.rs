@@ -59,11 +59,10 @@ async fn connect_upstream(
             })?,
         WsPath::Page(id) => format!("/devtools/page/{id}"),
     };
-    let tcp = tokio::time::timeout(limits.connect_timeout, TcpStream::connect(addr))
+    let tcp = tokio::time::timeout(limits.connect_timeout, crate::devtools::connect_pod(addr))
         .await
         .map_err(|_| UpstreamFailure::Failed("connect timed out".into()))?
         .map_err(|e| UpstreamFailure::Failed(io_reason(&e)))?;
-    let _ = tcp.set_nodelay(true);
     let uri = format!("ws://{addr}{path}");
     match tokio_tungstenite::client_async_with_config(
         uri,

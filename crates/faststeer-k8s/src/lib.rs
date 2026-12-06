@@ -25,16 +25,20 @@ pub use backend::{
     free_slots,
 };
 pub use cache::{parse_slot_lease_name, slot_lease_name};
-pub use cdp::json_version_answers;
+pub use cdp::{devtools_preamble, json_version_answers};
 pub use egress::{build_probe_pod, probe_egress_main};
 pub use faststeer_core::SessionBackend;
 pub use pod::{
     ACTIVE_DEADLINE_SLACK_SECONDS, BROWSER_CONTAINER, BROWSERS_PATH_INIT_CONTAINER,
-    BROWSERS_PATH_SCRIPT, CDP_PORT_NAME, CDP_VERSION_PATH, DEVTOOLS_FORWARD_ENV, DEVTOOLS_PORT,
-    FORBIDDEN_CDP_SWITCHES, KUBERNETES_SERVICE_ENV, LIVE_VIEW_BROWSERS_PATH,
+    BROWSERS_PATH_SCRIPT, CDP_PORT_NAME, CDP_VERSION_PATH, DEFAULT_BROKER_IMAGE,
+    DEVTOOLS_FORWARD_ENV, DEVTOOLS_FORWARDER_ENV, DEVTOOLS_KEY_ENV, DEVTOOLS_PORT,
+    FORBIDDEN_CDP_SWITCHES, FORWARDER_ARGS, FORWARDER_BINARY, FORWARDER_DIR,
+    FORWARDER_INIT_CONTAINER, KUBERNETES_SERVICE_ENV, LIVE_VIEW_BROWSERS_PATH,
     PLAYWRIGHT_IMAGE_BROWSERS, PLAYWRIGHT_PORT_NAME, PodBuildError, SERVER_INIT_CONTAINER,
-    WARM_MAX_AGE_SECONDS, build_session_pod, build_warm_pod, build_warm_pod_from,
-    forbidden_cdp_switch, live_view_enabled, warm_deadline_seconds, warm_template,
+    WARM_MAX_AGE_SECONDS, build_session_pod, build_session_pod_with, build_warm_pod,
+    build_warm_pod_from, build_warm_pod_from_with, build_warm_pod_with, devtools_key_of,
+    forbidden_cdp_switch, live_view_enabled, new_devtools_key, warm_deadline_seconds,
+    warm_template,
 };
 pub use record::{pod_failure, record_from_pod, timeout_failure, try_record_from_pod};
 pub use seal::SealKey;

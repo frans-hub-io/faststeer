@@ -14,7 +14,7 @@ tests:
   - it: is rendered when the API is served
     asserts:
       - hasDocuments:
-          count: 4
+          count: 6
       - isKind:
           of: ValidatingAdmissionPolicy
         documentIndex: 0
@@ -29,7 +29,7 @@ tests:
       security.admissionPolicy.enabled: true
     asserts:
       - hasDocuments:
-          count: 4
+          count: 6
 
   - it: is absent when switched off
     set:
@@ -125,7 +125,7 @@ tests:
           pattern: "faststeer-session"
 
   - it: confines Secret writes of the broker to the store labels
-    documentIndex: 2
+    documentIndex: 4
     asserts:
       - equal:
           path: spec.matchConstraints.resourceRules[0].resources
@@ -138,7 +138,7 @@ tests:
           pattern: "faststeer.franshub.io/store"
 
   - it: binds the Secret policy to the release namespace
-    documentIndex: 3
+    documentIndex: 5
     asserts:
       - equal:
           path: spec.matchResources.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]
@@ -149,21 +149,24 @@ tests:
       config.platform.store: memory
     asserts:
       - hasDocuments:
-          count: 2
+          count: 4
 
   - it: skips the Secret policy when switched off
     set:
       security.admissionPolicy.secrets: false
     asserts:
       - hasDocuments:
-          count: 2
+          count: 4
 
-  - it: admits the seal annotation by not constraining annotations
+  - it: admits the seal annotation by requiring no annotation and comparing them only on a warm re-seal
     documentIndex: 0
     asserts:
       - notMatchRegex:
           path: spec.validations[1].expression
-          pattern: "annotations"
+          pattern: "annotations\\['"
+      - notMatchRegex:
+          path: spec.validations[1].expression
+          pattern: "' in object.metadata.annotations"
       - notMatchRegex:
           path: spec.validations[8].expression
           pattern: "annotations"
@@ -177,3 +180,177 @@ tests:
       - matchRegex:
           path: spec.variables[0].expression
           pattern: "docker.io/franshub/faststeer:"
+
+  - it: lets the broker image run only the forwarder installer and the egress probe
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.variables[1].expression
+          value: '"docker.io/franshub/faststeer:0.1.0"'
+      - matchRegex:
+          path: spec.validations[9].expression
+          pattern: "c.image != variables.brokerImage \\|\\| \\(!has\\(c.command\\) && has\\(c.args\\)"
+      - matchRegex:
+          path: spec.validations[9].expression
+          pattern: "c.args == \\['install-forwarder', '/faststeer-forwarder'\\]"
+      - matchRegex:
+          path: spec.validations[9].expression
+          pattern: "c.args\\[0\\] == 'probe-egress'"
+      - matchRegex:
+          path: spec.validations[9].expression
+          pattern: "object.spec.containers \\+ object.spec.initContainers"
+
+  - it: pins the broker image with its digest when one is set
+    documentIndex: 0
+    set:
+      image.digest: sha256:1111111111111111111111111111111111111111111111111111111111111111
+    asserts:
+      - equal:
+          path: spec.variables[1].expression
+          value: '"docker.io/franshub/faststeer:0.1.0@sha256:1111111111111111111111111111111111111111111111111111111111111111"'
+
+  - it: guards against look-alike session pods from anyone but the broker
+    documentIndex: 2
+    asserts:
+      - isKind:
+          of: ValidatingAdmissionPolicy
+      - equal:
+          path: metadata.name
+          value: fs-faststeer-qa-lookalike-pods
+      - notExists:
+          path: spec.matchConditions
+      - equal:
+          path: spec.failurePolicy
+          value: Fail
+      - equal:
+          path: spec.matchConstraints.resourceRules[0].operations
+          value: [CREATE, UPDATE]
+      - matchRegex:
+          path: spec.variables[0].expression
+          pattern: "matches\\('\\^fs-\\(\\[a-z2-7\\]\\{26\\}\\|warm-\\.\\+\\|egress-probe-\\.\\+\\)\\$'\\)"
+      - matchRegex:
+          path: spec.variables[0].expression
+          pattern: '\["faststeer.franshub.io/session","faststeer.franshub.io/session-id","faststeer.franshub.io/warm","faststeer.franshub.io/probe"\]\.exists\(k, k in o.metadata.labels\)'
+      - matchRegex:
+          path: spec.variables[0].expression
+          pattern: "request.operation == 'UPDATE' \\? oldObject : object"
+      - equal:
+          path: spec.validations[0].expression
+          value: "request.namespace != 'faststeer-sessions' || request.userInfo.username == 'system:serviceaccount:qa:fs-faststeer' || !variables.sessionLike"
+
+  - it: guards against look-alike broker pods from anyone but the ReplicaSet controller
+    documentIndex: 2
+    asserts:
+      - equal:
+          path: spec.variables[1].expression
+          value: "has(object.metadata.labels) && [object].all(o, 'app.kubernetes.io/component' in o.metadata.labels && o.metadata.labels['app.kubernetes.io/component'] == 'broker' && 'app.kubernetes.io/instance' in o.metadata.labels && o.metadata.labels['app.kubernetes.io/instance'] == 'fs' && 'app.kubernetes.io/name' in o.metadata.labels && o.metadata.labels['app.kubernetes.io/name'] == 'faststeer')"
+      - matchRegex:
+          path: spec.variables[2].expression
+          pattern: "^request.operation == 'UPDATE' && has\\(oldObject.metadata.labels\\)"
+      - equal:
+          path: spec.validations[1].expression
+          value: 'request.namespace != ''qa'' || request.userInfo.username in ["system:serviceaccount:kube-system:replicaset-controller"] || !variables.brokerLike || variables.wasBrokerLike'
+
+  - it: takes other creators of broker pods from the values
+    documentIndex: 2
+    set:
+      security.admissionPolicy.lookalikePods.brokerPodCreators:
+        - system:serviceaccount:kube-system:replicaset-controller
+        - system:kube-controller-manager
+    asserts:
+      - matchRegex:
+          path: spec.validations[1].expression
+          pattern: 'username in \["system:serviceaccount:kube-system:replicaset-controller","system:kube-controller-manager"\]'
+
+  - it: binds the look-alike guard to the sessions and release namespaces for every requester
+    documentIndex: 3
+    asserts:
+      - isKind:
+          of: ValidatingAdmissionPolicyBinding
+      - equal:
+          path: spec.policyName
+          value: fs-faststeer-qa-lookalike-pods
+      - equal:
+          path: spec.matchResources.namespaceSelector.matchExpressions
+          value:
+            - key: kubernetes.io/metadata.name
+              operator: In
+              values: [faststeer-sessions, qa]
+      - equal:
+          path: spec.validationActions
+          value: [Deny]
+
+  - it: binds the look-alike guard once when sessions run in the release namespace
+    documentIndex: 3
+    set:
+      sessions.namespace: ""
+      sessions.createNamespace: false
+      sessions.resourceQuota.enabled: false
+    asserts:
+      - equal:
+          path: spec.matchResources.namespaceSelector.matchExpressions[0].values
+          value: [qa]
+
+  - it: checks session look-alikes in the release namespace when sessions run there
+    documentIndex: 2
+    set:
+      sessions.namespace: ""
+      sessions.createNamespace: false
+      sessions.resourceQuota.enabled: false
+    asserts:
+      - matchRegex:
+          path: spec.validations[0].expression
+          pattern: "^request.namespace != 'qa' \\|\\|"
+      - matchRegex:
+          path: spec.validations[1].expression
+          pattern: "^request.namespace != 'qa' \\|\\|"
+
+  - it: follows a warn-only rollout for the look-alike guard
+    documentIndex: 3
+    set:
+      security.admissionPolicy.validationActions: [Warn, Audit]
+    asserts:
+      - equal:
+          path: spec.validationActions
+          value: [Warn, Audit]
+
+  - it: drops the look-alike guard when switched off
+    set:
+      security.admissionPolicy.lookalikePods.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 4
+      - notMatchRegex:
+          path: metadata.name
+          pattern: lookalike
+
+  - it: drops the look-alike guard with the whole admission policy
+    set:
+      security.admissionPolicy.enabled: false
+      security.admissionPolicy.lookalikePods.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: admits a warm pod UPDATE that only renews the seal
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: spec.validations[1].expression
+          pattern: "\\|\\| \\(request.operation == 'UPDATE' && has\\(oldObject.metadata.labels\\) && 'faststeer.franshub.io/warm' in oldObject.metadata.labels && oldObject.metadata.labels\\['faststeer.franshub.io/warm'\\] == 'true' && !\\('faststeer.franshub.io/team' in oldObject.metadata.labels\\) && !\\('faststeer.franshub.io/session-id' in oldObject.metadata.labels\\)"
+      - matchRegex:
+          path: spec.validations[1].expression
+          pattern: "object.metadata.annotations.all\\(k, k == 'faststeer.franshub.io/seal' \\|\\| \\(k in oldObject.metadata.annotations && oldObject.metadata.annotations\\[k\\] == object.metadata.annotations\\[k\\]\\)\\) && oldObject.metadata.annotations.all\\(k, k == 'faststeer.franshub.io/seal' \\|\\| k in object.metadata.annotations\\)\\)\\)$"
+
+  - it: refuses a warm pod UPDATE that also changes a label, the spec or another annotation
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: spec.validations[1].expression
+          pattern: "request.operation == 'UPDATE' && .*&& object.metadata.labels == oldObject.metadata.labels && object.spec == oldObject.spec && has\\(object.metadata.annotations\\) && has\\(oldObject.metadata.annotations\\) && "
+      - notMatchRegex:
+          path: spec.validations[1].expression
+          pattern: "request.operation == 'UPDATE' && '"
+      - matchRegex:
+          path: spec.validations[1].expression
+          pattern: "\\(request.operation == 'CREATE' && 'faststeer.franshub.io/warm' in object.metadata.labels"

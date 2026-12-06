@@ -50,6 +50,25 @@ pub enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
+    /// Run the DevTools forwarder of a session pod: relays connections that start with the
+    /// pod's key (FASTSTEER_DEVTOOLS_KEY) to Chrome's loopback DevTools port.
+    DevtoolsForward {
+        /// Address to listen on.
+        #[arg(long)]
+        listen: std::net::SocketAddr,
+        /// Chrome's DevTools address.
+        #[arg(long)]
+        to: std::net::SocketAddr,
+        /// Connections relayed at the same time.
+        #[arg(long, default_value_t = faststeer_proxy::devtools_forward::DEFAULT_MAX_CONNECTIONS)]
+        max_connections: usize,
+    },
+    /// Copy this binary to <DIR>/faststeer (the DevTools forwarder init container of session
+    /// pods).
+    InstallForwarder {
+        /// Target directory.
+        dir: PathBuf,
+    },
 }
 
 /// Name of the egress probe subcommand.
@@ -91,6 +110,12 @@ pub fn main() -> ExitCode {
     match cli.command.unwrap_or(Command::Serve) {
         Command::Serve => serve(),
         Command::ProbeEgress { args } => probe_egress(&args),
+        Command::DevtoolsForward {
+            listen,
+            to,
+            max_connections,
+        } => crate::forward::devtools_forward(listen, to, max_connections),
+        Command::InstallForwarder { dir } => crate::forward::install_forwarder(&dir),
         Command::CheckConfig => match check_config(env) {
             Ok(summary) => {
                 print!("{summary}");
@@ -345,6 +370,7 @@ async fn run(loaded: setup::Loaded, replica: ReplicaEnv) -> anyhow::Result<()> {
         },
     )
     .await?;
+    crate::forward::register_kube_keys(&backend);
     if !backend.wait_synced(CACHE_SYNC_TIMEOUT).await {
         stop.cancel();
         anyhow::bail!(

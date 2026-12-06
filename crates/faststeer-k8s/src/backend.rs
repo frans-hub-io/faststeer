@@ -31,12 +31,15 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cache::{Cache, Slot, slot_from, slot_lease_name};
 use crate::cdp::json_version_answers;
-use crate::pod::{CDP_VERSION_PATH, build_session_pod};
+#[cfg(test)]
+use crate::pod::build_session_pod;
+use crate::pod::{CDP_VERSION_PATH, build_session_pod_with};
 use crate::record::{pod_failure, timeout_failure, try_record_from_pod};
 use crate::seal::{SEAL_ANNOTATION, SealKey, issued_at, seal_pod, seal_value, verify_pod};
 
 mod attach;
 mod checks;
+mod devtools;
 mod reap;
 mod replica;
 mod warm;
@@ -198,6 +201,8 @@ pub struct KubeBackend {
     changed: Notify,
     events: broadcast::Sender<SessionEvent>,
     opts: StartOptions,
+    /// The broker image read from this replica's pod, for the DevTools forwarder.
+    forwarder_image: std::sync::OnceLock<String>,
 }
 
 enum Check {
@@ -250,6 +255,9 @@ impl KubeBackend {
             );
         }
         let b = Arc::new(Self::new(client, cfg, replica, opts));
+        if let Err(e) = b.resolve_forwarder_image().await {
+            tracing::warn!(error = %e, "the broker image is not known: CDP sessions cannot start and Playwright sessions get no live view until it is");
+        }
         if let Err(e) = b.renew_replica_lease(None).await {
             tracing::warn!(error = ?e, "could not write the replica lease; retrying in the background");
         }
@@ -304,6 +312,7 @@ impl KubeBackend {
             changed: Notify::new(),
             events,
             opts,
+            forwarder_image: std::sync::OnceLock::new(),
         }
     }
 
@@ -1015,7 +1024,8 @@ impl KubeBackend {
         };
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         let addr = std::net::SocketAddr::new(ip, r.spec.image.port);
-        json_version_answers(addr, CDP_CHECK_TIMEOUT.min(left)).await
+        let key = self.session_devtools_key(&r.spec.id);
+        json_version_answers(addr, key.as_deref(), CDP_CHECK_TIMEOUT.min(left)).await
     }
 
     async fn fail_start(&self, id: &SessionId, reason: EndReason, message: String) -> StartFailure {
@@ -1121,7 +1131,8 @@ impl SessionBackend for KubeBackend {
         }
         let gated = self.gate_image(spec);
         let spec = gated.as_ref().unwrap_or(spec);
-        let mut pod = build_session_pod(spec, &self.cfg, Utc::now())
+        let forwarder = self.forwarder_image_for(spec).await?;
+        let mut pod = build_session_pod_with(spec, &self.cfg, Utc::now(), forwarder.as_deref())
             .map_err(|e| BackendError::Invalid(e.to_string()))?;
         pod.metadata.namespace = Some(self.namespace.clone());
         if let Some(hook) = &self.opts.pod_hook {
