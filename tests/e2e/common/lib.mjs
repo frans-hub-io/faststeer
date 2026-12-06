@@ -11,6 +11,7 @@ export const env = {
   metricsUrl: process.env.FASTSTEER_METRICS_URL ?? '',
   token: process.env.FASTSTEER_TOKEN ?? '',
   team: process.env.FASTSTEER_TEAM ?? 'web',
+  wideTeam: process.env.FASTSTEER_WIDE_TEAM ?? 'wide',
   lockedTeam: process.env.FASTSTEER_LOCKED_TEAM ?? 'locked',
   namespace: process.env.FASTSTEER_NAMESPACE ?? 'faststeer',
   sessionsNamespace: process.env.FASTSTEER_SESSIONS_NAMESPACE ?? 'faststeer-sessions',

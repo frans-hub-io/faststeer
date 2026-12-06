@@ -14,14 +14,25 @@ probe pod confirms that the cluster and metadata addresses are unreachable from 
 | `<fullname>-broker` NetworkPolicy | broker pods | the API port from `ingressFrom`, the metrics port from `metricsFrom` |
 | `<fullname>-broker` CiliumNetworkPolicy, opt-in | broker pods | the API port from `networkPolicy.broker.fromEntities` |
 
-A session pod that belongs to no team (an unclaimed warm pod or the egress probe) gets DNS only.
+A session pod that belongs to no team (an unclaimed warm pod) gets DNS only.
 
 ## Verify enforcement
 
 The probe is a short-lived pod in the sessions namespace. It runs the broker image as `faststeer probe-egress` with
-user 65532, the restricted security context and the session labels, so the same policies apply to it as to a session.
-It tries to connect to the Kubernetes API Service, the cloud metadata address and every `egress.probeTargets` entry,
-and must reach the cluster DNS. The broker reports the result in its status as enforced or not enforced.
+user 65532, the restricted security context and the session labels. The broker starts one probe under the base policy
+and one for every team that has a policy, with that team's label, so the probe is subject to exactly the rules the
+team's sessions get. Each probe tries to connect to the Kubernetes API Service, the cloud metadata address and every
+`egress.probeTargets` entry, and must reach the cluster DNS. The broker reports the result per team: a team whose
+rules let the probe reach a target (for example an `allow` entry for `10.0.0.0/8`, or an emptied `deniedCIDRs`) is
+reported as not enforced and its sessions are refused with `egress_not_enforced`, while other teams keep working.
+
+Probe pods do not use session slots or team quotas, but they are real pods in the sessions namespace. Leave room for
+up to four extra probe pods at a time (each requests 100m CPU and 64Mi memory) when you set
+`sessions.resourceQuota.hard` or a namespace quota of your own.
+
+`FASTSTEER_EGRESS_PROBE_CONTROL` (set it with `extraEnv`) is a comma-separated list of `host:port` targets that
+sessions are expected to reach. The probe uses them as its positive control when the cluster resolver cannot be used
+for that purpose, for example when a node-local DNS cache is in the way.
 
 Admission policies of the cluster apply to the probe pod like to any other pod. If one requires container probes or
 other fields the probe pod does not set, exempt pods labelled `faststeer.franshub.io/probe: "true"` or use
@@ -79,8 +90,9 @@ through the internet rule.
 IPv6 is off by default, which blocks all IPv6 egress. With `networkPolicy.sessions.ipv6: true` the chart renders a
 `::/0` rule and requires at least one IPv6 range each in `clusterCIDRs` and `serviceCIDRs`.
 
-The DevTools port of the browser container must be reachable from the broker only. If you change it, set
-`networkPolicy.sessions.cdpPort` to the port the broker dials.
+The DevTools port of the browser container (6000 by default, a port that Chrome refuses to navigate to) must be
+reachable from the broker only. If you change it, set `networkPolicy.sessions.cdpPort` to the port the broker dials
+and `FASTSTEER_CDP_PORT` in the Playwright server image build to the same value.
 
 ## FQDN rules with Cilium
 
@@ -97,9 +109,12 @@ fact that the team has no rule that allows them.
 
 ## Operational notes
 
-- With NodeLocal DNSCache, pods resolve through a link-local address such as `169.254.20.10`, which the denied ranges
-  block. The egress probe then fails closed and sessions are refused. Allow the node-local DNS address for session
-  pods in a policy of your own, or point `networkPolicy.sessions.dns` at the cache.
+- With NodeLocal DNSCache, pods resolve through a link-local address such as `169.254.20.10`, which the denied
+  ranges block. Set `networkPolicy.sessions.dns.nodeLocalCache: true` (address in
+  `networkPolicy.sessions.dns.nodeLocalAddress`, default `169.254.20.10`) to allow that single address on port 53,
+  UDP and TCP, in the session policy. With Cilium FQDN rules the address is also carved out of the deny list. Without
+  it the egress probe fails closed and sessions are refused. If your cache needs another arrangement, set
+  `FASTSTEER_EGRESS_PROBE_CONTROL` to a target that sessions may reach.
 - Host-to-pod traffic of the kubelet (health probes) is not subject to NetworkPolicy in most CNIs, so closing the
   metrics port to everyone does not break probes. Verify this with your CNI.
 

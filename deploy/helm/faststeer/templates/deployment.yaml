@@ -85,6 +85,8 @@ spec:
               value: /etc/faststeer/config.yaml
             - name: FASTSTEER_ACCESS_FILE
               value: /etc/faststeer/access.yaml
+            - name: FASTSTEER_SESSION_SEAL_KEY_FILE
+              value: {{ printf "/etc/faststeer/seal/%s" .Values.sessionSeal.key | quote }}
             {{- if include "faststeer.tokensEnabled" . }}
             - name: FASTSTEER_STATIC_TOKENS_FILE
               value: {{ printf "/etc/faststeer/tokens/%s" .Values.tokens.key | quote }}
@@ -175,6 +177,9 @@ spec:
               mountPath: /etc/faststeer/tokens
               readOnly: true
             {{- end }}
+            - name: seal
+              mountPath: /etc/faststeer/seal
+              readOnly: true
             {{- if .Values.oidc.enabled }}
             - name: oidc
               mountPath: /etc/faststeer/oidc
@@ -198,6 +203,13 @@ spec:
             secretName: {{ include "faststeer.tokensSecretName" . }}
             defaultMode: 0440
         {{- end }}
+        - name: seal
+          secret:
+            secretName: {{ include "faststeer.sealSecretName" . }}
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.sessionSeal.key }}
+                path: {{ .Values.sessionSeal.key }}
         {{- if .Values.oidc.enabled }}
         - name: oidc
           secret:

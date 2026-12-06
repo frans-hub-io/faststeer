@@ -213,3 +213,25 @@ tests:
             - port: "8080"
               protocol: TCP
         documentIndex: 2
+
+  - it: allows the node-local DNS cache and carves it out of the link-local deny
+    documentIndex: 0
+    set:
+      networkPolicy.sessions.dns.nodeLocalCache: true
+    asserts:
+      - contains:
+          path: spec.egress
+          content:
+            toCIDR:
+              - 169.254.20.10/32
+            toPorts:
+              - ports:
+                  - port: "53"
+                    protocol: ANY
+      - contains:
+          path: spec.egressDeny
+          content:
+            toCIDRSet:
+              - cidr: 169.254.0.0/16
+                except:
+                  - 169.254.20.10/32

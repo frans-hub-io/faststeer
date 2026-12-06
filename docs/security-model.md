@@ -52,6 +52,16 @@ three ways.
    is not restricted, so release FastSteer into a namespace of its own, or use `config.platform.store: postgres`
    and keep the namespace free of other Secrets.
 
+4. **Session seal.** The broker signs each session pod it creates with an HMAC annotation
+   (`faststeer.franshub.io/seal`) under a key that only broker pods hold, and ignores pods whose seal does not match.
+   Somebody who can create pods in the sessions namespace therefore cannot pass a pod off as a session. The key is a
+   Secret of at least 32 random bytes, mounted into the broker only, as a file named by
+   `FASTSTEER_SESSION_SEAL_KEY_FILE`. By default the chart generates it once (`<fullname>-seal`) and reuses it on
+   upgrades through a Helm `lookup`. Where `lookup` is unavailable (`helm template`, GitOps renderers), create the
+   Secret yourself and set `sessionSeal.existingSecret` (and `sessionSeal.key` if its key is not `seal-key`). All
+   replicas share one key. Sessions created before a key was set carry no seal, are ignored and run until their
+   deadline. Changing the key does the same to running sessions, so rotate it in a quiet period.
+
 Pin images by digest. Set `image.digest`, give every `serverImage` and `image` an `@sha256:` suffix, and set
 `security.requireImageDigests: true` (the `values-release.yaml` file in the chart does) so that the chart refuses a
 tag-only image.
@@ -67,6 +77,16 @@ allow-list. See [Egress and pre-pull](egress.md) for the ranges, IPv6, Cilium an
   API Service or the metadata address.
 - List your pod, service and node ranges in `clusterCIDRs`, `serviceCIDRs` and `nodeCIDRs`. Node addresses that are
   public, and the kubelet port on them, stay reachable until you list them.
+- Per-team verification: the broker probes under every team's own policy, so one team with a wide allow rule is
+  refused without stopping the others. See [Egress and pre-pull](egress.md).
+- Behind an ingress or gateway, set `config.server.trustedProxies` to the CIDRs of those proxies. Without it the
+  broker sees the proxy as the client of every request, so all callers share one failure limit and one sign-in limit,
+  and one caller can lock out the rest. With it the broker takes the client address from the forwarded header, but only
+  from those proxies.
+- Playwright `exposeNetwork` is off by default (`config.playwright.allowExposeNetwork: false`). When a team turns it
+  on, the browser can reach whatever the client's machine can reach, through the client, and that path does not go
+  through the team's egress policy. Enable it per team only, and narrow what a client may ask for with
+  `exposeNetworkPatterns` (in `config.defaults` or in a team).
 - The broker API and metrics ports are NetworkPolicy-protected too. Name your ingress or gateway namespaces in
   `networkPolicy.broker.ingressFrom`; with Cilium and its ingress or Gateway API, use
   `networkPolicy.broker.fromEntities: [ingress]`. Metrics are open only to the namespace in
@@ -82,6 +102,8 @@ The filter checks what the **client asks the browser to do**. It does not, and c
 - Navigations that page script starts (links, redirects, `window.open`, `fetch`, form posts, workers) are made by the
   browser itself and are not seen as client commands.
 - A client that can evaluate script in a page controls anything the page can reach.
+- The filter limits navigations the browser is asked to make. It does not limit page script or `Runtime.evaluate`,
+  which can start requests the filter never sees.
 - Anything reachable from inside the pod, including addresses on the pod's own loopback, is outside the reach of a
   NetworkPolicy.
 
@@ -107,6 +129,9 @@ map $request_uri $faststeer_uri {
   and log `$faststeer_uri` instead of `$request_uri`. Do the same for WAF logs, tracing exporters of the proxy and any
   service mesh access log.
 - Do not set the broker's log level to `trace` in production, and do not forward debug logs of the browser pods.
+- The path form puts the token in the URL, so any access log that records the path records the token. Treat ingress,
+  gateway, WAF and mesh access logs as holding secrets until you have masked that segment, and prefer the header form
+  where the client allows it.
 - Rotate a session token (`POST /api/v1/sessions/{id}/token`) if a URL with a token was logged.
 - Keep audit and application logs in a store with the access control you use for other security events. Audit
   events record origins by default, and paths only if you set `config.cdp.navigationAudit: path`.
@@ -124,7 +149,8 @@ audited as structured events. Choose how much of a URL a navigation event keeps 
    node CIDRs, with IPv6 ranges if the cluster has them.
 3. Restrict `networkPolicy.broker.ingressFrom` to your ingress namespaces.
 4. Pin images by digest and set `security.requireImageDigests: true`.
-5. Mask or drop the session token from every access log in front of the broker.
+5. Mask or drop the session token from every access log in front of the broker, and set
+   `config.server.trustedProxies` to your ingress ranges.
 6. Prefer OIDC; keep static tokens out of day-to-day use and rotate them.
 7. Give each team the narrowest egress allow-list that works, and review FQDN wildcards.
 

@@ -64,6 +64,10 @@ sessions:
     enabled: false
     hard: {}
 
+sessionSeal:
+  existingSecret: ""
+  key: seal-key
+
 networkPolicy:
   sessions:
     enabled: true
@@ -71,7 +75,7 @@ networkPolicy:
       - 3000
     egress:
       internet: true
-    cdpPort: 9222
+    cdpPort: 6000
     deniedCIDRs:
       - 0.0.0.0/8
       - 10.0.0.0/8
@@ -104,6 +108,8 @@ networkPolicy:
       namespace: kube-system
       podLabels:
         k8s-app: kube-dns
+      nodeLocalCache: false
+      nodeLocalAddress: 169.254.20.10
   broker:
     enabled: true
     ingressFrom: []
@@ -145,8 +151,10 @@ config:
   server:
     publicUrl: ""
     allowedHosts: []
+    trustedProxies: []
     logFormat: json
   playwright:
+    allowExposeNetwork: false
     versions:
       - minor: "1.65"
         image: mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579

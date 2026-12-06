@@ -232,6 +232,17 @@
         },
         "egress": {
           "$ref": "#/definitions/teamEgress"
+        },
+        "exposeNetworkPatterns": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "allowExposeNetwork": {
+          "type": "boolean"
         }
       }
     },
@@ -347,6 +358,14 @@
             "json",
             "text"
           ]
+        },
+        "trustedProxies": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
         }
       }
     },
@@ -915,6 +934,13 @@
                 },
                 "podLabels": {
                   "$ref": "#/definitions/stringMap"
+                },
+                "nodeLocalCache": {
+                  "type": "boolean"
+                },
+                "nodeLocalAddress": {
+                  "type": "string",
+                  "minLength": 1
                 }
               }
             },
@@ -1185,6 +1211,19 @@
               }
             }
           }
+        }
+      }
+    },
+    "sessionSeal": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "existingSecret": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string",
+          "minLength": 1
         }
       }
     }

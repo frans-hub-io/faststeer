@@ -84,6 +84,7 @@ tests:
 
   - it: renders the static token secret
     template: templates/secrets.yaml
+    documentIndex: 0
     asserts:
       - isKind:
           of: Secret

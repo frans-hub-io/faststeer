@@ -44,6 +44,16 @@ spec:
           protocol: UDP
         - port: 53
           protocol: TCP
+    {{- if $s.dns.nodeLocalCache }}
+    - to:
+        - ipBlock:
+            cidr: {{ printf "%s/32" $s.dns.nodeLocalAddress }}
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    {{- end }}
 {{- end }}
 {{- if $np.broker.enabled }}
 ---
