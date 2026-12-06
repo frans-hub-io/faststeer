@@ -319,7 +319,7 @@ impl Cache {
             }
         }
         r.state = SessionState::Ended;
-        r.ended_at = Some(now);
+        r.ended_at = Some(deletion_requested_at(&e.pod).unwrap_or(now));
         r.attachments.clear();
         let r = Arc::new(r);
         if self.ended.len() >= RECENTLY_ENDED_CAPACITY {
@@ -519,6 +519,19 @@ pub(crate) fn slot_from(l: &Lease, instance: &str) -> Option<(String, Slot)> {
     ))
 }
 
+/// When the pod's deletion was requested, as the API server recorded it: `deletionTimestamp`
+/// minus the grace period. Every replica derives the same end time from it, so copies of one
+/// end (for example FastProof signals) carry the same `at`.
+fn deletion_requested_at(pod: &k8s_openapi::api::core::v1::Pod) -> Option<DateTime<Utc>> {
+    let at = to_chrono(pod.metadata.deletion_timestamp.as_ref()?);
+    let grace = pod
+        .metadata
+        .deletion_grace_period_seconds
+        .unwrap_or(0)
+        .max(0);
+    Some(at - chrono::Duration::seconds(grace))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -630,6 +643,27 @@ mod tests {
             Some("container browser exited with code 137 (OOMKilled)")
         );
         assert_eq!(r.ended_at, Some(now));
+    }
+
+    #[test]
+    fn ended_at_is_the_deletion_request_every_replica_sees() {
+        let (_, mut p) = pod("u1");
+        p.metadata.deletion_timestamp =
+            Some(serde_json::from_value(json!("2026-12-06T05:50:45Z")).unwrap());
+        p.metadata.deletion_grace_period_seconds = Some(5);
+        let at = |now: DateTime<Utc>| {
+            let mut c = Cache::default();
+            c.apply_pod_event(Event::Apply(p.clone()), now);
+            let ch = c.apply_pod_event(Event::Delete(p.clone()), now);
+            ch.events[0].record().ended_at
+        };
+        let first = at(Utc::now());
+        let second = at(Utc::now() + chrono::Duration::milliseconds(700));
+        assert_eq!(first, second);
+        assert_eq!(
+            first.map(|t| t.to_rfc3339()),
+            Some("2026-12-06T05:50:40+00:00".to_string())
+        );
     }
 
     #[test]

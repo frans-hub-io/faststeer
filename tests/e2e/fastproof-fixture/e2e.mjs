@@ -7,7 +7,8 @@ const project = process.env.FASTSTEER_FASTPROOF_PROJECT ?? 'e2e';
 const fastproofToken = process.env.FASTSTEER_FASTPROOF_TOKEN ?? '';
 
 function traceparent() {
-  return { traceId: randomBytes(16).toString('hex'), parent: `00-${randomBytes(16).toString('hex')}-${randomBytes(8).toString('hex')}-01` };
+  const traceId = randomBytes(16).toString('hex');
+  return { traceId, parent: `00-${traceId}-${randomBytes(8).toString('hex')}-01` };
 }
 
 async function fixtureRequests() {
@@ -20,7 +21,8 @@ function itemsFor(requests, traceId) {
   const out = [];
   for (const r of requests) {
     for (const [index, item] of (r.items ?? []).entries()) {
-      if (String(item.traceId ?? '').toLowerCase() === traceId) out.push({ request: r, index, item });
+      const refused = (r.answer?.rejected ?? []).some((x) => x.index === index);
+      if (String(item.traceId ?? '').toLowerCase() === traceId && r.status === 200 && !refused) out.push({ request: r, index, item });
     }
   }
   return out;

@@ -67,7 +67,14 @@ function refusal(item, now) {
   return undefined;
 }
 
-export function validatePush(text, now = Date.now()) {
+function duplicateKey(project, item) {
+  const address = item.traceId != null
+    ? `t:${String(item.traceId).trim().toLowerCase()}`
+    : `c:${item.launchId}:${item.resultClientId}`;
+  return JSON.stringify([project, item.source, item.kind, Date.parse(item.at), address]);
+}
+
+export function validatePush(text, now = Date.now(), seen = null, project = '') {
   let body;
   try {
     body = JSON.parse(text);
@@ -84,7 +91,12 @@ export function validatePush(text, now = Date.now()) {
   body.items.forEach(itemShape);
   const rejected = [];
   body.items.forEach((item, index) => {
-    const code = refusal(item, now);
+    let code = refusal(item, now);
+    if (!code && seen) {
+      const key = duplicateKey(project, item);
+      if (seen.has(key)) code = 'duplicate';
+      else seen.add(key);
+    }
     if (code) rejected.push({ index, code });
   });
   return { items: body.items, rejected };
@@ -99,6 +111,7 @@ function send(res, status, value) {
 export function createFixture({ token }) {
   if (!token) throw new Error('the fixture needs a token');
   const requests = [];
+  const seen = new Set();
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://fixture');
     if (req.method === 'GET' && url.pathname === '/healthz') return send(res, 200, { ok: true });
@@ -106,6 +119,7 @@ export function createFixture({ token }) {
       if (req.method === 'GET') return send(res, 200, { items: requests });
       if (req.method === 'DELETE') {
         requests.length = 0;
+        seen.clear();
         return send(res, 200, { items: [] });
       }
     }
@@ -139,7 +153,7 @@ export function createFixture({ token }) {
       if (tooLarge) return answer(413, { code: 'payload_too_large', message: 'the body exceeds 1 MiB' });
       if (!/^application\/json\b/.test(record.contentType)) return answer(415, { code: 'unsupported_media_type', message: 'send application/json' });
       try {
-        const { items, rejected } = validatePush(text);
+        const { items, rejected } = validatePush(text, Date.now(), seen, record.project);
         record.items = items;
         const accepted = items.length - rejected.length;
         return answer(200, { accepted, matched: 0, pending: accepted, rejected });

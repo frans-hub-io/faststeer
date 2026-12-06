@@ -102,3 +102,11 @@ test('answers 404 elsewhere and 405 for other methods', async () => {
   assert.equal((await fetch(`${base}/api/v1/projects/e2e/launches`)).status, 404);
   assert.equal((await fetch(`${base}/api/v1/projects/e2e/signals`)).status, 405);
 });
+
+test('refuses a duplicate (same source, kind, at and trace id) like FastProof', async () => {
+  await fetch(`${base}/_fixture/requests`, { method: 'DELETE' });
+  const one = signal({ at: new Date(Date.now() - 1000).toISOString() });
+  assert.deepEqual((await (await push({ items: [one] })).json()).rejected, []);
+  assert.deepEqual((await (await push({ items: [one] })).json()).rejected, [{ index: 0, code: 'duplicate' }]);
+  assert.deepEqual((await (await push({ items: [{ ...one, kind: 'browser_oom' }] })).json()).rejected, []);
+});
