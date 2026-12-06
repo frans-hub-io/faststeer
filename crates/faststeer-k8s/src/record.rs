@@ -19,6 +19,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use crate::pod::{
     BROWSER_CONTAINER, CDP_PORT_NAME, DEVTOOLS_PORT, PLAYWRIGHT_PORT_NAME, SERVER_INIT_CONTAINER,
 };
+use crate::warm::{CLAIMED_AT_ANNOTATION, WARM_POD_PREFIX};
 
 /// Container waiting reasons that mean the image cannot be pulled.
 const PULL_ERRORS: &[&str] = &[
@@ -47,9 +48,21 @@ pub fn try_record_from_pod(pod: &Pod) -> Result<SessionRecord, MetadataError> {
     let pod_labels = pod.metadata.labels.as_ref().unwrap_or(&empty);
     let pod_annotations = pod.metadata.annotations.as_ref().unwrap_or(&empty);
     let d = labels::decode_session(pod_labels, pod_annotations)?;
-    // K-04: a session's pod is `fs-<id>`; another pod with the labels of a live session (the
-    // name is unique, so it cannot also be `fs-<id>`) never shadows it.
-    if pod.metadata.name.as_deref() != Some(d.id.pod_name().as_str()) {
+    // K-04: a session's pod is `fs-<id>`, or a claimed warm pod `fs-warm-...` with its claim
+    // time. Another pod with the labels of a live session never shadows it: `fs-<id>` is
+    // unique, and the cache keeps the first pod it saw for an id (warm pods are claimed under a
+    // random id nobody knows in advance).
+    let claimed_at = match pod_annotations.get(CLAIMED_AT_ANNOTATION) {
+        Some(v) => Some(
+            DateTime::parse_from_rfc3339(v)
+                .map(|t| t.with_timezone(&Utc))
+                .map_err(|_| MetadataError::Invalid(CLAIMED_AT_ANNOTATION))?,
+        ),
+        None => None,
+    };
+    let name = pod.metadata.name.as_deref().unwrap_or_default();
+    let warm_name = claimed_at.is_some() && name.starts_with(WARM_POD_PREFIX);
+    if name != d.id.pod_name() && !warm_name {
         return Err(MetadataError::Invalid("metadata.name"));
     }
     let spec = pod.spec.as_ref();
@@ -103,13 +116,16 @@ pub fn try_record_from_pod(pod: &Pod) -> Result<SessionRecord, MetadataError> {
     } else {
         SessionState::Starting
     };
-    let created_at = pod
-        .metadata
-        .creation_timestamp
-        .as_ref()
-        .map(to_chrono)
+    // A claimed warm pod's session starts at the claim: TTLs and the start time count from
+    // there, and it was not ready for the session before.
+    let created_at = claimed_at
+        .or_else(|| pod.metadata.creation_timestamp.as_ref().map(to_chrono))
         .or(d.idle_since)
         .unwrap_or(DateTime::UNIX_EPOCH);
+    let ready_at = ready_condition
+        .and_then(|c| c.last_transition_time.as_ref())
+        .map(to_chrono)
+        .map(|t| claimed_at.map_or(t, |c| t.max(c)));
 
     Ok(SessionRecord {
         spec: SessionSpecView {
@@ -133,15 +149,13 @@ pub fn try_record_from_pod(pod: &Pod) -> Result<SessionRecord, MetadataError> {
         pod_ip,
         node: spec.and_then(|s| s.node_name.clone()),
         created_at,
-        ready_at: ready_condition
-            .and_then(|c| c.last_transition_time.as_ref())
-            .map(to_chrono),
+        ready_at,
         ended_at: None,
         attachments: d.attachments,
         idle_since: d.idle_since,
         end_reason: d.end_reason,
         end_message: d.end_message,
-        warm: d.warm,
+        warm: d.warm || claimed_at.is_some(),
     })
 }
 
@@ -312,7 +326,11 @@ mod tests {
             r.upstream().unwrap().addr,
             "198.51.100.7:3000".parse().unwrap()
         );
-        assert_eq!(r.upstream().unwrap().cdp_addr, None);
+        assert_eq!(
+            r.upstream().unwrap().cdp_addr,
+            Some("198.51.100.7:6665".parse().unwrap()),
+            "live view (the default) exposes the DevTools forwarder"
+        );
         assert_eq!(
             r.ready_at.unwrap().to_rfc3339(),
             "2026-12-04T10:00:04+00:00"

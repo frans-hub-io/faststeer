@@ -1,6 +1,7 @@
 //! Gated integration tests against a real cluster (kind in CI): create -> ready -> end, the team
 //! limit, a start failure; attach/detach with idle reaping; a CDP session on the pinned
-//! `chromedp/headless-shell`; optionally the egress probe. Run only with
+//! `chromedp/headless-shell`; the warm pool (two replicas replenish one pool, concurrent claims,
+//! slot accounting, replenish after a claim); optionally the egress probe. Run only with
 //! `FASTSTEER_TEST_KUBECONFIG` (path to a kubeconfig); `FASTSTEER_TEST_NAMESPACE` picks the
 //! namespace (default `default`). A stand-in HTTP server (`agnhost netexec` on port 3000)
 //! replaces the Playwright server so no Playwright image is needed.
@@ -14,7 +15,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use faststeer_core::config::{EgressCheckConfig, EgressVerify, TeamSettings};
+use faststeer_core::config::{
+    EgressCheckConfig, EgressVerify, PlaywrightVersionConfig, TeamSettings,
+};
 use faststeer_core::labels::annotation;
 use faststeer_core::testing::fixtures::{cdp_spec, playwright_spec};
 use faststeer_core::{
@@ -476,4 +479,210 @@ async fn egress_probe_on_a_cluster() {
         },
     )
     .await;
+}
+
+/// A request of team `it` for the warm pool image, resolved like the broker does.
+fn warm_request(cfg: &Config, replica: &str) -> SessionSpec {
+    let mut s = spec(AGNHOST);
+    s.image = cfg
+        .image_map()
+        .resolve_playwright(
+            &faststeer_core::playwright::UaVersion::Missing,
+            Some("1.65".parse().expect("minor")),
+            faststeer_core::BrowserName::Chromium,
+        )
+        .expect("the warm pool image resolves");
+    s.holder.pod_name = replica.into();
+    // Explicit, so the reaper does not orphan it while the test waits for the replenish.
+    s.implicit = false;
+    s
+}
+
+async fn warm_ready(b: &KubeBackend, want: u32, what: &str) {
+    tokio::time::timeout(Duration::from_secs(180), async {
+        loop {
+            if b.status().warm.first().is_some_and(|w| w.ready >= want) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}: no Ready warm pod within 180 seconds"));
+}
+
+async fn warm_pool(client: Client, ns: String, instance: String) {
+    let mut cfg = test_config(&ns, &instance, 2);
+    cfg.playwright.live_view = false;
+    cfg.playwright.versions = vec![PlaywrightVersionConfig {
+        minor: "1.65".parse().expect("minor"),
+        image: AGNHOST.into(),
+        server_image: AGNHOST.into(),
+        browsers: vec![faststeer_core::BrowserName::Chromium],
+        channels: vec![],
+        run_as_user: 1001,
+    }];
+    cfg.defaults.warm_pool = Some([("playwright-1.65".to_string(), 1)].into());
+    let cfg = Arc::new(cfg);
+    let shutdown = CancellationToken::new();
+    let mut replicas = Vec::new();
+    for name in ["faststeer-wa", "faststeer-wb"] {
+        let b = KubeBackend::start_with(
+            client.clone(),
+            cfg.clone(),
+            ReplicaId {
+                pod_name: name.into(),
+                pod_uid: String::new(),
+            },
+            shutdown.clone(),
+            StartOptions {
+                pod_hook: Some(agnhost_hook()),
+                broker_namespace: Some(ns.clone()),
+                warm_interval: Some(Duration::from_secs(1)),
+                reaper_interval: Some(Duration::from_secs(3)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start");
+        assert!(b.wait_synced(Duration::from_secs(30)).await);
+        replicas.push(b);
+    }
+    let (a, b) = (replicas[0].clone(), replicas[1].clone());
+    let pods: Api<Pod> = Api::namespaced(client.clone(), &ns);
+    let leases: Api<Lease> = Api::namespaced(client.clone(), &ns);
+    let warm_selector =
+        format!("faststeer.franshub.io/instance={instance},faststeer.franshub.io/warm=true");
+    let warm_pods = || {
+        let pods = pods.clone();
+        let lp = ListParams::default().labels(&warm_selector);
+        async move { pods.list(&lp).await.expect("list warm pods").items }
+    };
+
+    // Both replicas replenish one pool of one pod: the names collide instead of overshooting.
+    warm_ready(&a, 1, "first fill").await;
+    warm_ready(&b, 1, "first fill seen by the second replica").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let warm = warm_pods().await;
+    let live: Vec<&Pod> = warm
+        .iter()
+        .filter(|p| p.metadata.deletion_timestamp.is_none())
+        .collect();
+    assert_eq!(live.len(), 1, "one warm pod for a pool of one");
+    let w = live[0];
+    let wl = w.metadata.labels.clone().unwrap_or_default();
+    assert!(!wl.contains_key("faststeer.franshub.io/team"));
+    assert!(!wl.contains_key("faststeer.franshub.io/session-id"));
+    assert!(!annotations(w).contains_key(annotation::TOKEN_SHA256));
+    let warm_name = w.metadata.name.clone().expect("name");
+    let warm_deadline = w.spec.as_ref().and_then(|s| s.active_deadline_seconds);
+
+    // One request on each replica at once: exactly one claims the warm pod, the other starts a
+    // pod; each holds one slot.
+    let mut events = a.subscribe();
+    let sa = warm_request(&cfg, "faststeer-wa");
+    let sb = warm_request(&cfg, "faststeer-wb");
+    let started = std::time::Instant::now();
+    let (ra, rb) = tokio::join!(a.create(&sa), b.create(&sb));
+    let (CreateOutcome::Created(ra), CreateOutcome::Created(rb)) =
+        (ra.expect("create a"), rb.expect("create b"))
+    else {
+        panic!("a request found no slot (limit 2)");
+    };
+    assert_eq!(
+        u8::from(ra.warm) + u8::from(rb.warm),
+        1,
+        "exactly one request claims the single warm pod"
+    );
+    let (claimer, claimed, cold) = if ra.warm {
+        (a.clone(), sa.clone(), sb.clone())
+    } else {
+        (b.clone(), sb.clone(), sa.clone())
+    };
+    let ready = claimer
+        .wait_ready(&claimed.id, Duration::from_secs(60))
+        .await
+        .expect("the claimed session is ready");
+    eprintln!("warm claim ready after {:?}", started.elapsed());
+    assert!(ready.warm);
+    assert_eq!(ready.pod_name, warm_name);
+    let other = if ra.warm { b.clone() } else { a.clone() };
+    other
+        .wait_ready(&cold.id, Duration::from_secs(180))
+        .await
+        .expect("the cold session is ready");
+    let p = pods.get(&warm_name).await.expect("claimed pod");
+    let l = p.metadata.labels.clone().unwrap_or_default();
+    assert_eq!(
+        l.get("faststeer.franshub.io/team").map(String::as_str),
+        Some("it")
+    );
+    assert_eq!(
+        l.get("faststeer.franshub.io/session-id")
+            .map(String::as_str),
+        Some(claimed.id.as_str())
+    );
+    assert!(!l.contains_key("faststeer.franshub.io/warm"));
+    let deadline = p.spec.as_ref().and_then(|s| s.active_deadline_seconds);
+    assert!(
+        deadline.is_some() && deadline < warm_deadline,
+        "the claim lowers the deadline ({deadline:?} < {warm_deadline:?})"
+    );
+    let slots = leases
+        .list(&ListParams::default().labels(&format!(
+            "faststeer.franshub.io/instance={instance},faststeer.franshub.io/slot=true"
+        )))
+        .await
+        .expect("list slots");
+    let mut holders: Vec<String> = slots
+        .items
+        .iter()
+        .filter_map(|l| l.spec.as_ref().and_then(|s| s.holder_identity.clone()))
+        .collect();
+    holders.sort();
+    let mut want = vec![sa.id.to_string(), sb.id.to_string()];
+    want.sort();
+    assert_eq!(holders, want, "one slot per session");
+    // Both replicas see the claimed session.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        other.get(&claimed.id).map(|r| r.pod_name.clone()),
+        Some(warm_name.clone())
+    );
+
+    // The pool is replenished under another name.
+    warm_ready(&a, 1, "replenish").await;
+    let fresh = warm_pods().await;
+    assert!(
+        fresh
+            .iter()
+            .all(|p| p.metadata.name.as_deref() != Some(warm_name.as_str()))
+    );
+
+    // Both end; every slot is released.
+    claimer
+        .end(&claimed.id, EndReason::ClientClosed, None)
+        .await
+        .expect("end claimed");
+    other
+        .end(&cold.id, EndReason::ClientClosed, None)
+        .await
+        .expect("end cold");
+    for id in [&claimed.id, &cold.id] {
+        let ended = wait_for_end(&mut events, id).await;
+        assert_eq!(ended.end_reason, Some(EndReason::ClientClosed));
+    }
+    let slots = leases
+        .list(&ListParams::default().labels(&format!(
+            "faststeer.franshub.io/instance={instance},faststeer.franshub.io/slot=true"
+        )))
+        .await
+        .expect("list slots");
+    assert!(slots.items.is_empty(), "every slot is released");
+    shutdown.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warm_pool_on_a_cluster() {
+    run_gated("warm_pool_on_a_cluster", warm_pool).await;
 }

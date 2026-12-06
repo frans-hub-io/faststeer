@@ -147,9 +147,15 @@ fn message(pod: &Pod, issued: i64) -> Vec<u8> {
         get(a, annotation::TOKEN_SHA256),
         get(a, annotation::CREATED_BY),
     ];
+    // Claimed warm pods also seal their claim time (the session's start); pods without one keep
+    // the original message, so seals of earlier releases stay valid.
+    let claimed = a
+        .get(crate::warm::CLAIMED_AT_ANNOTATION)
+        .map(|c| format!("claimed-at:{c}"));
+    let fields = fields.iter().chain(claimed.as_ref());
     // Lengths first, so no field can absorb its neighbour.
     let mut out = Vec::new();
-    for f in &fields {
+    for f in fields {
         out.extend_from_slice(&(f.len() as u64).to_be_bytes());
         out.extend_from_slice(f.as_bytes());
     }

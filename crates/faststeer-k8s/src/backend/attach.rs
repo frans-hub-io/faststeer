@@ -128,7 +128,11 @@ impl KubeBackend {
             }
         };
         let uid = current.metadata.uid.clone().unwrap_or_default();
-        let name = id.pod_name();
+        let name = current
+            .metadata
+            .name
+            .clone()
+            .unwrap_or_else(|| id.pod_name());
         for _ in 0..CAS_ATTEMPTS {
             let patch = match self.attachment_step(&current, delta, Utc::now()) {
                 Step::Refuse(e) => return Err(e),

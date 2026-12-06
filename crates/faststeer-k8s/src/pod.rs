@@ -4,8 +4,12 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use faststeer_core::config::Toleration as CfgToleration;
-use faststeer_core::labels::{self, MetadataError};
-use faststeer_core::{Config, SessionKind, SessionSpec, TeamPolicy};
+use faststeer_core::labels::{self, MetadataError, annotation};
+use faststeer_core::playwright::{CDP_IMAGE_KEY, UaVersion, playwright_image_key};
+use faststeer_core::{
+    BrowserName, Config, Owner, ReplicaId, SessionId, SessionKind, SessionSpec, TeamName,
+    TeamPolicy, Ttl,
+};
 use k8s_openapi::api::core::v1::{
     Capabilities, Container, ContainerPort, EmptyDirVolumeSource, EnvVar, HTTPGetAction, Pod,
     PodSecurityContext, PodSpec, Probe, ResourceRequirements, SeccompProfile, SecurityContext,
@@ -19,6 +23,20 @@ use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 pub const BROWSER_CONTAINER: &str = "browser";
 /// Name of the init container that copies `playwright-core` into the shared volume.
 pub const SERVER_INIT_CONTAINER: &str = "playwright-server";
+/// Name of the init container that mirrors the Playwright image's browsers with the DevTools
+/// wrapper around Chromium (live view, `playwright.liveView`).
+pub const BROWSERS_PATH_INIT_CONTAINER: &str = "browsers-path";
+/// The wrapper script in the shared volume, copied there from the server image
+/// (`/opt/faststeer/bin/make-browsers-path.sh`) by [`SERVER_INIT_CONTAINER`].
+pub const BROWSERS_PATH_SCRIPT: &str = "/faststeer/bin/make-browsers-path.sh";
+/// Browsers directory of the upstream Playwright image.
+pub const PLAYWRIGHT_IMAGE_BROWSERS: &str = "/ms-playwright";
+/// Browsers directory the wrapper script fills, in the shared volume; the browser container's
+/// `PLAYWRIGHT_BROWSERS_PATH` with live view.
+pub const LIVE_VIEW_BROWSERS_PATH: &str = "/faststeer/browsers";
+/// Set to `1` in the browser container with live view: the server launcher then forwards
+/// [`DEVTOOLS_PORT`] on the pod's addresses to Chrome's loopback DevTools port.
+pub const DEVTOOLS_FORWARD_ENV: &str = "FASTSTEER_DEVTOOLS_FORWARD";
 /// Name of the session port of Playwright pods.
 pub const PLAYWRIGHT_PORT_NAME: &str = "playwright";
 /// Name of the DevTools port.
@@ -86,15 +104,27 @@ pub enum PodBuildError {
     /// `cdp.args` sets a switch of [`FORBIDDEN_CDP_SWITCHES`].
     #[error("cdp.args must not set --{0}")]
     ForbiddenSwitch(&'static str),
+    /// A warm pool key that names no configured image.
+    #[error("unknown image key {0}")]
+    UnknownImageKey(String),
 }
 
-/// The pod of a session: §6.1 for Playwright (without the live-view init container in this
-/// build), §6.2 for CDP (the image's own entrypoint, or the Playwright image's headless shell
-/// with `cdp.fromPlaywright`; ready once `/json/version` answers). CDP pods listen on
-/// [`DEVTOOLS_PORT`] whatever `spec.image.port` says; `cdp.args` must not set a switch of
-/// [`FORBIDDEN_CDP_SWITCHES`]. `now` becomes the initial `idle-since` annotation. Team placement
-/// (runtime class, priority class, node selector, tolerations) comes from the team policy, or
-/// from `defaults` when the team is not configured.
+/// Whether a session gets the live-view wiring (FS-R36): Playwright Chromium sessions with
+/// `playwright.liveView` and the server init image (which brings the wrapper script).
+pub fn live_view_enabled(spec: &SessionSpec, cfg: &Config) -> bool {
+    spec.kind == SessionKind::Playwright
+        && spec.browser == BrowserName::Chromium
+        && cfg.playwright.live_view
+        && spec.image.server_image.is_some()
+}
+
+/// The pod of a session: §6.1 for Playwright (with the live-view init container and DevTools
+/// port when [`live_view_enabled`]), §6.2 for CDP (the image's own entrypoint, or the Playwright
+/// image's headless shell with `cdp.fromPlaywright`; ready once `/json/version` answers). CDP
+/// pods listen on [`DEVTOOLS_PORT`] whatever `spec.image.port` says; `cdp.args` must not set a
+/// switch of [`FORBIDDEN_CDP_SWITCHES`]. `now` becomes the initial `idle-since` annotation. Team
+/// placement (runtime class, priority class, node selector, tolerations) comes from the team
+/// policy, or from `defaults` when the team is not configured.
 pub fn build_session_pod(
     spec: &SessionSpec,
     cfg: &Config,
@@ -104,9 +134,142 @@ pub fn build_session_pod(
     let policy = cfg
         .team_policy(&spec.team)
         .unwrap_or_else(|| cfg.defaults_policy());
+    let deadline = spec
+        .ttl
+        .max
+        .as_secs()
+        .saturating_add(ACTIVE_DEADLINE_SLACK_SECONDS);
+    let mut pod = pod_shape(spec, cfg, &policy, deadline)?;
+    pod.metadata.name = Some(spec.id.pod_name());
+    pod.metadata.labels = Some(meta.labels);
+    pod.metadata.annotations = Some(meta.annotations);
+    Ok(pod)
+}
+
+/// The spec of the session a warm pod of `key` serves: the image as a request would resolve
+/// it (Chromium when the Playwright image has it), `defaults` resources, TTLs and placement.
+/// The id, team and owner are placeholders that never reach the pod. `None` for an unknown key.
+pub fn warm_template(cfg: &Config, key: &str) -> Option<SessionSpec> {
+    let map = cfg.image_map();
+    let (kind, browser, image) = if key == CDP_IMAGE_KEY {
+        (SessionKind::Cdp, BrowserName::Chromium, map.resolve_cdp())
+    } else {
+        let v = cfg
+            .playwright
+            .versions
+            .iter()
+            .find(|v| playwright_image_key(v.minor) == key)?;
+        let browser = if v.browsers.contains(&BrowserName::Chromium) {
+            BrowserName::Chromium
+        } else {
+            *v.browsers.first()?
+        };
+        let image = map
+            .resolve_playwright(&UaVersion::Missing, Some(v.minor), browser)
+            .ok()?;
+        (SessionKind::Playwright, browser, image)
+    };
+    let policy = cfg.defaults_policy();
+    Some(SessionSpec {
+        id: SessionId::generate(),
+        kind,
+        browser,
+        team: TeamName::parse("warm").ok()?,
+        owner: Owner {
+            name: String::new(),
+            kind: String::new(),
+            subject: None,
+        },
+        image,
+        ttl: Ttl {
+            idle: policy.ttl.idle_default,
+            max: policy.ttl.max_default,
+        },
+        token_sha256: None,
+        client_ref: None,
+        user_labels: BTreeMap::new(),
+        traceparent: None,
+        client: None,
+        holder: ReplicaId {
+            pod_name: String::new(),
+            pod_uid: String::new(),
+        },
+        implicit: false,
+    })
+}
+
+/// `activeDeadlineSeconds` of warm pods: the longest a warm pod waits ([`WARM_MAX_AGE_SECONDS`]),
+/// plus the largest max TTL of any team, plus the slack. A claim lowers it to the session's own
+/// deadline counted from the pod's start.
+pub fn warm_deadline_seconds(cfg: &Config) -> u64 {
+    let max_ttl = cfg
+        .team_policies()
+        .iter()
+        .map(|p| p.ttl.max_max.as_secs())
+        .chain(std::iter::once(cfg.defaults_policy().ttl.max_max.as_secs()))
+        .max()
+        .unwrap_or_default();
+    WARM_MAX_AGE_SECONDS
+        .saturating_add(max_ttl)
+        .saturating_add(ACTIVE_DEADLINE_SLACK_SECONDS)
+}
+
+/// How long an unclaimed warm pod is kept before it is replaced by a fresh one.
+pub const WARM_MAX_AGE_SECONDS: u64 = 3600;
+
+/// An unclaimed warm pod (FS-R11) of `template` (see [`warm_template`]): the pod spec a session
+/// of that image gets under `defaults` placement, the warm labels (no session id, no team) and
+/// only the `image-key` and `created-by` annotations, so nothing in it can be attached to or
+/// authenticated against before a claim.
+pub fn build_warm_pod_from(
+    template: &SessionSpec,
+    cfg: &Config,
+    name: &str,
+    created_by: &str,
+) -> Result<Pod, PodBuildError> {
+    let policy = cfg.defaults_policy();
+    let mut pod = pod_shape(template, cfg, &policy, warm_deadline_seconds(cfg))?;
+    pod.metadata.name = Some(name.to_string());
+    pod.metadata.labels = Some(labels::warm_pod_labels(
+        &cfg.sessions.instance,
+        template.kind,
+        template.browser,
+        &template.image.version,
+    ));
+    pod.metadata.annotations = Some(
+        [
+            (annotation::IMAGE_KEY, template.image.key.as_str()),
+            (annotation::CREATED_BY, created_by),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect(),
+    );
+    Ok(pod)
+}
+
+/// [`build_warm_pod_from`] for the image `key`.
+pub fn build_warm_pod(
+    key: &str,
+    cfg: &Config,
+    name: &str,
+    created_by: &str,
+) -> Result<Pod, PodBuildError> {
+    let t = warm_template(cfg, key).ok_or_else(|| PodBuildError::UnknownImageKey(key.into()))?;
+    build_warm_pod_from(&t, cfg, name, created_by)
+}
+
+/// The pod of `spec` without name, labels and annotations: everything a warm pod and a session
+/// of the same image and placement share.
+fn pod_shape(
+    spec: &SessionSpec,
+    cfg: &Config,
+    policy: &TeamPolicy,
+    deadline: u64,
+) -> Result<Pod, PodBuildError> {
     let img = &spec.image;
     let uid = img.run_as_user;
-
+    let live = live_view_enabled(spec, cfg);
     let mut init_containers = Vec::new();
     let mut volume_mounts = vec![mount("tmp", "/tmp", false), mount("shm", "/dev/shm", false)];
     let mut volumes = vec![
@@ -141,6 +304,31 @@ pub fn build_session_pod(
                     ..Default::default()
                 });
             }
+            if live {
+                // The browsers live in the Playwright image and the wrapper script in the server
+                // image: the script reaches the shared volume through the first init container,
+                // and this one runs it in the Playwright image, where `/ms-playwright` exists at
+                // the same path as in the browser container.
+                init_containers.push(Container {
+                    name: BROWSERS_PATH_INIT_CONTAINER.into(),
+                    image: Some(img.image.clone()),
+                    image_pull_policy: Some("IfNotPresent".into()),
+                    command: Some(strings(&[
+                        "sh",
+                        BROWSERS_PATH_SCRIPT,
+                        PLAYWRIGHT_IMAGE_BROWSERS,
+                        LIVE_VIEW_BROWSERS_PATH,
+                    ])),
+                    resources: Some(requirements(
+                        &[("cpu", "10m"), ("memory", "16Mi")],
+                        &[("cpu", "200m"), ("memory", "64Mi")],
+                    )),
+                    security_context: Some(restricted()),
+                    volume_mounts: Some(vec![mount(FASTSTEER_VOLUME, FASTSTEER_MOUNT, false)]),
+                    env: Some(session_env(&[])),
+                    ..Default::default()
+                });
+            }
             volume_mounts.push(mount(FASTSTEER_VOLUME, FASTSTEER_MOUNT, true));
             volumes.push(empty_dir(FASTSTEER_VOLUME, None, FASTSTEER_VOLUME_SIZE));
             let port = img.port.to_string();
@@ -161,7 +349,14 @@ pub fn build_session_pod(
                     "--max-clients",
                     "1",
                 ])),
-                ports: Some(vec![container_port(PLAYWRIGHT_PORT_NAME, img.port)]),
+                ports: Some(if live {
+                    vec![
+                        container_port(PLAYWRIGHT_PORT_NAME, img.port),
+                        container_port(CDP_PORT_NAME, DEVTOOLS_PORT),
+                    ]
+                } else {
+                    vec![container_port(PLAYWRIGHT_PORT_NAME, img.port)]
+                }),
                 ..Default::default()
             }
         }
@@ -212,7 +407,15 @@ pub fn build_session_pod(
     startup.failure_threshold =
         Some(i32::try_from(cfg.sessions.startup_timeout_seconds.max(1)).unwrap_or(i32::MAX));
     let browser = Container {
-        env: Some(session_env(&[("HOME", "/tmp")])),
+        env: Some(if live {
+            session_env(&[
+                ("HOME", "/tmp"),
+                ("PLAYWRIGHT_BROWSERS_PATH", LIVE_VIEW_BROWSERS_PATH),
+                (DEVTOOLS_FORWARD_ENV, "1"),
+            ])
+        } else {
+            session_env(&[("HOME", "/tmp")])
+        }),
         startup_probe: Some(startup),
         readiness_probe: Some(readiness),
         liveness_probe: Some(tcp_probe(probe_port, 10, 3)),
@@ -233,17 +436,9 @@ pub fn build_session_pod(
     };
 
     let namespace = (!cfg.sessions.namespace.is_empty()).then(|| cfg.sessions.namespace.clone());
-    let deadline = spec
-        .ttl
-        .max
-        .as_secs()
-        .saturating_add(ACTIVE_DEADLINE_SLACK_SECONDS);
     Ok(Pod {
         metadata: ObjectMeta {
-            name: Some(spec.id.pod_name()),
             namespace,
-            labels: Some(meta.labels),
-            annotations: Some(meta.annotations),
             ..Default::default()
         },
         spec: Some(PodSpec {
@@ -269,7 +464,7 @@ pub fn build_session_pod(
             init_containers: (!init_containers.is_empty()).then_some(init_containers),
             containers: vec![browser],
             volumes: Some(volumes),
-            ..placement(&policy)
+            ..placement(policy)
         }),
         status: None,
     })
@@ -399,7 +594,8 @@ mod tests {
 
     #[test]
     fn playwright_pod_snapshot() {
-        let cfg = config();
+        let mut cfg = config();
+        cfg.playwright.live_view = false;
         let mut spec = playwright_spec("web");
         spec.id = faststeer_core::SessionId::parse("k3vq7m2h5xw4n6p7r2t5y7z3aa").unwrap();
         let pod = build_session_pod(&spec, &cfg, at()).unwrap();
@@ -507,8 +703,9 @@ mod tests {
     }
 
     #[test]
-    fn live_view_port_is_not_opened_in_this_build() {
-        let cfg = config();
+    fn without_live_view_no_devtools_port_is_opened() {
+        let mut cfg = config();
+        cfg.playwright.live_view = false;
         let mut spec = playwright_spec("web");
         spec.image.cdp_port = Some(9222);
         let pod = build_session_pod(&spec, &cfg, at()).unwrap();
@@ -518,7 +715,124 @@ mod tests {
             c.env.as_ref().unwrap().len(),
             1 + KUBERNETES_SERVICE_ENV.len()
         );
+        assert_eq!(
+            crate::record_from_pod(&pod).unwrap().spec.image.cdp_port,
+            None
+        );
         assert_eq!(pod.spec.unwrap().init_containers.unwrap().len(), 1);
+    }
+
+    /// FS-R36: with `playwright.liveView`, a Chromium Playwright pod gets the `browsers-path`
+    /// init container (Playwright image, the wrapper script from the shared volume, restricted
+    /// like the other containers), the browsers path and forwarder switch in the browser
+    /// container, and the DevTools port 6665 named `cdp`, which the record reports for the live
+    /// view. Firefox and WebKit sessions, and pods without the server image, get none of it.
+    #[test]
+    fn live_view_wiring_for_chromium_playwright_pods() {
+        let cfg = config();
+        assert!(cfg.playwright.live_view);
+        let spec = playwright_spec("web");
+        let pod = build_session_pod(&spec, &cfg, at()).unwrap();
+        let s = pod.spec.as_ref().unwrap();
+        let inits = s.init_containers.as_ref().unwrap();
+        assert_eq!(
+            inits.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            [SERVER_INIT_CONTAINER, BROWSERS_PATH_INIT_CONTAINER]
+        );
+        let bp = serde_json::to_value(&inits[1]).unwrap();
+        assert_eq!(
+            bp,
+            json!({
+                "name": "browsers-path",
+                "image": "mcr.microsoft.com/playwright:v1.65.1-noble",
+                "imagePullPolicy": "IfNotPresent",
+                "command": ["sh", "/faststeer/bin/make-browsers-path.sh", "/ms-playwright", "/faststeer/browsers"],
+                "resources": {"requests": {"cpu": "10m", "memory": "16Mi"}, "limits": {"cpu": "200m", "memory": "64Mi"}},
+                "securityContext": {"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true, "capabilities": {"drop": ["ALL"]}},
+                "volumeMounts": [{"name": "faststeer", "mountPath": "/faststeer"}],
+                "env": KUBERNETES_SERVICE_ENV.iter().map(|k| json!({"name": k, "value": ""})).collect::<Vec<_>>()
+            })
+        );
+        let c = &s.containers[0];
+        let env: Vec<(&str, &str)> = c
+            .env
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter(|e| !KUBERNETES_SERVICE_ENV.contains(&e.name.as_str()))
+            .map(|e| (e.name.as_str(), e.value.as_deref().unwrap()))
+            .collect();
+        assert_eq!(
+            env,
+            [
+                ("HOME", "/tmp"),
+                ("PLAYWRIGHT_BROWSERS_PATH", "/faststeer/browsers"),
+                ("FASTSTEER_DEVTOOLS_FORWARD", "1")
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(c.ports.as_ref().unwrap()).unwrap(),
+            json!([
+                {"name": "playwright", "containerPort": 3000, "protocol": "TCP"},
+                {"name": "cdp", "containerPort": 6665, "protocol": "TCP"}
+            ])
+        );
+        // The shared volume stays read-only in the browser container; no new volume kinds.
+        assert!(
+            c.volume_mounts
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|m| m.name == "faststeer" && m.read_only == Some(true))
+        );
+        assert!(
+            s.volumes
+                .as_ref()
+                .unwrap()
+                .iter()
+                .all(|v| v.empty_dir.is_some())
+        );
+        // Probes stay on the Playwright port.
+        assert_eq!(
+            serde_json::to_value(c.readiness_probe.as_ref().unwrap()).unwrap()["tcpSocket"]["port"],
+            json!(3000)
+        );
+        let r = crate::record_from_pod(&pod).unwrap();
+        assert_eq!(r.spec.image.cdp_port, Some(DEVTOOLS_PORT));
+        assert_eq!(r.spec.image.port, 3000);
+
+        for (browser, server) in [
+            (BrowserName::Firefox, true),
+            (BrowserName::Webkit, true),
+            (BrowserName::Chromium, false),
+        ] {
+            let mut spec = playwright_spec("web");
+            spec.browser = browser;
+            if !server {
+                spec.image.server_image = None;
+            }
+            let pod = build_session_pod(&spec, &cfg, at()).unwrap();
+            let s = pod.spec.as_ref().unwrap();
+            assert!(
+                s.init_containers
+                    .iter()
+                    .flatten()
+                    .all(|c| c.name != BROWSERS_PATH_INIT_CONTAINER),
+                "{browser:?}"
+            );
+            let c = &s.containers[0];
+            assert_eq!(c.ports.as_ref().unwrap().len(), 1, "{browser:?}");
+            assert!(
+                c.env
+                    .iter()
+                    .flatten()
+                    .all(|e| e.name != DEVTOOLS_FORWARD_ENV && e.name != "PLAYWRIGHT_BROWSERS_PATH")
+            );
+            assert_eq!(
+                crate::record_from_pod(&pod).unwrap().spec.image.cdp_port,
+                None
+            );
+        }
     }
 
     #[test]
@@ -716,7 +1030,8 @@ mod tests {
     /// `valueFrom`). The browser container keeps only `HOME` otherwise.
     #[test]
     fn fs_n15_session_pods_have_no_kubernetes_service_env() {
-        let cfg = config();
+        let mut cfg = config();
+        cfg.playwright.live_view = false;
         for spec in [playwright_spec("web"), cdp_spec("web", "alice@example.com")] {
             let pod = build_session_pod(&spec, &cfg, at()).unwrap();
             let ps = pod.spec.as_ref().unwrap();

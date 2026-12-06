@@ -34,7 +34,8 @@ impl FakeState {
         self.rv.to_string()
     }
 
-    /// Merge-patches the annotations of a stored pod (null removes) and bumps its version.
+    /// JSON merge patch (RFC 7386) of a stored pod with the `resourceVersion` precondition of
+    /// the API server; bumps its version.
     fn patch_pod(&mut self, name: &str, body: &Value) -> (u16, Value) {
         let rv = self.bump();
         let Some(p) = self.pods.get_mut(name) else {
@@ -45,18 +46,32 @@ impl FakeState {
         {
             return status(409, "Conflict", "the object has been modified");
         }
-        if let Some(a) = body["metadata"]["annotations"].as_object() {
-            for (k, v) in a {
-                let m = p["metadata"]["annotations"].as_object_mut().unwrap();
-                if v.is_null() {
-                    m.remove(k);
-                } else {
-                    m.insert(k.clone(), v.clone());
-                }
-            }
+        let mut body = body.clone();
+        if let Some(m) = body["metadata"].as_object_mut() {
+            m.remove("resourceVersion");
         }
+        merge_patch(p, &body);
         p["metadata"]["resourceVersion"] = json!(rv);
         (200, p.clone())
+    }
+}
+
+/// RFC 7386 merge patch.
+fn merge_patch(target: &mut Value, patch: &Value) {
+    let Some(p) = patch.as_object() else {
+        *target = patch.clone();
+        return;
+    };
+    if !target.is_object() {
+        *target = json!({});
+    }
+    let t = target.as_object_mut().unwrap();
+    for (k, v) in p {
+        if v.is_null() {
+            t.remove(k);
+        } else {
+            merge_patch(t.entry(k.clone()).or_insert(Value::Null), v);
+        }
     }
 }
 
@@ -165,6 +180,11 @@ fn fake_responder(f: Fake) -> Responder {
                         && cur["metadata"]["uid"] != uid
                     {
                         return status(409, "Conflict", "uid precondition failed");
+                    }
+                    if let Some(rv) = body["preconditions"]["resourceVersion"].as_str()
+                        && cur["metadata"]["resourceVersion"] != rv
+                    {
+                        return status(409, "Conflict", "resourceVersion precondition failed");
                     }
                     st.pods.remove(&n);
                     ok_status()
@@ -1167,3 +1187,5 @@ async fn cdp_sessions_are_ready_once_json_version_answers() {
     ready_session(&b, &fake, &spec, "127.0.0.1", Some(broken.port())).await;
     assert!(b.wait_ready(&spec.id, Duration::from_secs(2)).await.is_ok());
 }
+
+mod warm;

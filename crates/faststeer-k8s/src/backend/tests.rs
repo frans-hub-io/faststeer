@@ -570,9 +570,16 @@ async fn end_of_an_unknown_session_is_not_found() {
         b.end(&id, EndReason::EndedByUser, None).await.unwrap_err(),
         BackendError::NotFound
     );
-    assert_eq!(
-        calls_of(&calls),
-        vec![format!("GET {PODS}/{}", id.pod_name())]
+    let calls = calls_of(&calls);
+    assert_eq!(calls[0], format!("GET {PODS}/{}", id.pod_name()));
+    // A claimed warm pod is not `fs-<id>`: the session id label is asked next.
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1].starts_with(&format!("GET {PODS}?")));
+    assert!(calls[1].contains(&format!("session-id%3D{id}")));
+    assert!(
+        calls
+            .iter()
+            .all(|c| !c.starts_with("PATCH") && !c.starts_with("DELETE"))
     );
 }
 

@@ -39,12 +39,15 @@ mod attach;
 mod checks;
 mod reap;
 mod replica;
+mod warm;
 
 pub use checks::PREPULL_INTERVAL;
 use checks::{EgressState, PrepullState};
 use reap::ReaperState;
 use replica::ReplicaView;
 pub use replica::{REPLICA_LABEL, REPLICA_LEASE_SECONDS, REPLICA_RENEW};
+use warm::WarmState;
+pub use warm::{WARM_CLAIM_SETTLE, WARM_INTERVAL};
 
 /// Slot Leases tried by one `create` before it answers `NoSlot`.
 pub const MAX_SLOT_ATTEMPTS: usize = 16;
@@ -90,6 +93,13 @@ pub struct StartOptions {
     /// `egress.probeControl` in `faststeer serve`; empty in [`KubeBackend::start_with`] =
     /// [`crate::egress::PROBE_CONTROL_ENV`].
     pub probe_control: Vec<String>,
+    /// Interval of the warm pool round when nothing wakes it; `None` = [`WARM_INTERVAL`].
+    pub warm_interval: Option<Duration>,
+    /// How long after a warm pod claim the session counts as ready: the claim adds the team
+    /// label, and the team's egress rules apply once the network plugin has seen it. Until
+    /// then the pod has only the base policy (DNS), so this is not a security boundary; it
+    /// keeps the first navigations from failing.
+    pub warm_claim_settle: Duration,
 }
 
 impl Default for StartOptions {
@@ -106,6 +116,8 @@ impl Default for StartOptions {
             prepull_interval: PREPULL_INTERVAL,
             seal_key: None,
             probe_control: Vec::new(),
+            warm_interval: None,
+            warm_claim_settle: WARM_CLAIM_SETTLE,
         }
     }
 }
@@ -121,6 +133,7 @@ impl std::fmt::Debug for StartOptions {
             .field("reaper_interval", &self.reaper_interval)
             .field("probe_timeout", &self.probe_timeout)
             .field("seal_key", &self.seal_key.is_some())
+            .field("warm_claim_settle", &self.warm_claim_settle)
             .finish_non_exhaustive()
     }
 }
@@ -178,6 +191,8 @@ pub struct KubeBackend {
     reaper: Mutex<ReaperState>,
     egress: Mutex<EgressState>,
     prepull: Mutex<PrepullState>,
+    warm: Mutex<WarmState>,
+    warm_wake: Notify,
     changed: Notify,
     events: broadcast::Sender<SessionEvent>,
     opts: StartOptions,
@@ -186,6 +201,8 @@ pub struct KubeBackend {
 enum Check {
     Ready(Box<SessionRecord>),
     Pending(Arc<Pod>),
+    /// A claimed warm pod that is Ready, but its claim may not have reached the network plugin.
+    Settling(Arc<Pod>),
     Failed(EndReason, String),
     Over(StartFailure),
     Missing,
@@ -240,6 +257,7 @@ impl KubeBackend {
         tokio::spawn(b.clone().replica_loop(shutdown.clone()));
         tokio::spawn(b.clone().reaper_loop(shutdown.clone()));
         tokio::spawn(b.clone().egress_loop(shutdown.clone()));
+        tokio::spawn(b.clone().warm_loop(shutdown.clone()));
         tokio::spawn(b.clone().prepull_loop(shutdown));
         tracing::info!(namespace = %b.namespace, instance = %b.cfg.sessions.instance, "session backend started");
         Ok(b)
@@ -278,6 +296,8 @@ impl KubeBackend {
             reaper: Mutex::new(ReaperState::default()),
             egress: Mutex::new(EgressState::new(egress)),
             prepull: Mutex::new(PrepullState::default()),
+            warm: Mutex::new(WarmState::default()),
+            warm_wake: Notify::new(),
             changed: Notify::new(),
             events,
             opts,
@@ -409,6 +429,9 @@ impl KubeBackend {
             (ch, leaked)
         };
         self.publish(change.events);
+        if change.warm_changed {
+            self.warm_wake.notify_one();
+        }
         for id in leaked {
             let b = self.clone();
             tokio::spawn(async move {
@@ -647,6 +670,44 @@ impl KubeBackend {
             && get(label::SESSION_ID) == Some(id.as_str())
     }
 
+    /// The pod name of a session: from the cache (a claimed warm pod is not `fs-<id>`), else
+    /// `fs-<id>`.
+    fn pod_name_of(&self, id: &SessionId) -> String {
+        self.lock()
+            .live
+            .get(id)
+            .map(|e| e.record.pod_name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| id.pod_name())
+    }
+
+    /// A session pod that is not in the cache: `fs-<id>`, else a claimed warm pod found by its
+    /// session id label.
+    async fn find_pod(&self, id: &SessionId) -> Result<Option<Pod>, BackendError> {
+        if let Some(p) = self
+            .call("get", "pods", self.pods.get_opt(&id.pod_name()))
+            .await
+            .map_err(CallError::into_backend)?
+            && self.is_ours(&p, id)
+        {
+            return Ok(Some(p));
+        }
+        let lp = ListParams::default().labels(&format!(
+            "{},{}={}",
+            labels::session_selector(&self.cfg.sessions.instance),
+            label::SESSION_ID,
+            id
+        ));
+        let list = match self.call("list", "pods", self.pods.list(&lp)).await {
+            Ok(l) => l,
+            Err(e) if e.code() == Some(404) => return Ok(None),
+            Err(e) => return Err(e.into_backend()),
+        };
+        Ok(list.items.into_iter().find(|p| {
+            self.is_ours(p, id) && try_record_from_pod(p).is_ok_and(|r| &r.spec.id == id)
+        }))
+    }
+
     async fn end_inner(
         &self,
         id: &SessionId,
@@ -672,7 +733,6 @@ impl KubeBackend {
         force: bool,
         recheck: Option<&(dyn Fn(&Pod) -> bool + Sync)>,
     ) -> Result<bool, BackendError> {
-        let name = id.pod_name();
         let cached = self.lock().live.get(id).map(|e| e.pod.clone());
         let pod = match cached {
             Some(p) => p,
@@ -680,16 +740,13 @@ impl KubeBackend {
                 if self.lock().ended.iter().any(|r| &r.spec.id == id) {
                     return Ok(true);
                 }
-                match self
-                    .call("get", "pods", self.pods.get_opt(&name))
-                    .await
-                    .map_err(CallError::into_backend)?
-                {
-                    Some(p) if self.is_ours(&p, id) => Arc::new(p),
-                    _ => return Err(BackendError::NotFound),
+                match self.find_pod(id).await? {
+                    Some(p) => Arc::new(p),
+                    None => return Err(BackendError::NotFound),
                 }
             }
         };
+        let name = pod.metadata.name.clone().unwrap_or_else(|| id.pod_name());
         let uid = pod.metadata.uid.clone().unwrap_or_default();
         let mut current = pod;
         let mut gone = false;
@@ -815,6 +872,9 @@ impl KubeBackend {
                 return Check::Failed(reason, message);
             }
             if r.state == SessionState::Ready {
+                if r.warm && !self.claim_settled(e, Utc::now()) {
+                    return Check::Settling(e.pod.clone());
+                }
                 return Check::Ready(Box::new((**r).clone()));
             }
             return Check::Pending(e.pod.clone());
@@ -829,6 +889,14 @@ impl KubeBackend {
             }),
             None => Check::Missing,
         }
+    }
+
+    /// Whether a claimed warm pod's claim has settled: the watch delivered the claimed pod (so
+    /// the label change went through the API server's watch fan-out that network plugins
+    /// consume too) and [`StartOptions::warm_claim_settle`] passed since the claim.
+    fn claim_settled(&self, e: &crate::cache::Entry, now: chrono::DateTime<Utc>) -> bool {
+        let settle = chrono::Duration::from_std(self.opts.warm_claim_settle).unwrap_or_default();
+        !e.local && now - e.record.created_at >= settle
     }
 
     fn needs_cdp_check(&self, r: &SessionRecord) -> bool {
@@ -954,6 +1022,7 @@ impl SessionBackend for KubeBackend {
         if let Some(hook) = &self.opts.pod_hook {
             hook(&mut pod);
         }
+        let want = pod.clone();
         if let Some(key) = &self.opts.seal_key {
             seal_pod(key, &mut pod, Utc::now());
         }
@@ -965,9 +1034,19 @@ impl SessionBackend for KubeBackend {
                 ),
             });
         }
+        // The slot first, then a warm pod or a new one: a claimed pod holds the team slot like a
+        // created one, and the slot is released when neither happens.
         let Some((slot_name, slot)) = self.claim_slot(spec, policy.max_sessions).await? else {
             return Ok(CreateOutcome::NoSlot);
         };
+        match self.claim_warm(spec, &want).await {
+            Ok(Some(record)) => {
+                tracing::debug!(session_id = %spec.id, slot = %slot_name, "warm pod claimed");
+                return Ok(CreateOutcome::Created(record));
+            }
+            Ok(None) => {}
+            Err(e) => return Err(e),
+        }
         let name = spec.id.pod_name();
         let created = self
             .call(
@@ -1024,6 +1103,7 @@ impl SessionBackend for KubeBackend {
     ) -> Result<SessionRecord, StartFailure> {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut cdp_pending = false;
+        let mut settling = false;
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
@@ -1046,13 +1126,14 @@ impl SessionBackend for KubeBackend {
                     return Err(self.fail_start(id, reason, message).await);
                 }
                 Check::Pending(_) => {}
+                Check::Settling(_) => settling = true,
             }
             tokio::select! {
                 _ = &mut notified => {}
-                _ = tokio::time::sleep(CDP_CHECK_PAUSE), if cdp_pending => {}
+                _ = tokio::time::sleep(CDP_CHECK_PAUSE), if cdp_pending || settling => {}
                 _ = tokio::time::sleep_until(deadline) => {
                     let latest = match self.check(id) {
-                        Check::Pending(p) => p,
+                        Check::Pending(p) | Check::Settling(p) => p,
                         Check::Ready(_) if cdp_pending => {
                             let message = format!(
                                 "the browser did not answer {CDP_VERSION_PATH} within {} seconds",
@@ -1113,7 +1194,7 @@ impl SessionBackend for KubeBackend {
                 "patch",
                 "pods",
                 self.pods.patch(
-                    &id.pod_name(),
+                    &self.pod_name_of(id),
                     &PatchParams::default(),
                     &Patch::Merge(&patch),
                 ),
@@ -1215,7 +1296,7 @@ impl SessionBackend for KubeBackend {
             last_api_contact,
             egress: self.egress_status(),
             prepull,
-            warm: Vec::new(),
+            warm: self.warm_view(),
         }
     }
 

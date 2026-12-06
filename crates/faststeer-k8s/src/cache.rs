@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::record::{pod_failure, to_chrono, try_record_from_pod};
 use crate::seal::{SealKey, verify_pod};
+use crate::warm::{accept_warm, is_unclaimed};
 
 /// One live session pod.
 #[derive(Clone, Debug)]
@@ -43,6 +44,9 @@ pub(crate) struct Cache {
     /// When set, only pods with a valid seal are sessions (K-04).
     pub seal: Option<SealKey>,
     pub live: BTreeMap<SessionId, Entry>,
+    /// Unclaimed warm pods of this installation by name (accepted by [`accept_warm`]).
+    pub warm: BTreeMap<String, Arc<Pod>>,
+    warm_init: Option<BTreeMap<String, Arc<Pod>>>,
     pub ended: VecDeque<Arc<SessionRecord>>,
     pub pods_synced: bool,
     pods_init: Option<BTreeMap<SessionId, Entry>>,
@@ -60,6 +64,8 @@ pub(crate) struct PodChange {
     pub events: Vec<SessionEvent>,
     /// Sessions whose pods are gone; their slots should be released if still held.
     pub gone: Vec<SessionId>,
+    /// The set of warm pods (or one of them) changed.
+    pub warm_changed: bool,
 }
 
 impl Cache {
@@ -83,6 +89,36 @@ impl Cache {
             .iter()
             .rev()
             .any(|r| &r.spec.id == id && r.pod_uid != uid)
+    }
+
+    /// The pod as an unclaimed warm pod of this installation, if it is one.
+    fn warm_from(&self, pod: &Pod) -> Option<Arc<Pod>> {
+        if !is_unclaimed(pod) {
+            return None;
+        }
+        match accept_warm(pod, &self.instance, self.seal.as_ref()) {
+            Ok(()) => Some(Arc::new(pod.clone())),
+            Err(e) => {
+                tracing::warn!(
+                    pod = pod.metadata.name.as_deref().unwrap_or_default(),
+                    error = %e,
+                    "ignoring a pod with warm pod labels that this installation did not create"
+                );
+                None
+            }
+        }
+    }
+
+    /// Removes a warm pod by name (any UID when `uid` is `None`). Whether it was there.
+    fn drop_warm(&mut self, name: &str, uid: Option<&str>) -> bool {
+        let hit = self
+            .warm
+            .get(name)
+            .is_some_and(|p| uid.is_none() || p.metadata.uid.as_deref() == uid);
+        if hit {
+            self.warm.remove(name);
+        }
+        hit
     }
 
     fn entry_from(&self, pod: Pod) -> Option<(SessionId, Entry)> {
@@ -132,15 +168,38 @@ impl Cache {
     pub fn apply_pod_event(&mut self, ev: Event<Pod>, now: DateTime<Utc>) -> PodChange {
         let mut ch = PodChange::default();
         match ev {
-            Event::Init => self.pods_init = Some(BTreeMap::new()),
+            Event::Init => {
+                self.pods_init = Some(BTreeMap::new());
+                self.warm_init = Some(BTreeMap::new());
+            }
             Event::InitApply(pod) => {
-                if let Some((id, e)) = self.entry_from(pod)
-                    && let Some(buf) = self.pods_init.as_mut()
-                {
-                    buf.insert(id, e);
+                if let Some(w) = self.warm_from(&pod) {
+                    if let (Some(buf), Some(name)) =
+                        (self.warm_init.as_mut(), pod.metadata.name.clone())
+                    {
+                        buf.insert(name, w);
+                    }
+                } else if let Some((id, e)) = self.entry_from(pod) {
+                    let previous = self.live.get(&id).map(|o| o.record.pod_uid.clone());
+                    if let Some(buf) = self.pods_init.as_mut() {
+                        match buf.get(&id) {
+                            Some(have) if prefer_first(have, &e, previous.as_deref()) => {
+                                warn_shadow(&id, &e);
+                            }
+                            Some(have) => {
+                                warn_shadow(&id, have);
+                                buf.insert(id, e);
+                            }
+                            None => {
+                                buf.insert(id, e);
+                            }
+                        }
+                    }
                 }
             }
             Event::InitDone => {
+                self.warm = self.warm_init.take().unwrap_or_default();
+                ch.warm_changed = true;
                 let mut next = self.pods_init.take().unwrap_or_default();
                 let old = std::mem::take(&mut self.live);
                 for (id, n) in &next {
@@ -164,10 +223,33 @@ impl Cache {
                 self.pods_synced = true;
             }
             Event::Apply(pod) => {
+                if let Some(w) = self.warm_from(&pod) {
+                    if let Some(name) = pod.metadata.name.clone() {
+                        self.warm.insert(name, w);
+                        ch.warm_changed = true;
+                    }
+                    self.pods_watch_ok = true;
+                    return ch;
+                }
+                if let Some(name) = pod.metadata.name.as_deref()
+                    && self.drop_warm(name, None)
+                {
+                    ch.warm_changed = true;
+                }
                 if let Some((id, e)) = self.entry_from(pod)
                     && !self.ended_uid(&e.record.pod_uid)
                     && !self.ended_id(&id, &e.record.pod_uid)
                 {
+                    // K-04: the first pod seen for an id stays the session; a later pod with
+                    // the same id (another UID) is someone else's.
+                    if let Some(have) = self.live.get(&id)
+                        && have.record.pod_uid != e.record.pod_uid
+                        && !have.record.pod_uid.is_empty()
+                    {
+                        warn_shadow(&id, &e);
+                        self.pods_watch_ok = true;
+                        return ch;
+                    }
                     let changed = self.live.get(&id).is_none_or(|o| o.record != e.record);
                     let rec = e.record.clone();
                     self.live.insert(id, e);
@@ -177,6 +259,11 @@ impl Cache {
                 }
             }
             Event::Delete(pod) => {
+                if let Some(name) = pod.metadata.name.as_deref()
+                    && self.drop_warm(name, pod.metadata.uid.as_deref())
+                {
+                    ch.warm_changed = true;
+                }
                 if let Some((id, mut e)) = self.entry_from(pod) {
                     let same = self
                         .live
@@ -233,6 +320,35 @@ impl Cache {
         let r = e.record.clone();
         self.live.insert(id, e);
         Some(r)
+    }
+
+    /// Inserts a warm pod this replica just claimed (removing it from the warm pods) unless the
+    /// watch already delivered the claim. Returns the record to announce, if any.
+    pub fn insert_claimed(&mut self, pod: Pod) -> Option<Arc<SessionRecord>> {
+        let name = pod.metadata.name.clone().unwrap_or_default();
+        let uid = pod.metadata.uid.clone();
+        let (id, mut e) = self.entry_from(pod)?;
+        self.drop_warm(&name, uid.as_deref());
+        if self.live.contains_key(&id) || self.ended_uid(&e.record.pod_uid) {
+            return None;
+        }
+        e.local = true;
+        let r = e.record.clone();
+        self.live.insert(id, e);
+        Some(r)
+    }
+
+    /// Inserts a warm pod this replica just created unless the watch already knows it.
+    pub fn insert_warm(&mut self, pod: Pod) {
+        let Some(name) = pod.metadata.name.clone() else {
+            return;
+        };
+        if self.warm.contains_key(&name) {
+            return;
+        }
+        if let Some(w) = self.warm_from(&pod) {
+            self.warm.insert(name, w);
+        }
     }
 
     /// Applies one slot Lease watch event.
@@ -292,6 +408,33 @@ impl Cache {
         }
         m
     }
+}
+
+/// Whether `have` stays the session of its id rather than `other` during a relist: the pod the
+/// cache already had, else the older pod (a shadow is created after the session it copies),
+/// else the first listed.
+fn prefer_first(have: &Entry, other: &Entry, previous_uid: Option<&str>) -> bool {
+    if let Some(p) = previous_uid {
+        if other.record.pod_uid == p {
+            return false;
+        }
+        if have.record.pod_uid == p {
+            return true;
+        }
+    }
+    let created = |e: &Entry| e.pod.metadata.creation_timestamp.as_ref().map(to_chrono);
+    match (created(have), created(other)) {
+        (Some(a), Some(b)) => a <= b,
+        _ => true,
+    }
+}
+
+fn warn_shadow(id: &SessionId, ignored: &Entry) {
+    tracing::warn!(
+        session_id = %id,
+        pod = %ignored.record.pod_name,
+        "ignoring a second pod with the id of a live session"
+    );
 }
 
 /// Hex characters of the instance hash in slot Lease names.
