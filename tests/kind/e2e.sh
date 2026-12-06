@@ -18,6 +18,7 @@ KYVERNO=${FASTSTEER_KYVERNO:-0}
 LIVE_VIEW=${FASTSTEER_LIVE_VIEW:-1}
 BROWSERS=${FASTSTEER_BROWSERS:-chromium firefox webkit}
 WARM_POOL=${FASTSTEER_WARM_POOL:-}
+SESSION_REQUESTS=${FASTSTEER_SESSION_REQUESTS:-cpu=100m,memory=256Mi}
 FIXTURE=faststeer-fastproof-fixture
 FIXTURE_PORT=${FASTSTEER_FIXTURE_LOCAL_PORT:-18090}
 KEEP_CLUSTER=${FASTSTEER_KEEP_CLUSTER:-0}
@@ -36,6 +37,8 @@ dump_state() {
   kubectl -n "$NAMESPACE" logs -l app.kubernetes.io/component=broker --tail=300 --prefix
   kubectl -n "$SESSIONS_NAMESPACE" get pods,leases,networkpolicies,daemonsets -o wide
   kubectl -n "$SESSIONS_NAMESPACE" get events --sort-by=.lastTimestamp
+  dump_session_pods "$SESSIONS_NAMESPACE"
+  dump_node_capacity
 }
 
 cleanup() {
@@ -227,8 +230,12 @@ fi
   printf 'config:\n  playwright:\n    liveView: %s\n    versions:\n' "$live_view"
   printf '      - minor: "%s"\n        image: %s\n        serverImage: %s\n' "$PLAYWRIGHT_MINOR" "$PLAYWRIGHT_IMAGE" "$SERVER_IMAGE"
   printf '        browsers: [chromium, firefox, webkit]\n        channels: [chromium, chromium-headless-shell]\n        runAsUser: 1001\n'
+  printf '  defaults:\n    resources:\n      requests:\n'
+  for entry in ${SESSION_REQUESTS//,/ }; do
+    printf '        %s: %s\n' "${entry%%=*}" "${entry##*=}"
+  done
   if [ -n "$WARM_POOL" ]; then
-    printf '  defaults:\n    warmPool:\n'
+    printf '    warmPool:\n'
     for entry in ${WARM_POOL//,/ }; do
       printf '      %s: %s\n' "${entry%%=*}" "${entry##*=}"
     done

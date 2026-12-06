@@ -161,6 +161,28 @@ crictl_pull() {
   done
 }
 
+dump_session_pods() {
+  local namespace=$1 pod
+  for pod in $(kubectl -n "$namespace" get pods -l faststeer.franshub.io/session=true -o jsonpath='{.items[*].metadata.name}' 2>/dev/null | tr ' ' '\n' | head -n 20); do
+    log "session pod $namespace/$pod"
+    kubectl -n "$namespace" get pod "$pod" -o jsonpath='{.metadata.labels}{"\n"}{.status}{"\n"}' 2>&1 | head -c 8000
+    printf '\n'
+    for c in browser playwright-server browsers-path; do
+      kubectl -n "$namespace" logs "$pod" -c "$c" --tail=80 2>/dev/null | sed "s/^/[$c] /"
+      kubectl -n "$namespace" logs "$pod" -c "$c" --previous --tail=80 2>/dev/null | sed "s/^/[$c previous] /"
+    done
+  done
+}
+
+dump_node_capacity() {
+  local node
+  for node in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+    log "node $node capacity and requests"
+    kubectl get node "$node" -o jsonpath='allocatable: {.status.allocatable}{"\n"}' 2>&1
+    kubectl describe node "$node" 2>&1 | sed -n '/^Non-terminated Pods:/,/^Events:/p' | head -n 80
+  done
+}
+
 summarize() {
   local file=$1 total ok bad skipped
   total=$(grep -Ec '^(ok|not ok) ' "$file" || true)

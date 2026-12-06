@@ -620,6 +620,7 @@ jobs:
           FASTSTEER_CNI: kindnet
           FASTSTEER_KYVERNO: "1"
           FASTSTEER_WARM_POOL: cdp-chromium=1,playwright-1.65=1
+          FASTSTEER_SESSION_REQUESTS: cpu=50m,memory=128Mi
           FASTSTEER_SUITES: playwright clients
           FASTSTEER_KIND_CLUSTER: faststeer-kyverno
           FASTSTEER_OUT_DIR: ${{ runner.temp }}/kyverno-out

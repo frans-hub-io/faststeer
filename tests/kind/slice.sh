@@ -51,6 +51,8 @@ dump_state() {
   kubectl -n "$NAMESPACE" describe pods
   kubectl -n "$NAMESPACE" logs deploy/"$RELEASE" --tail=200
   kubectl -n "$NAMESPACE" get events --sort-by=.lastTimestamp
+  dump_session_pods "$NAMESPACE"
+  dump_node_capacity
 }
 
 cleanup() {
