@@ -119,6 +119,34 @@ async fn real_live_view_frames_and_fs_n12() {
     assert_eq!(&jpeg[..2], &[0xff, 0xd8], "not a JPEG");
     eprintln!("live view frame: {} bytes", jpeg.len());
 
+    // S2-06 and S2-04: a second viewer (a lead, not the owner) shares the screencast, gets the
+    // newest frame at once although the page does not repaint, and sees no page title.
+    let mut lead = open_ok(addr, &id, LEAD_TOKEN).await;
+    let m = next_json(&mut lead).await;
+    assert_eq!(m["type"], "targets", "{m}");
+    assert!(
+        m["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["title"] == ""),
+        "{m}"
+    );
+    let frame = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match lead.next().await {
+                Some(Ok(Message::Binary(b))) => return b,
+                Some(Ok(_)) => {}
+                other => panic!("live view ended: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the joining viewer got no frame");
+    assert_eq!(&frame[..2], &[0xff, 0xd8]);
+    let sid = faststeer_core::ids::SessionId::parse(&id).unwrap();
+    assert_eq!(app.state.viewers.screencasts_of(&sid), 1);
+
     view.send(Message::text(
         json!({"id": 99, "method": "Runtime.evaluate", "params": {"expression": "document.title = 'fs-n12-pwned'"}}).to_string(),
     ))
@@ -133,7 +161,15 @@ async fn real_live_view_frames_and_fs_n12() {
         "the viewer's command reached the browser"
     );
     app.state.hooks.idle().await;
-    assert_eq!(app.audit_of("session.view.start").len(), 1);
-    assert_eq!(app.audit_of("session.view.end").len(), 1);
+    lead.close(None).await.unwrap();
+    eventually("both views end", || {
+        app.audit_of("session.view.end").len() == 2
+    })
+    .await;
+    assert_eq!(app.audit_of("session.view.start").len(), 2);
+    eventually("the screencast stops with its last viewer", || {
+        app.state.viewers.screencasts_of(&sid) == 0
+    })
+    .await;
     stop.cancel();
 }

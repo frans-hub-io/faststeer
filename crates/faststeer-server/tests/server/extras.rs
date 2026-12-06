@@ -100,9 +100,21 @@ async fn session_events_follow_read_access() {
             .map(|e| e["detail"]["url"].as_str().unwrap().to_string())
     };
     assert_eq!(nav(&v).unwrap(), "https://example.com/account/42");
+    let start = |v: &Value| {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["action"] == "session.start")
+            .map(|e| e["detail"].clone())
+            .unwrap()
+    };
+    let d = start(&v);
+    assert!(d.get("pod").is_some() && d.get("node").is_some(), "{d}");
     let (s, v) = get_json(&app, &path, LEAD_TOKEN).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(nav(&v).unwrap(), "https://example.com");
+    assert!(start(&v).get("pod").is_some(), "team members keep the pod");
     let (s, _, body) = app
         .send(
             req("GET", &path)
@@ -113,6 +125,13 @@ async fn session_events_follow_read_access() {
         .await;
     assert_eq!(s, StatusCode::OK);
     assert!(!body.contains(&token));
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let d = start(&v);
+    assert!(
+        d.get("pod").is_none() && d.get("node").is_none(),
+        "I-02: a session-token reader learns no pod or node: {d}"
+    );
+    assert_eq!(nav(&v).unwrap(), "https://example.com");
     let scoped = app.scoped_token("data-reader", "viewer", "data").await;
     let (s, _) = get_json(&app, &path, &scoped).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
@@ -424,6 +443,11 @@ async fn fastproof_signals_on_abnormal_ends() {
         assert_eq!(it["detail"]["sessionId"], crashed.as_str());
         assert_eq!(it["detail"]["reason"], "oom_killed");
         assert_eq!(it["detail"]["ref"], "pw-3");
+        assert_eq!(
+            it["detail"]["owner"], "ci",
+            "S2-08: the owner travels with the signal"
+        );
+        assert_eq!(it["detail"]["ownerKind"], "token");
         let mut keys: Vec<&String> = it.as_object().unwrap().keys().collect();
         keys.sort();
         assert_eq!(keys, ["at", "detail", "kind", "source", "traceId"]);

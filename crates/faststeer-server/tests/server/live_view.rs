@@ -422,6 +422,14 @@ async fn watch_permission_and_url_reduction() {
         .map(|t| t["url"].as_str().unwrap())
         .collect();
     assert_eq!(urls, ["https://example.com", "https://example.org"]);
+    assert!(
+        m["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["title"] == ""),
+        "S2-04: a watcher gets no page titles: {m}"
+    );
     drop(lead);
 
     for (who, headers, want) in [
@@ -628,4 +636,86 @@ async fn playwright_without_devtools_port_is_not_available() {
     );
     assert!(sv.seen.raw().is_empty(), "no browser connection was opened");
     assert!(sv.app.audit_of("session.view.start").is_empty());
+}
+
+/// Reads frames until one of `target` arrives (other messages skipped).
+async fn frame_of(ws: &mut Ws, target: &str) {
+    loop {
+        let m = next_json(ws).await;
+        if m["type"] == "frame" && m["target"] == target {
+            return;
+        }
+    }
+}
+
+fn connections(seen: &Seen) -> usize {
+    seen.methods()
+        .iter()
+        .filter(|m| *m == "Target.setDiscoverTargets")
+        .count()
+}
+
+fn screencasts_started(seen: &Seen) -> usize {
+    seen.methods()
+        .iter()
+        .filter(|m| *m == "Page.startScreencast")
+        .count()
+}
+
+/// S2-06: viewers of the same page of a session on one replica share one screencast of the
+/// browser; a viewer that selects another page gets that page's own screencast, shared again by
+/// the next viewer of that page, and a screencast stops with its last viewer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s2_06_viewers_of_a_page_share_one_screencast() {
+    let sv = serve_with(&config_yaml()).await;
+    let (id, _, _) = create_cdp(&sv.app, CI_TOKEN, json!({"team": "web"})).await;
+    let sid = SessionId::parse(&id).unwrap();
+    let mut a = open_ok(sv.addr, &id, CI_TOKEN).await;
+    frame_of(&mut a, PAGE_A).await;
+    let mut b = open_ok(sv.addr, &id, LEAD_TOKEN).await;
+    let mut c = open_ok(sv.addr, &id, CI_TOKEN).await;
+    frame_of(&mut b, PAGE_A).await;
+    frame_of(&mut c, PAGE_A).await;
+    frame_of(&mut a, PAGE_A).await;
+    assert_eq!(
+        connections(&sv.seen),
+        1,
+        "three viewers, one browser connection"
+    );
+    assert_eq!(screencasts_started(&sv.seen), 1);
+    assert_eq!(sv.app.state.viewers.screencasts_of(&sid), 1);
+
+    let select_b = Message::text(json!({"type": "select", "target": PAGE_B}).to_string());
+    a.send(select_b.clone()).await.unwrap();
+    frame_of(&mut a, PAGE_B).await;
+    assert_eq!(connections(&sv.seen), 2, "page B gets its own screencast");
+    b.send(select_b).await.unwrap();
+    frame_of(&mut b, PAGE_B).await;
+    frame_of(&mut c, PAGE_A).await;
+    assert_eq!(
+        connections(&sv.seen),
+        2,
+        "the second viewer of page B shares it"
+    );
+    assert_eq!(sv.app.state.viewers.screencasts_of(&sid), 2);
+
+    drop(c);
+    eventually("page A's screencast stops with its last viewer", || {
+        sv.app.state.viewers.screencasts_of(&sid) == 1
+    })
+    .await;
+    frame_of(&mut a, PAGE_B).await;
+    drop(a);
+    drop(b);
+    eventually("every screencast stopped", || {
+        sv.app.state.viewers.screencasts_of(&sid) == 0
+    })
+    .await;
+    eventually("three view ends", || {
+        sv.app.audit_of("session.view.end").len() == 3
+    })
+    .await;
+    for m in sv.seen.methods() {
+        assert!(method_allowed(&m), "{m}");
+    }
 }

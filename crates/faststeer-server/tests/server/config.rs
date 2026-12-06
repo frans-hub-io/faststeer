@@ -384,6 +384,75 @@ fn serve_without_downward_api_env_exits_1() {
     );
 }
 
+/// S2-01: `serve` holds the targets that could log session tokens at warn whatever `RUST_LOG`
+/// says: it says what it ignores, restarts itself with the pinned filter (same arguments) and goes
+/// on with the start.
+#[test]
+fn serve_pins_the_log_filter_and_restarts_once() {
+    let f = Files::valid();
+    let mut env = f.env();
+    env.insert(
+        "RUST_LOG".into(),
+        "trace,rmcp::service=trace,[http_request]=trace".into(),
+    );
+    let out = faststeer(&["serve"], &env);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(lines.len(), 2, "{err}");
+    assert!(
+        lines[0]
+            .starts_with("faststeer: RUST_LOG: ignoring rmcp::service=trace,[http_request]=trace"),
+        "{err}"
+    );
+    assert!(
+        lines[1].starts_with("faststeer: POD_NAME: required by serve"),
+        "the restarted process went on: {err}"
+    );
+    env.insert(
+        "RUST_LOG".into(),
+        faststeer_server::cli::pinned_log_filter("debug").0,
+    );
+    let out = faststeer(&["serve"], &env);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.starts_with("faststeer: POD_NAME"),
+        "no restart needed: {err}"
+    );
+}
+
+/// S2-08: the FastProof token never crosses the network in clear by accident: `serve` refuses a
+/// plain-http `fastproof.url` outside loopback unless `fastproof.allowInsecure` is set.
+#[test]
+fn serve_refuses_plain_http_fastproof_outside_loopback() {
+    let insecure = with_config(&format!(
+        "{}fastproof: {{url: \"http://fastproof.example.com\"}}\n",
+        config_yaml()
+    ));
+    let out = faststeer(&["serve"], &insecure.env());
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("fastproof.url") && err.contains("must use https"),
+        "{err}"
+    );
+    assert!(!err.contains("POD_NAME"), "refused before the start: {err}");
+    assert!(insecure.check().unwrap_err().contains("fastproof.url"));
+    for ok in [
+        "fastproof: {url: \"https://fastproof.example.com\"}",
+        "fastproof: {url: \"http://127.0.0.1:8080\"}",
+        "fastproof: {url: \"http://fastproof.example.com\", allowInsecure: true}",
+    ] {
+        let f = with_config(&format!("{}{ok}\n", config_yaml()));
+        let out = faststeer(&["serve"], &f.env());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.starts_with("faststeer: POD_NAME: required by serve"),
+            "{ok}: {err}"
+        );
+    }
+}
+
 #[test]
 fn openapi_command_prints_the_document() {
     let out = faststeer(&["openapi"], &HashMap::new());

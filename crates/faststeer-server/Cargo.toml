@@ -56,4 +56,4 @@ rmcp = { workspace = true, features = ["client", "transport-streamable-http-clie
 tokio = { workspace = true, features = ["io-util", "process", "test-util"] }
 tokio-tungstenite.workspace = true
 tower = { version = "0.5.3", features = ["util"] }
-tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "registry", "std"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt", "registry", "std"] }

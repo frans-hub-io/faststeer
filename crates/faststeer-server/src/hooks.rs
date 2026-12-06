@@ -539,7 +539,11 @@ impl ProxyHooks for ServerHooks {
         }
         metrics::gauge!(m::PROXY_CONNECTIONS_ACTIVE, "kind" => c.kind.metric_label())
             .increment(1.0);
-        if let Some(meta) = self.lock().get_mut(&c.session) {
+        // Only a control connection hands the session's end to `on_close`: a live view opened
+        // while an implicit session's handshake is in flight must not keep it alive (S2-05).
+        if c.kind.is_control()
+            && let Some(meta) = self.lock().get_mut(&c.session)
+        {
             meta.opened = true;
         }
         let actor = self.actor_of(c);

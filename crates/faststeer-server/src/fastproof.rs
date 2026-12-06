@@ -94,7 +94,10 @@ pub struct Signal {
 }
 
 /// The signal of a session end, if it sends one: an abnormal reason, a `traceparent`, and a
-/// FastProof project for the team. `detail` holds no URL, token, owner or label.
+/// FastProof project for the team. `detail` holds no URL, token or label. The trace id comes
+/// from the client that created the session, so the signal is that client's assertion: `owner`
+/// and `ownerKind` name the session's owner (principal name and kind), for FastProof to compare
+/// with the principal of the launch the trace id belongs to.
 pub fn signal_for(rec: &SessionRecord, project: Option<&str>) -> Option<Signal> {
     let reason = rec.end_reason?;
     let kind = grid_kind(reason)?;
@@ -109,6 +112,14 @@ pub fn signal_for(rec: &SessionRecord, project: Option<&str>) -> Option<Signal> 
     detail.insert("browser".into(), json!(rec.spec.browser.as_str()));
     detail.insert("version".into(), json!(rec.spec.image.version));
     detail.insert("reason".into(), json!(reason.as_str()));
+    detail.insert(
+        "owner".into(),
+        json!(faststeer_core::model::truncate_utf8(
+            &rec.spec.owner.name,
+            256
+        )),
+    );
+    detail.insert("ownerKind".into(), json!(rec.spec.owner.kind.as_str()));
     if let Some(n) = &rec.node {
         detail.insert(
             "node".into(),

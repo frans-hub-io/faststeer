@@ -6,12 +6,20 @@
 //! routing (421). The rest is answered after the upgrade, because a browser cannot read the
 //! status of a refused handshake: the §3.2 "watch" decision (owner or `sessions:watch` in the
 //! team; session tokens: close 4403; sessions the caller may not see: 4404) and the viewer caps
-//! of this replica (`liveView.maxViewersPerSession`, `liveView.maxViewersPerUser`: 4429, reason
-//! `viewer_limit`).
+//! (`liveView.maxViewersPerSession`, `liveView.maxViewersPerUser`: 4429, reason `viewer_limit`).
+//! The caps are counted by each replica on its own: with R replicas a session can have R times
+//! as many viewers.
 //!
-//! After the upgrade the broker opens its own read-only CDP connection
-//! ([`faststeer_proxy::screencast`]) and relays, as text frames:
-//! `{"type": "targets", "items": [{"id", "url", "title", "type"}]}`,
+//! After the upgrade the viewer joins a screencast of the session's browser: the broker's own
+//! read-only CDP connection ([`faststeer_proxy::screencast`]). Viewers of the same page of a
+//! session on this replica share one screencast ([`Screencasts`]): it starts with the first
+//! viewer, a joining viewer gets its newest frame at once, each viewer gets the newest frames (at
+//! most 2 waiting, older ones dropped, so a slow viewer never slows the others), and it stops
+//! when the last viewer leaves. A viewer starts on
+//! the page the connection picks (the first one) and moves to the screencast of the page it
+//! selects; when that page closes it moves back. The broker relays, as text frames:
+//! `{"type": "targets", "items": [{"id", "url", "title", "type"}]}` (for viewers other than
+//! the owner `url` is the origin and `title` is empty),
 //! `{"type": "frame", "target", "width", "height", "at"}` followed by one binary frame with the
 //! JPEG, `{"type": "ended", "reason"}` when the session ends, and
 //! `{"type": "error", "code", "message"}` before closing when the live view cannot run (4409
@@ -20,9 +28,10 @@
 //! `{"type": "select", "target": "<id>"}` of at most 1 KiB; anything else closes the socket with
 //! 1008 (1009 when oversized) and nothing of it reaches the browser.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -44,6 +53,8 @@ pub use faststeer_proxy::screencast::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::{Notify, watch};
+use tokio_util::sync::CancellationToken;
 
 use crate::audit::Actor;
 use crate::events::origin_only;
@@ -107,10 +118,11 @@ struct Counts {
 }
 
 /// Open live views on this replica, per session and per user (`liveView.maxViewersPerSession`,
-/// `liveView.maxViewersPerUser`).
+/// `liveView.maxViewersPerUser`), and the screencasts they share.
 #[derive(Default)]
 pub struct Viewers {
     counts: Arc<Mutex<Counts>>,
+    screencasts: Arc<Screencasts>,
 }
 
 /// One admitted viewer; dropping it frees the place.
@@ -183,6 +195,271 @@ impl Viewers {
         let c = self.counts.lock().unwrap_or_else(|e| e.into_inner());
         c.per_session.get(session).copied().unwrap_or(0)
     }
+
+    /// Screencasts of a session running on this replica (one per page that viewers watch).
+    pub fn screencasts_of(&self, session: &SessionId) -> usize {
+        lock(&self.screencasts.map)
+            .keys()
+            .filter(|(s, _)| s == session)
+            .count()
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A shared screencast: the session and the page its viewers chose (`None`: the page the browser
+/// connection picks).
+type StreamKey = (SessionId, Option<TargetId>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StreamState {
+    Starting,
+    Running,
+    Failed(String),
+    Ended,
+}
+
+/// The newest frames for one viewer: at most [`limits::LIVE_VIEW_BUFFER`], older ones dropped.
+#[derive(Default)]
+struct FrameSlot {
+    frames: Mutex<VecDeque<Frame>>,
+    ready: Notify,
+}
+
+impl FrameSlot {
+    fn push(&self, f: Frame) {
+        {
+            let mut q = lock(&self.frames);
+            while q.len() >= limits::LIVE_VIEW_BUFFER.default as usize {
+                q.pop_front();
+            }
+            q.push_back(f);
+        }
+        self.ready.notify_one();
+    }
+
+    async fn next(&self) -> Frame {
+        loop {
+            if let Some(f) = lock(&self.frames).pop_front() {
+                return f;
+            }
+            self.ready.notified().await;
+        }
+    }
+}
+
+/// One screencast and its viewers.
+struct Shared {
+    state: watch::Sender<StreamState>,
+    targets: watch::Sender<Vec<TargetInfo>>,
+    /// The chosen page was in the target list once (always true without a chosen page).
+    seen: AtomicBool,
+    viewers: Mutex<Vec<(u64, Arc<FrameSlot>)>>,
+    /// The newest frame, for viewers that join (a page that does not repaint sends no frame).
+    last: Mutex<Option<Frame>>,
+    stop: CancellationToken,
+}
+
+/// The screencasts of this replica, one per (session, page), shared by the viewers of that page.
+#[derive(Default)]
+pub struct Screencasts {
+    map: Mutex<HashMap<StreamKey, Arc<Shared>>>,
+    next: AtomicU64,
+}
+
+/// One viewer's place in a shared screencast; dropping it leaves (the last viewer stops it).
+struct Subscription {
+    streams: Arc<Screencasts>,
+    key: StreamKey,
+    shared: Arc<Shared>,
+    id: u64,
+    slot: Arc<FrameSlot>,
+    state: watch::Receiver<StreamState>,
+    targets: watch::Receiver<Vec<TargetInfo>>,
+}
+
+impl Subscription {
+    /// Waits until the screencast runs; the reason when it could not start or already ended.
+    async fn ready(&mut self) -> Result<(), String> {
+        let st = self
+            .state
+            .wait_for(|s| *s != StreamState::Starting)
+            .await
+            .map(|s| s.clone())
+            .unwrap_or(StreamState::Ended);
+        match st {
+            StreamState::Running => Ok(()),
+            StreamState::Failed(e) => Err(e),
+            StreamState::Starting | StreamState::Ended => {
+                Err("the browser connection closed".into())
+            }
+        }
+    }
+
+    fn seen(&self) -> bool {
+        self.shared.seen.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        let mut map = lock(&self.streams.map);
+        let mut viewers = lock(&self.shared.viewers);
+        viewers.retain(|(i, _)| *i != self.id);
+        if viewers.is_empty() {
+            self.shared.stop.cancel();
+            if map
+                .get(&self.key)
+                .is_some_and(|s| Arc::ptr_eq(s, &self.shared))
+            {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
+impl Screencasts {
+    /// Joins the screencast of `key`, starting it when none runs.
+    fn subscribe(
+        self: &Arc<Self>,
+        key: StreamKey,
+        connector: Arc<dyn LiveViewConnector>,
+        addr: SocketAddr,
+        opts: LiveViewOptions,
+    ) -> Subscription {
+        let slot = Arc::new(FrameSlot::default());
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let mut map = lock(&self.map);
+        let shared = match map.get(&key) {
+            Some(sh)
+                if matches!(
+                    *sh.state.borrow(),
+                    StreamState::Starting | StreamState::Running
+                ) =>
+            {
+                sh.clone()
+            }
+            _ => {
+                let sh = Arc::new(Shared {
+                    state: watch::Sender::new(StreamState::Starting),
+                    targets: watch::Sender::new(Vec::new()),
+                    seen: AtomicBool::new(key.1.is_none()),
+                    viewers: Mutex::new(Vec::new()),
+                    last: Mutex::new(None),
+                    stop: CancellationToken::new(),
+                });
+                map.insert(key.clone(), sh.clone());
+                tokio::spawn(pump(
+                    self.clone(),
+                    key.clone(),
+                    sh.clone(),
+                    connector,
+                    addr,
+                    opts,
+                ));
+                sh
+            }
+        };
+        {
+            let mut viewers = lock(&shared.viewers);
+            if let Some(f) = lock(&shared.last).clone() {
+                slot.push(f);
+            }
+            viewers.push((id, slot.clone()));
+        }
+        drop(map);
+        Subscription {
+            streams: self.clone(),
+            key,
+            state: shared.state.subscribe(),
+            targets: shared.targets.subscribe(),
+            shared,
+            id,
+            slot,
+        }
+    }
+
+    fn forget(&self, key: &StreamKey, sh: &Arc<Shared>) {
+        let mut map = lock(&self.map);
+        if map.get(key).is_some_and(|s| Arc::ptr_eq(s, sh)) {
+            map.remove(key);
+        }
+    }
+}
+
+/// Runs one shared screencast: connects, selects the chosen page once the browser lists it,
+/// republishes the target list and hands every frame of that page to each viewer's slot.
+async fn pump(
+    streams: Arc<Screencasts>,
+    key: StreamKey,
+    sh: Arc<Shared>,
+    connector: Arc<dyn LiveViewConnector>,
+    addr: SocketAddr,
+    opts: LiveViewOptions,
+) {
+    let started = tokio::select! {
+        r = connector.start(addr, opts) => r,
+        _ = sh.stop.cancelled() => Err("stopped".into()),
+    };
+    let (mut sc, ctl) = match started {
+        Ok(x) => x,
+        Err(e) => {
+            sh.state.send_replace(StreamState::Failed(e));
+            streams.forget(&key, &sh);
+            return;
+        }
+    };
+    let chosen = key.1.clone();
+    let mut selected = chosen.is_none();
+    let mut targets_open = true;
+    let mut list = sc.targets.borrow_and_update().clone();
+    loop {
+        if !selected
+            && let Some(t) = &chosen
+            && list.iter().any(|x| x.id == *t)
+        {
+            ctl.select(t.clone()).await;
+            selected = true;
+            sh.seen.store(true, Ordering::Release);
+        }
+        sh.targets.send_replace(list.clone());
+        if *sh.state.borrow() == StreamState::Starting {
+            sh.state.send_replace(StreamState::Running);
+        }
+        let more = loop {
+            tokio::select! {
+                biased;
+                _ = sh.stop.cancelled() => break false,
+                changed = sc.targets.changed(), if targets_open => match changed {
+                    Ok(()) => {
+                        list = sc.targets.borrow_and_update().clone();
+                        break true;
+                    }
+                    Err(_) => targets_open = false,
+                },
+                f = sc.frames.recv() => match f {
+                    Some(f) => {
+                        if chosen.as_ref().is_none_or(|t| *t == f.target) {
+                            let viewers = lock(&sh.viewers);
+                            *lock(&sh.last) = Some(f.clone());
+                            for (_, slot) in viewers.iter() {
+                                slot.push(f.clone());
+                            }
+                        }
+                    }
+                    None => break false,
+                },
+            }
+        };
+        if !more {
+            break;
+        }
+    }
+    ctl.stop().await;
+    sh.state.send_replace(StreamState::Ended);
+    streams.forget(&key, &sh);
 }
 
 /// What a viewer may send.
@@ -240,7 +517,8 @@ pub fn parse_client_message(text: &str) -> Result<TargetId, Violation> {
     TargetId::parse(&s.target).map_err(|_| Violation::Policy)
 }
 
-/// The `targets` message; non-owners see URLs reduced to their origin.
+/// The `targets` message; non-owners see URLs reduced to their origin and empty titles (a
+/// title often carries what the path carries: subjects, record and user names).
 pub fn targets_message(items: &[TargetInfo], owner: bool) -> Value {
     let items: Vec<Value> = items
         .iter()
@@ -248,7 +526,7 @@ pub fn targets_message(items: &[TargetInfo], owner: bool) -> Value {
             json!({
                 "id": t.id.as_str(),
                 "url": if owner { t.url.clone() } else { origin_only(&t.url) },
-                "title": t.title,
+                "title": if owner { t.title.as_str() } else { "" },
                 "type": t.kind,
             })
         })
@@ -533,14 +811,44 @@ impl Rate {
     }
 }
 
+/// Sends the `ended` message and closes with 1000.
+async fn send_ended(s: &AppState, ws: &mut WebSocket, id: &SessionId, sent: &mut u64) {
+    let m = json!({"type": "ended", "reason": end_reason(s, id)});
+    send(ws, Message::Text(m.to_string().into()), sent).await;
+    close(ws, 1000, "session ended").await;
+}
+
+/// The viewer's side of a screencast that stopped: `ended` when the session is over, an error
+/// (1011) otherwise.
+async fn on_stream_gone(
+    s: &AppState,
+    ws: &mut WebSocket,
+    rec: &SessionRecord,
+    ended: &CancellationToken,
+    sent: &mut u64,
+) -> CloseCause {
+    let gone = s
+        .backend
+        .get(&rec.spec.id)
+        .is_none_or(|r| r.state.is_terminal() || r.state == SessionState::Ending);
+    if gone || ended.is_cancelled() {
+        send_ended(s, ws, &rec.spec.id, sent).await;
+        return CloseCause::SessionEnded;
+    }
+    let r = ErrorReply::new(
+        ErrorCode::UpstreamUnavailable,
+        "The browser closed the live view connection.",
+    );
+    fail(ws, &r, 1011, sent).await;
+    CloseCause::UpstreamClosed
+}
+
 async fn run(s: AppState, mut ws: WebSocket, rec: Arc<SessionRecord>, conn: ConnInfo, owner: bool) {
     let mut sent = 0u64;
     let addr = match devtools_addr(&s, &rec) {
         Ok(a) => a,
         Err(r) if r.code == ErrorCode::SessionEnded => {
-            let m = json!({"type": "ended", "reason": end_reason(&s, &rec.spec.id)});
-            send(&mut ws, Message::Text(m.to_string().into()), &mut sent).await;
-            close(&mut ws, 1000, "session ended").await;
+            send_ended(&s, &mut ws, &rec.spec.id, &mut sent).await;
             return;
         }
         Err(r) => {
@@ -550,35 +858,39 @@ async fn run(s: AppState, mut ws: WebSocket, rec: Arc<SessionRecord>, conn: Conn
     };
     let ended = s.hooks.watch_session(&rec.spec.id);
     let opts = LiveViewOptions::from(&s.cfg.live_view);
+    let streams = s.viewers.screencasts.clone();
+    let join = |page: Option<TargetId>| {
+        streams.subscribe((rec.spec.id.clone(), page), s.live_view.clone(), addr, opts)
+    };
+    let mut sub = join(None);
     let started = tokio::select! {
-        r = s.live_view.start(addr, opts) => r,
+        r = sub.ready() => r,
         _ = ended.cancelled() => Err("the session ended".into()),
     };
-    let (mut sc, ctl) = match started {
-        Ok(x) => x,
-        Err(e) => {
-            tracing::info!(session_id = %rec.spec.id, error = %e, "live view: the browser connection failed");
-            if ended.is_cancelled() {
-                let m = json!({"type": "ended", "reason": end_reason(&s, &rec.spec.id)});
-                send(&mut ws, Message::Text(m.to_string().into()), &mut sent).await;
-                close(&mut ws, 1000, "session ended").await;
-            } else {
-                let r = ErrorReply::new(
-                    ErrorCode::UpstreamUnavailable,
-                    "The live view could not connect to the browser.",
-                );
-                fail(&mut ws, &r, 1011, &mut sent).await;
-            }
-            return;
+    if let Err(e) = started {
+        tracing::info!(session_id = %rec.spec.id, error = %e, "live view: the browser connection failed");
+        drop(sub);
+        if ended.is_cancelled() {
+            send_ended(&s, &mut ws, &rec.spec.id, &mut sent).await;
+        } else {
+            let r = ErrorReply::new(
+                ErrorCode::UpstreamUnavailable,
+                "The live view could not connect to the browser.",
+            );
+            fail(&mut ws, &r, 1011, &mut sent).await;
         }
-    };
+        return;
+    }
     s.hooks.on_open(&conn);
     let opened = Instant::now();
     let mut rate = Rate {
         tokens: MESSAGES_BURST,
         at: Instant::now(),
     };
-    let initial = targets_message(&sc.targets.borrow_and_update(), owner);
+    // The page this viewer chose (`None`: the one the connection picks).
+    let mut page: Option<TargetId> = None;
+    let initial = targets_message(&sub.targets.borrow_and_update(), owner);
+    let mut last_targets = initial.clone();
     let mut cause = CloseCause::ClientClosed;
     if send(
         &mut ws,
@@ -591,9 +903,7 @@ async fn run(s: AppState, mut ws: WebSocket, rec: Arc<SessionRecord>, conn: Conn
             tokio::select! {
                 biased;
                 _ = ended.cancelled() => {
-                    let m = json!({"type": "ended", "reason": end_reason(&s, &rec.spec.id)});
-                    send(&mut ws, Message::Text(m.to_string().into()), &mut sent).await;
-                    close(&mut ws, 1000, "session ended").await;
+                    send_ended(&s, &mut ws, &rec.spec.id, &mut sent).await;
                     break CloseCause::SessionEnded;
                 }
                 _ = s.drain.cancelled() => {
@@ -602,7 +912,14 @@ async fn run(s: AppState, mut ws: WebSocket, rec: Arc<SessionRecord>, conn: Conn
                 }
                 m = ws.recv() => match m {
                     Some(Ok(Message::Text(t))) => match parse_client_message(t.as_str()) {
-                        Ok(target) if rate.take() => ctl.select(target).await,
+                        Ok(target) if rate.take() => {
+                            let known = sub.targets.borrow().iter().any(|x| x.id == target);
+                            if known && page.as_ref() != Some(&target) {
+                                page = Some(target.clone());
+                                sub = join(Some(target));
+                                sub.targets.mark_changed();
+                            }
+                        }
                         Ok(_) => {
                             close(&mut ws, Violation::Policy.code(), "FastSteer: too many live view messages").await;
                             break CloseCause::PolicyViolation;
@@ -624,41 +941,47 @@ async fn run(s: AppState, mut ws: WebSocket, rec: Arc<SessionRecord>, conn: Conn
                         break CloseCause::MessageTooLarge;
                     }
                 },
-                changed = sc.targets.changed() => {
-                    if changed.is_err() {
-                        continue;
-                    }
-                    let m = targets_message(&sc.targets.borrow_and_update(), owner);
-                    if !send(&mut ws, Message::Text(m.to_string().into()), &mut sent).await {
-                        break CloseCause::ClientClosed;
+                changed = sub.state.changed() => {
+                    let st = sub.state.borrow_and_update().clone();
+                    if changed.is_err() || matches!(st, StreamState::Failed(_) | StreamState::Ended) {
+                        break on_stream_gone(&s, &mut ws, &rec, &ended, &mut sent).await;
                     }
                 }
-                f = sc.frames.recv() => match f {
-                    Some(f) => {
-                        let head = frame_message(&f);
-                        if !send(&mut ws, Message::Text(head.to_string().into()), &mut sent).await
-                            || !send(&mut ws, Message::Binary(f.jpeg), &mut sent).await
-                        {
+                _ = sub.targets.changed() => {
+                    let list = sub.targets.borrow_and_update().clone();
+                    if !sub.seen() {
+                        // A page's own screencast lists targets once the page is attached.
+                        continue;
+                    }
+                    if let Some(p) = &page
+                        && !list.iter().any(|x| x.id == *p)
+                    {
+                        // The chosen page closed: back to the page the connection picks.
+                        page = None;
+                        sub = join(None);
+                        sub.targets.mark_changed();
+                        continue;
+                    }
+                    let m = targets_message(&list, owner);
+                    if m != last_targets {
+                        last_targets = m.clone();
+                        if !send(&mut ws, Message::Text(m.to_string().into()), &mut sent).await {
                             break CloseCause::ClientClosed;
                         }
                     }
-                    None => {
-                        let gone = s.backend.get(&rec.spec.id).is_none_or(|r| r.state.is_terminal() || r.state == SessionState::Ending);
-                        if gone || ended.is_cancelled() {
-                            let m = json!({"type": "ended", "reason": end_reason(&s, &rec.spec.id)});
-                            send(&mut ws, Message::Text(m.to_string().into()), &mut sent).await;
-                            close(&mut ws, 1000, "session ended").await;
-                            break CloseCause::SessionEnded;
-                        }
-                        let r = ErrorReply::new(ErrorCode::UpstreamUnavailable, "The browser closed the live view connection.");
-                        fail(&mut ws, &r, 1011, &mut sent).await;
-                        break CloseCause::UpstreamClosed;
+                }
+                f = sub.slot.next() => {
+                    let head = frame_message(&f);
+                    if !send(&mut ws, Message::Text(head.to_string().into()), &mut sent).await
+                        || !send(&mut ws, Message::Binary(f.jpeg), &mut sent).await
+                    {
+                        break CloseCause::ClientClosed;
                     }
-                },
+                }
             }
         };
     }
-    ctl.stop().await;
+    drop(sub);
     let stats = ConnStats {
         bytes_to_browser: 0,
         bytes_to_client: sent,
@@ -710,11 +1033,36 @@ mod tests {
         let v = targets_message(std::slice::from_ref(&t), false);
         assert_eq!(v["type"], "targets");
         assert_eq!(v["items"][0]["url"], "https://example.com");
+        assert_eq!(v["items"][0]["title"], "");
         assert_eq!(v["items"][0]["type"], "page");
         let v = targets_message(&[t], true);
+        assert_eq!(v["items"][0]["title"], "Account");
         assert_eq!(
             v["items"][0]["url"],
             "https://example.com/account/42?token=x"
+        );
+    }
+
+    /// Each viewer of a shared screencast keeps only the newest frames, so a slow viewer neither
+    /// grows memory nor holds back the others.
+    #[tokio::test]
+    async fn a_viewer_slot_keeps_the_newest_frames() {
+        let slot = FrameSlot::default();
+        for n in 0..5u32 {
+            slot.push(Frame {
+                target: TargetId::parse(T).unwrap(),
+                width: n,
+                height: 1,
+                at: std::time::SystemTime::now(),
+                jpeg: bytes::Bytes::from_static(b"x"),
+            });
+        }
+        assert_eq!(slot.next().await.width, 3);
+        assert_eq!(slot.next().await.width, 4);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), slot.next())
+                .await
+                .is_err()
         );
     }
 
