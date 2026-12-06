@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import http from 'node:http';
 import { pathToFileURL } from 'node:url';
 
@@ -152,7 +152,7 @@ export function createFixture({ token }) {
   return server;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   const tokenFile = process.env.FIXTURE_TOKEN_FILE;
   const token = tokenFile ? readFileSync(tokenFile, 'utf8').trim() : process.env.FIXTURE_TOKEN;
   const port = Number(process.env.PORT ?? '8080');
