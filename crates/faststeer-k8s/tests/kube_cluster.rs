@@ -193,18 +193,85 @@ async fn wait_for_end(
     events: &mut tokio::sync::broadcast::Receiver<SessionEvent>,
     id: &SessionId,
 ) -> Arc<faststeer_core::SessionRecord> {
-    tokio::time::timeout(Duration::from_secs(90), async {
-        loop {
+    match wait_for_ends(events, std::slice::from_ref(id)).await {
+        Ok(mut ended) => ended.remove(id).expect("ended"),
+        Err(_) => panic!("session {id}: its pod did not disappear within 90 seconds"),
+    }
+}
+
+/// Waits for the `Ended` events of all `ids`, in any order (the pods of sessions ended together
+/// go away in any order, and an event read while waiting for another session must count).
+/// `Err` with the ids still missing after 90 seconds.
+async fn wait_for_ends(
+    events: &mut tokio::sync::broadcast::Receiver<SessionEvent>,
+    ids: &[SessionId],
+) -> Result<std::collections::BTreeMap<SessionId, Arc<faststeer_core::SessionRecord>>, Vec<SessionId>>
+{
+    let mut ended = std::collections::BTreeMap::new();
+    let _ = tokio::time::timeout(Duration::from_secs(90), async {
+        while ended.len() < ids.len() {
             match events.recv().await {
-                Ok(SessionEvent::Ended(r)) if &r.spec.id == id => return r,
+                Ok(SessionEvent::Ended(r)) if ids.contains(&r.spec.id) => {
+                    ended.insert(r.spec.id.clone(), r);
+                }
                 Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    eprintln!("the event stream skipped {n} events");
+                }
                 Err(e) => panic!("event stream closed: {e}"),
             }
         }
     })
-    .await
-    .expect("the session pod did not disappear within 90 seconds")
+    .await;
+    let missing: Vec<SessionId> = ids
+        .iter()
+        .filter(|id| !ended.contains_key(*id))
+        .cloned()
+        .collect();
+    if missing.is_empty() {
+        Ok(ended)
+    } else {
+        Err(missing)
+    }
+}
+
+/// What the replicas and the cluster say about sessions whose end was not announced.
+async fn end_diagnostics(replicas: &[&KubeBackend], pods: &Api<Pod>, ids: &[SessionId]) -> String {
+    let mut out = String::new();
+    for id in ids {
+        out.push_str(&format!("session {id}:\n"));
+        for r in replicas {
+            let rec = r.get(id);
+            out.push_str(&format!(
+                "  replica {}: {:?}\n",
+                r.replica().pod_name,
+                rec.as_ref().map(|r| (
+                    r.state,
+                    r.pod_name.clone(),
+                    r.pod_uid.clone(),
+                    r.end_reason
+                ))
+            ));
+        }
+        let lp = ListParams::default().labels(&format!("faststeer.franshub.io/session-id={id}"));
+        match pods.list(&lp).await {
+            Ok(l) if l.items.is_empty() => out.push_str("  pods: none\n"),
+            Ok(l) => {
+                for p in l.items {
+                    out.push_str(&format!(
+                        "  pod {} uid={:?} deleting={} phase={:?} annotations={:?}\n",
+                        p.metadata.name.as_deref().unwrap_or_default(),
+                        p.metadata.uid,
+                        p.metadata.deletion_timestamp.is_some(),
+                        p.status.as_ref().and_then(|s| s.phase.clone()),
+                        annotations(&p).keys().collect::<Vec<_>>()
+                    ));
+                }
+            }
+            Err(e) => out.push_str(&format!("  pods: {e}\n")),
+        }
+    }
+    out
 }
 
 async fn scenario(client: Client, ns: String, instance: String) {
@@ -830,9 +897,19 @@ async fn warm_pool(client: Client, ns: String, instance: String) {
         .end(&cold.id, EndReason::ClientClosed, None)
         .await
         .expect("end cold");
-    for id in [&claimed.id, &cold.id] {
-        let ended = wait_for_end(&mut events, id).await;
-        assert_eq!(ended.end_reason, Some(EndReason::ClientClosed));
+    let both = [claimed.id.clone(), cold.id.clone()];
+    match wait_for_ends(&mut events, &both).await {
+        Ok(ended) => {
+            for r in ended.values() {
+                assert_eq!(r.end_reason, Some(EndReason::ClientClosed));
+            }
+        }
+        Err(missing) => panic!(
+            "no end announced by replica faststeer-wa within 90 seconds for {missing:?} (claimed {}, cold {})\n{}",
+            claimed.id,
+            cold.id,
+            end_diagnostics(&[&a, &b], &pods, &missing).await
+        ),
     }
     let slots = leases
         .list(&ListParams::default().labels(&format!(
@@ -976,4 +1053,32 @@ fn warm_seal_key() -> faststeer_k8s::SealKey {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warm_pool_on_a_cluster() {
     run_gated("warm_pool_on_a_cluster", warm_pool).await;
+}
+
+/// Night-4 CI regression of this harness: two sessions ended together go away in any order.
+/// Waiting for them one after the other dropped the second one's `Ended` event when it came
+/// first, and the wait for it ran into its timeout; `wait_for_ends` counts both.
+#[tokio::test]
+async fn ends_of_sessions_ended_together_count_in_any_order() {
+    let record = |owner: &str| {
+        let s = spec(AGNHOST);
+        let mut pod = faststeer_k8s::build_session_pod(
+            &s,
+            &test_config("fs-it", "fs-it-x", 2),
+            chrono::Utc::now(),
+        )
+        .expect("pod");
+        pod.metadata.uid = Some(format!("uid-{owner}"));
+        let mut r = faststeer_k8s::record_from_pod(&pod).expect("record");
+        r.state = SessionState::Ended;
+        Arc::new(r)
+    };
+    let (claimed, cold) = (record("claimed"), record("cold"));
+    let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+    tx.send(SessionEvent::Upserted(cold.clone())).unwrap();
+    tx.send(SessionEvent::Ended(cold.clone())).unwrap();
+    tx.send(SessionEvent::Ended(claimed.clone())).unwrap();
+    let ids = [claimed.spec.id.clone(), cold.spec.id.clone()];
+    let ended = wait_for_ends(&mut rx, &ids).await.expect("both ends");
+    assert_eq!(ended.len(), 2);
 }

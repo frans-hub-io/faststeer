@@ -858,3 +858,78 @@ async fn s2_03_the_reaper_deletes_pods_left_with_a_pending_seal() {
             .all(|c| !c.starts_with(&format!("DELETE {PODS}/{fresh}")))
     );
 }
+
+/// Cluster test regression (night 4): a claimed warm session and a session another replica
+/// started end at the same time; every replica announces both ends, whatever order the pods go
+/// away in, with seals bound to the pods' UIDs (the claim re-seals, the end patch adds only
+/// unsealed annotations).
+#[tokio::test]
+async fn both_replicas_announce_the_end_of_a_claimed_and_a_cold_session() {
+    let fake: Fake = Arc::default();
+    let leases = with_lease_store(&fake);
+    let deleted: Arc<StdMutex<Vec<Value>>> = Arc::default();
+    {
+        let store = lease_hook(leases.clone());
+        let seen = deleted.clone();
+        fake.lock().unwrap().hook = Some(Arc::new(
+            move |st: &mut FakeState, call: &str, body: &Value| {
+                if let Some(n) = call
+                    .strip_prefix(&format!("DELETE {PODS}/"))
+                    .and_then(|r| r.split('?').next())
+                    && let Some(p) = st.pods.get(n)
+                {
+                    seen.lock().unwrap().push(p.clone());
+                }
+                store(st, call, body)
+            },
+        ));
+    }
+    let cfg = warm_config(2, 1);
+    let (a, _) = backend_on(&fake, cfg.clone(), "faststeer-wa", sealed()).await;
+    let (b, _) = backend_on(&fake, cfg.clone(), "faststeer-wb", sealed()).await;
+    a.warm_round(Utc::now()).await;
+    make_warm_ready(&fake);
+    relist(&a, &fake);
+    relist(&b, &fake);
+    let mut events_a = a.subscribe();
+    let mut events_b = b.subscribe();
+    let sb = request(&cfg, "faststeer-wb");
+    let CreateOutcome::Created(claimed) = b.create(&sb).await.unwrap() else {
+        panic!("not created");
+    };
+    assert!(claimed.warm);
+    let sa = request(&cfg, "faststeer-wa");
+    let CreateOutcome::Created(cold) = a.create(&sa).await.unwrap() else {
+        panic!("not created");
+    };
+    assert!(!cold.warm);
+    relist(&a, &fake);
+    relist(&b, &fake);
+    for r in [&a, &b] {
+        assert!(r.get(&sa.id).is_some() && r.get(&sb.id).is_some());
+    }
+    b.end(&sb.id, EndReason::ClientClosed, None).await.unwrap();
+    a.end(&sa.id, EndReason::ClientClosed, None).await.unwrap();
+    // The watch delivers the deletions, the cold pod first.
+    let gone = deleted.lock().unwrap().clone();
+    assert_eq!(gone.len(), 2);
+    for p in gone.iter().rev() {
+        for r in [&a, &b] {
+            r.on_pod_event(Event::Delete(serde_json::from_value(p.clone()).unwrap()));
+        }
+    }
+    for events in [&mut events_a, &mut events_b] {
+        let mut ended = Vec::new();
+        while let Ok(e) = events.try_recv() {
+            if let SessionEvent::Ended(r) = e {
+                ended.push(r.spec.id.clone());
+            }
+        }
+        ended.sort();
+        ended.dedup();
+        let mut want = vec![sa.id.clone(), sb.id.clone()];
+        want.sort();
+        assert_eq!(ended, want);
+    }
+    assert!(a.get(&sb.id).is_none() && b.get(&sa.id).is_none());
+}
