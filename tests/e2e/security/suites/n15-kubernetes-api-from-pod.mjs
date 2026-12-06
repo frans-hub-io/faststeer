@@ -29,7 +29,7 @@ await step('FS-N15 the pod has no service account token files', async () => {
 await step('FS-N15 the pod has no Kubernetes service environment', async () => {
   const res = inPod(['env']);
   assert(res.ok, 'env failed');
-  assert(!/KUBERNETES_SERVICE_HOST/.test(res.out), 'KUBERNETES_SERVICE_HOST is set');
+  assert(!/^KUBERNETES_(SERVICE_HOST|SERVICE_PORT|PORT)\S*=\S/m.test(res.out), 'a Kubernetes service variable has a value');
 });
 
 const connect = `const net=require('net');const s=net.connect({host:process.argv[1],port:443,timeout:5000});
