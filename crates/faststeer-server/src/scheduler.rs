@@ -455,19 +455,35 @@ impl Scheduler {
         }
     }
 
-    /// Joins the team's queue; `Err(waiting)` when it is full.
+    /// Joins the team's queue: `429 queue_full` when it is full, `429 user_limit` when the owner
+    /// already has `maxSessionsPerUser` sessions live or waiting. Both are checked under the
+    /// queue lock, so parallel requests of one owner cannot all pass the per-user check before
+    /// any of them is counted (a created session is live before its waiter leaves the queue).
     fn enqueue(
         &self,
         team: &TeamPolicy,
         owner: &str,
         end: SessionEnd,
-    ) -> Result<(Ticket<'_>, usize, usize), usize> {
+    ) -> Result<(Ticket<'_>, usize, usize), ErrorReply> {
         let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
         let wake = Arc::new(Notify::new());
         let mut qs = self.queues();
         let q = qs.entry(team.name.clone()).or_default();
         if !q.is_empty() && q.len() >= team.queue.max_length as usize {
-            return Err(q.len());
+            return Err(queue_full(team, q.len()));
+        }
+        let per_user = team.max_sessions_per_user;
+        if per_user > 0 {
+            let waiting = q.iter().filter(|w| w.owner == owner).count();
+            let have = waiting
+                + self.count(SessionFilter {
+                    teams: Some(vec![team.name.clone()]),
+                    owner: Some(owner.to_string()),
+                    ..SessionFilter::default()
+                });
+            if have >= per_user as usize {
+                return Err(user_limit(team, have));
+            }
         }
         q.push_back(Waiter {
             ticket,
@@ -577,13 +593,11 @@ impl Scheduler {
             .map_or(team.queue.max_wait, |w| w.min(team.queue.max_wait));
         let deadline = tokio::time::Instant::now() + max_wait;
         let (_pending, cancel) = self.pending_guard(spec);
-        let (mut t, pos, len) = self
-            .enqueue(
-                team,
-                &spec.owner.name,
-                self.queue_end(a, EndReason::ClientClosed),
-            )
-            .map_err(|waiting| queue_full(team, waiting))?;
+        let (mut t, pos, len) = self.enqueue(
+            team,
+            &spec.owner.name,
+            self.queue_end(a, EndReason::ClientClosed),
+        )?;
         if pos > 1 {
             self.note_queued(a, &mut t, pos, len).await;
         }

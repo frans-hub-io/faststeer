@@ -253,6 +253,13 @@ impl CdpProxy for FakeCdp {
     }
 }
 
+/// Optional parts of [`TestApp::with_extras`].
+#[derive(Default)]
+pub struct Extras {
+    pub live_view: Option<Arc<dyn faststeer_server::live_view::LiveViewConnector>>,
+    pub fastproof: Option<Arc<faststeer_server::fastproof::Signals>>,
+}
+
 pub struct TestApp {
     pub state: AppState,
     pub router: Router,
@@ -282,6 +289,17 @@ impl TestApp {
         knobs: FakeKnobs,
         proxy: Arc<dyn PlaywrightProxy>,
         cdp_proxy: Option<Arc<dyn CdpProxy>>,
+    ) -> Self {
+        Self::with_extras(yaml, knobs, proxy, cdp_proxy, Extras::default())
+    }
+
+    /// With a live-view connector and FastProof signals of the test's choice.
+    pub fn with_extras(
+        yaml: &str,
+        knobs: FakeKnobs,
+        proxy: Arc<dyn PlaywrightProxy>,
+        cdp_proxy: Option<Arc<dyn CdpProxy>>,
+        extras: Extras,
     ) -> Self {
         let cfg = Config::from_yaml_with_env(yaml, |_| None).unwrap();
         let catalog = Arc::new(setup::catalog().unwrap());
@@ -320,6 +338,10 @@ impl TestApp {
                     pod_name: "faststeer-0".into(),
                     pod_uid: "6f1c1f3e-8a5b-4b6c-9d2e-0a1b2c3d4e5f".into(),
                 },
+                live_view: extras
+                    .live_view
+                    .unwrap_or_else(|| Arc::new(faststeer_server::live_view::RealLiveView)),
+                fastproof: extras.fastproof,
             },
         );
         Self {

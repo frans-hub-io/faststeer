@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use faststeer_core::access::SessionAction;
@@ -25,6 +25,7 @@ use faststeer_core::model::{
 };
 use faststeer_core::playwright::sanitize_client;
 use faststeer_core::policy::{self, TtlRequest};
+use franshub_access::Principal;
 use franshub_auth::Auth;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -44,6 +45,10 @@ pub const ROUTE_ONE: &str = "/api/v1/sessions/{id}";
 pub const ROUTE_TOKEN: &str = "/api/v1/sessions/{id}/token";
 /// Route of the teams.
 pub const ROUTE_TEAMS: &str = "/api/v1/teams";
+/// Route of the session links by client ref (`X-FastSteer-Ref`).
+pub const ROUTE_REF: &str = "/r/{ref}";
+/// Route of the audit query.
+pub const ROUTE_AUDIT: &str = "/api/v1/audit";
 
 /// Longest `waitSeconds`.
 pub const MAX_WAIT_SECONDS: u64 = 600;
@@ -154,7 +159,7 @@ struct Prepared {
 fn prepare(
     s: &AppState,
     auth: &Auth,
-    parts: &Parts,
+    headers: &HeaderMap,
     req: CreateSession,
     team_label: &mut Option<TeamName>,
 ) -> Result<Prepared, ErrorReply> {
@@ -199,8 +204,7 @@ fn prepare(
             ));
         }
     };
-    let traceparent = parts
-        .headers
+    let traceparent = headers
         .get("traceparent")
         .and_then(|v| v.to_str().ok())
         .and_then(sanitize_traceparent);
@@ -218,7 +222,7 @@ fn prepare(
         client_ref,
         user_labels: labels,
         traceparent,
-        client: sanitize_client(parts.headers.get(header::USER_AGENT)),
+        client: sanitize_client(headers.get(header::USER_AGENT)),
         holder: s.replica.clone(),
         implicit: false,
     };
@@ -275,7 +279,7 @@ async fn create_inner(
     }
     let auth = principal(s, parts).await?;
     let req = read_create(body).await?;
-    let p = prepare(s, &auth, parts, req, team)?;
+    let p = prepare(s, &auth, &parts.headers, req, team)?;
     let tp = s
         .team(&p.spec.team)
         .cloned()
@@ -334,6 +338,48 @@ async fn create_inner(
     Ok(json_response(StatusCode::ACCEPTED, body))
 }
 
+/// Creates an explicit CDP session for an authenticated caller and waits until it is Ready (MCP
+/// `create_session`): the same checks, queue and audit as `POST /api/v1/sessions`.
+pub async fn create_and_wait(
+    s: &AppState,
+    auth: &Auth,
+    headers: &HeaderMap,
+    req: CreateSession,
+) -> Result<(SessionRecord, SessionToken), ErrorReply> {
+    let mut team = None;
+    let r = async {
+        if s.draining() {
+            return Err(draining());
+        }
+        let p = prepare(s, auth, headers, req, &mut team)?;
+        let tp = s
+            .team(&p.spec.team)
+            .cloned()
+            .ok_or_else(|| ErrorReply::new(ErrorCode::Forbidden, "no such team"))?;
+        let mut guard = EndGuard::new(s.hooks.clone());
+        let rec = s
+            .scheduler
+            .admit(
+                Admission {
+                    spec: &p.spec,
+                    actor: &p.actor,
+                    dropped: &[],
+                    team: &tp,
+                    max_wait: p.max_wait,
+                },
+                &mut guard,
+            )
+            .await?;
+        guard.disarm();
+        Ok((rec, p.token))
+    }
+    .await;
+    if let Err(e) = &r {
+        refused(team.as_ref(), e);
+    }
+    r
+}
+
 fn query(parts: &Parts) -> Vec<(String, String)> {
     parts
         .uri
@@ -366,15 +412,18 @@ pub async fn list(State(s): State<AppState>, req: Request) -> Response {
 
 async fn list_inner(s: &AppState, parts: &Parts) -> Result<Value, ErrorReply> {
     let auth = principal(s, parts).await?;
-    let p = &auth.principal;
-    let q = query(parts);
+    list_for(s, &auth.principal, &query(parts))
+}
+
+/// The session list of `GET /api/v1/sessions` for a principal and its query pairs.
+pub fn list_for(s: &AppState, p: &Principal, q: &[(String, String)]) -> Result<Value, ErrorReply> {
     let readable: Vec<TeamName> = s
         .teams
         .iter()
         .filter(|t| p.allowed(&s.perms.read, Some(t.name.as_str())))
         .map(|t| t.name.clone())
         .collect();
-    let teams = match one(&q, "team") {
+    let teams = match one(q, "team") {
         None if readable.is_empty() => {
             return Err(ErrorReply::new(
                 ErrorCode::Forbidden,
@@ -395,12 +444,12 @@ async fn list_inner(s: &AppState, parts: &Parts) -> Result<Value, ErrorReply> {
             vec![t]
         }
     };
-    let owner = match one(&q, "owner") {
+    let owner = match one(q, "owner") {
         None => None,
         Some("me") => Some(p.name.clone()),
         Some(_) => return Err(ErrorReply::bad_field("owner", "owner must be me")),
     };
-    let state = one(&q, "state")
+    let state = one(q, "state")
         .map(|v| v.parse::<SessionState>())
         .transpose()
         .map_err(|_| {
@@ -409,25 +458,25 @@ async fn list_inner(s: &AppState, parts: &Parts) -> Result<Value, ErrorReply> {
                 "state must be queued, starting, ready, ending or ended",
             )
         })?;
-    let kind = one(&q, "kind")
+    let kind = one(q, "kind")
         .map(|v| v.parse::<SessionKind>())
         .transpose()
         .map_err(|_| ErrorReply::bad_field("kind", "kind must be playwright or cdp"))?;
     let max = (s.cfg.limits.list_max as usize).clamp(1, LIST_MAX);
-    let limit = match one(&q, "limit") {
+    let limit = match one(q, "limit") {
         None => faststeer_core::model::LIST_DEFAULT.min(max),
         Some(v) => v
             .parse::<usize>()
             .map_err(|_| ErrorReply::bad_field("limit", "limit must be a whole number"))?
             .clamp(1, max),
     };
-    let after = one(&q, "after")
+    let after = one(q, "after")
         .map(SessionId::parse)
         .transpose()
         .map_err(|_| {
             ErrorReply::bad_field("after", "after must be the next value of the previous page")
         })?;
-    let ended = match one(&q, "ended") {
+    let ended = match one(q, "ended") {
         None | Some("false") => false,
         Some("true") => true,
         Some(_) => {
@@ -437,6 +486,15 @@ async fn list_inner(s: &AppState, parts: &Parts) -> Result<Value, ErrorReply> {
             ));
         }
     };
+    let client_ref = one(q, "ref")
+        .map(ClientRef::parse)
+        .transpose()
+        .map_err(|_| {
+            ErrorReply::bad_field(
+                "ref",
+                "ref must be 1-64 characters of A-Z, a-z, 0-9, '.', '_' and '-'",
+            )
+        })?;
     let filter = SessionFilter {
         teams: Some(teams),
         owner,
@@ -445,17 +503,60 @@ async fn list_inner(s: &AppState, parts: &Parts) -> Result<Value, ErrorReply> {
         limit,
         after,
     };
-    let page = if ended {
-        s.backend.recently_ended(&filter)
-    } else {
-        s.backend.list(&filter)
+    let fetch = |f: &SessionFilter| {
+        if ended {
+            s.backend.recently_ended(f)
+        } else {
+            s.backend.list(f)
+        }
     };
-    let next = filter.next_cursor(&page);
+    let (page, next) = match &client_ref {
+        None => {
+            let page = fetch(&filter);
+            let next = filter.next_cursor(&page);
+            (page, next)
+        }
+        Some(r) => with_ref(&filter, r, fetch),
+    };
     let items: Vec<SessionView> = page
         .iter()
         .map(|r| SessionView::from_record(r, &s.public_url))
         .collect();
     Ok(json!({"items": items, "next": next}))
+}
+
+/// A page of the sessions whose client ref is `r`: the backend pages are read from
+/// `filter.after` on until `filter.limit` matches are found; `next` is the last match when the
+/// scan stopped early.
+fn with_ref(
+    filter: &SessionFilter,
+    r: &ClientRef,
+    fetch: impl Fn(&SessionFilter) -> Vec<std::sync::Arc<SessionRecord>>,
+) -> (Vec<std::sync::Arc<SessionRecord>>, Option<SessionId>) {
+    let want = filter.limit.max(1);
+    let mut f = SessionFilter {
+        limit: LIST_MAX,
+        ..filter.clone()
+    };
+    let mut out = Vec::new();
+    loop {
+        let page = fetch(&f);
+        for rec in &page {
+            if rec.spec.client_ref.as_ref() == Some(r) {
+                if out.len() == want {
+                    let next = out
+                        .last()
+                        .map(|x: &std::sync::Arc<SessionRecord>| x.spec.id.clone());
+                    return (out, next);
+                }
+                out.push(rec.clone());
+            }
+        }
+        match f.next_cursor(&page) {
+            Some(c) => f.after = Some(c),
+            None => return (out, None),
+        }
+    }
 }
 
 async fn access(
@@ -509,14 +610,20 @@ pub async fn delete_one(
 
 async fn delete_inner(s: &AppState, parts: &Parts, id: &str) -> Result<StatusCode, ErrorReply> {
     let a = access(s, parts, id, SessionAction::End).await?;
+    Ok(end_with(s, &a))
+}
+
+/// Ends the session of an authorised `End` access: `204` when it has already ended, `202`
+/// otherwise.
+pub fn end_with(s: &AppState, a: &SessionAccess) -> StatusCode {
     let r = &a.record;
     match r.state {
-        SessionState::Ended => return Ok(StatusCode::NO_CONTENT),
+        SessionState::Ended => return StatusCode::NO_CONTENT,
         SessionState::Queued => {
             s.scheduler.cancel_pending(&r.spec.id);
-            return Ok(StatusCode::ACCEPTED);
+            return StatusCode::ACCEPTED;
         }
-        SessionState::Ending => return Ok(StatusCode::ACCEPTED),
+        SessionState::Ending => return StatusCode::ACCEPTED,
         SessionState::Starting | SessionState::Ready => {}
     }
     let (reason, by) = match &a.principal {
@@ -545,7 +652,7 @@ async fn delete_inner(s: &AppState, parts: &Parts, id: &str) -> Result<StatusCod
         message: None,
         already_ended: false,
     });
-    Ok(StatusCode::ACCEPTED)
+    StatusCode::ACCEPTED
 }
 
 /// `POST /api/v1/sessions/{id}/token`: a new session token, for the owner only (S1-01). The old
@@ -635,4 +742,95 @@ pub async fn teams(State(s): State<AppState>, req: Request) -> Response {
         })
         .collect();
     json_response(StatusCode::OK, json!({"items": items}))
+}
+
+fn found(location: &str) -> Response {
+    let mut r = StatusCode::FOUND.into_response();
+    if let Ok(v) = HeaderValue::from_str(location) {
+        r.headers_mut().insert(header::LOCATION, v);
+    }
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
+/// The newest session (live or recently ended on this replica) with this client ref in the
+/// given teams.
+pub fn newest_by_ref(
+    s: &AppState,
+    teams: Vec<TeamName>,
+    r: &ClientRef,
+) -> Option<std::sync::Arc<SessionRecord>> {
+    let mut best: Option<std::sync::Arc<SessionRecord>> = None;
+    for ended in [false, true] {
+        let mut f = SessionFilter {
+            teams: Some(teams.clone()),
+            limit: LIST_MAX,
+            ..SessionFilter::default()
+        };
+        loop {
+            let page = if ended {
+                s.backend.recently_ended(&f)
+            } else {
+                s.backend.list(&f)
+            };
+            for rec in &page {
+                if rec.spec.client_ref.as_ref() == Some(r)
+                    && best.as_ref().is_none_or(|b| rec.created_at > b.created_at)
+                {
+                    best = Some(rec.clone());
+                }
+            }
+            match f.next_cursor(&page) {
+                Some(c) => f.after = Some(c),
+                None => break,
+            }
+        }
+    }
+    best
+}
+
+/// `GET /r/{ref}`: `302` to the newest session with this client ref in the caller's teams
+/// (`sessions:read`), else to the session list filtered by the ref. A caller that is not signed
+/// in goes to the list page, which asks for a sign-in; nothing is looked up for it.
+pub async fn by_ref(State(s): State<AppState>, Path(raw): Path<String>, req: Request) -> Response {
+    let (parts, _) = req.into_parts();
+    let Ok(r) = ClientRef::parse(&raw) else {
+        return refusal::json(&ErrorReply::bad_field(
+            "ref",
+            "ref must be 1-64 characters of A-Z, a-z, 0-9, '.', '_' and '-'",
+        ));
+    };
+    let base = s.public_url.as_str().trim_end_matches('/').to_string();
+    let list = format!("{base}/sessions?ref={}", r.as_str());
+    let Ok(auth) = principal(&s, &parts).await else {
+        return found(&list);
+    };
+    let p = &auth.principal;
+    let teams: Vec<TeamName> = s
+        .teams
+        .iter()
+        .filter(|t| p.allowed(&s.perms.read, Some(t.name.as_str())))
+        .map(|t| t.name.clone())
+        .collect();
+    if teams.is_empty() {
+        return found(&list);
+    }
+    match newest_by_ref(&s, teams, &r) {
+        Some(rec) => found(&format!("{base}/sessions/{}", rec.spec.id)),
+        None => found(&list),
+    }
+}
+
+/// `GET /api/v1/audit`: the audit query needs the PostgreSQL platform store, which this build
+/// does not offer: `404 not_found` for every authenticated caller.
+pub async fn audit_query(State(s): State<AppState>, req: Request) -> Response {
+    let (parts, _) = req.into_parts();
+    if let Err(r) = principal(&s, &parts).await {
+        return refusal::json(&r);
+    }
+    refusal::json(&ErrorReply::new(
+        ErrorCode::NotFound,
+        "The audit log can be queried only with the PostgreSQL store (platform.store: postgres); this installation writes audit events to its log output.",
+    ))
 }
