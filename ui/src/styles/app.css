@@ -1,0 +1,41 @@
+.fs-table-wrap {
+  overflow-x: auto;
+}
+
+.fs-live-frame {
+  position: relative;
+  width: 100%;
+  background: #000;
+  border: 1px solid var(--mantine-color-default-border);
+  border-radius: var(--mantine-radius-sm);
+  overflow: hidden;
+  min-height: 160px;
+}
+
+.fs-live-canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  pointer-events: none;
+}
+
+.fs-live-frame[data-empty='true'] .fs-live-canvas {
+  visibility: hidden;
+}
+
+.fs-live-wait {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.fs-footer {
+  margin-top: var(--mantine-spacing-xl);
+  padding-top: var(--mantine-spacing-xs);
+  border-top: 1px solid var(--mantine-color-default-border);
+  color: var(--mantine-color-dimmed);
+  font-size: var(--mantine-font-size-xs);
+  text-align: right;
+}
