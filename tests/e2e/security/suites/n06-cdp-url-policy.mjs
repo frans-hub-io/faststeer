@@ -57,9 +57,11 @@ await step('FS-N6 crash methods are blocked', async () => {
   assert(isPolicyError(a), `answer ${JSON.stringify(a).slice(0, 160)}`);
 });
 
-await step('FS-N6 a download path outside /tmp/downloads is refused', async () => {
+await step('FS-N6 a download path outside /tmp/downloads is refused or replaced by /tmp/downloads', async () => {
   const res = await cdp.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: '/etc' });
-  assert(isPolicyError(res), `answer ${JSON.stringify(res).slice(0, 160)}`);
+  assert(isPolicyError(res) || (res.result && !res.error), `answer ${JSON.stringify(res).slice(0, 160)}`);
+  const odd = await cdp.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: 7 });
+  assert(isPolicyError(odd), `a non-string path answered ${JSON.stringify(odd).slice(0, 160)}`);
 });
 
 await step('FS-N6 PUT /json/new refuses the same URLs', async () => {

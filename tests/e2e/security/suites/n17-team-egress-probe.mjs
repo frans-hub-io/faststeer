@@ -1,4 +1,4 @@
-import { api, assert, createCdpSession, endSession, env, finish, skip, sleep, step } from '../../common/lib.mjs';
+import { api, assert, createCdpSession, endSession, env, finish, kubeJson, skip, sleep, step } from '../../common/lib.mjs';
 
 if (!env.egressEnforced) {
   skip('FS-K01 per-team egress verification', 'the CNI of this cluster does not enforce NetworkPolicy');
@@ -13,7 +13,20 @@ async function create(team) {
   });
 }
 
-await step('FS-K01 a team that allows 10.0.0.0/8 is refused while its probe reports not enforced', async () => {
+const apiAddresses = kubeJson(['get', 'endpointslices', '-n', 'default', '-l', 'kubernetes.io/service-name=kubernetes']).items
+  .flatMap((slice) => (slice.endpoints ?? []).flatMap((e) => e.addresses ?? []));
+const apiInWide = apiAddresses.some((ip) => /^10\./.test(ip));
+console.log(`# API server endpoints: ${apiAddresses.join(', ')}`);
+
+if (!apiInWide) {
+  await step('FS-K01 a team whose 10.0.0.0/8 rule does not cover the API server endpoints still gets sessions', async () => {
+    const session = await createCdpSession({ team: env.wideTeam, ref: 'fs-k01-wide' });
+    assert(session.id, 'no session id');
+    await endSession(session.id);
+  });
+}
+
+if (apiInWide) await step('FS-K01 a team that allows 10.0.0.0/8 is refused while its probe reports not enforced', async () => {
   const until = Date.now() + 300000;
   let last;
   while (Date.now() < until) {

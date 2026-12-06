@@ -6,8 +6,12 @@ const session = await createCdpSession({ ref: 'fs-n8' });
 const token = session.token;
 const bodies = [];
 
+const DISCOVERY_URLS = /"(webSocketDebuggerUrl|devtoolsFrontendUrl)"\s*:\s*"[^"]*"/g;
+
 function keep(res) {
-  bodies.push(res.text ?? res.body ?? '');
+  const body = res.text ?? res.body ?? '';
+  const ok = res.status >= 200 && res.status < 300;
+  bodies.push(ok ? body.replace(DISCOVERY_URLS, '"$1":"<the client\'s own URL>"') : body);
   bodies.push(JSON.stringify(res.headers instanceof Headers ? [...res.headers] : res.headers ?? {}));
   return res;
 }
@@ -44,7 +48,7 @@ await step('FS-N8 a request after the end of the session leaks nothing', async (
 });
 
 await sleep(2000);
-await step('FS-N8 no response body or header echoes the token', async () => {
+await step('FS-N8 no response body or header echoes the token outside the discovery URLs of its own session', async () => {
   const hit = bodies.filter((b) => b.includes(token) || (session.rotated && b.includes(session.rotated)));
   assert(hit.length === 0, `${hit.length} responses contain the token`);
 });

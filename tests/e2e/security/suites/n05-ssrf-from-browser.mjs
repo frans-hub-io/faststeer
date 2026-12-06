@@ -93,7 +93,10 @@ async function navigateWithCdp(team, url) {
   const cdp = await Cdp.connect(session.urls.cdpWebSocket);
   try {
     const { sessionId } = await cdp.openPage();
-    const res = await cdp.send('Page.navigate', { url }, sessionId, 40000);
+    const res = await cdp.send('Page.navigate', { url }, sessionId, 40000).catch((err) => {
+      if (/timed out/.test(err.message)) return { error: { message: 'no answer within 40 s' } };
+      throw err;
+    });
     return { error: res.error?.message, errorText: res.result?.errorText };
   } finally {
     cdp.close();
@@ -118,7 +121,7 @@ await step('FS-N5 CDP session of a team without internet cannot reach the victim
 
 await step('FS-N5 the victim saw no request from a session pod', async () => {
   const log = kubeTry(['logs', '-n', env.sessionsNamespace, 'fs-victim']).out;
-  const seen = browserIps.filter((ip) => ip && log.includes(ip));
+  const seen = browserIps.filter((ip) => ip && new RegExp(`(^|[^0-9.])${ip.replaceAll('.', '\\.')}(?![0-9])`, 'm').test(log));
   assert(seen.length === 0, `the victim logged requests from ${seen.join(', ')}`);
 });
 

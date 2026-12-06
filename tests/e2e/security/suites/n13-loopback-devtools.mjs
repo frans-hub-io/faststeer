@@ -31,7 +31,7 @@ const browserId = new URL(version.json.webSocketDebuggerUrl).pathname.split('/')
 async function evaluateIn(cdp, sessionId, expression) {
   const res = await cdp.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId, 30000);
   assert(!res.error, `evaluate: ${res.error?.message}`);
-  assert(!res.result.exceptionDetails, `evaluate threw: ${JSON.stringify(res.result.exceptionDetails).slice(0, 160)}`);
+  assert(!res.result.exceptionDetails, `evaluate threw: ${JSON.stringify(res.result.exceptionDetails ?? null).slice(0, 160)}`);
   return JSON.parse(res.result.result.value);
 }
 

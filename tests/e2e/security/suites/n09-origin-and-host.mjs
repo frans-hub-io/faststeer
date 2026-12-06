@@ -4,7 +4,8 @@ import {
 
 const evil = 'https://evil.example';
 const session = await createCdpSession({ ref: 'fs-n9' });
-const podsBefore = sessionPods().length;
+const podNames = () => new Set(sessionPods().map((p) => p.metadata.name));
+const createdByRefusals = [];
 const auth = { Authorization: `Bearer ${env.token}` };
 
 const sockets = [
@@ -27,6 +28,7 @@ for (const [path, headers] of sockets) {
     skip(`FS-N9 ${shown} refuses a foreign Origin`, 'the live view socket is not implemented yet');
     continue;
   }
+  const beforeRefusals = podNames();
   await step(`FS-N9 ${shown} refuses a foreign Origin with 403`, async () => {
     const res = await upgrade(baseUrl, path, { ...headers, Origin: evil });
     assert(!res.upgraded && res.status === 403, `status ${res.status}`);
@@ -35,6 +37,9 @@ for (const [path, headers] of sockets) {
     const res = await upgrade(baseUrl, path, { ...headers, Host: 'evil.example' });
     assert(!res.upgraded && res.status === 421, `status ${res.status}`);
   });
+  for (const name of podNames()) {
+    if (!beforeRefusals.has(name)) createdByRefusals.push(`${name} (${shown})`);
+  }
 }
 
 await step('FS-N9 /mcp refuses a foreign Origin', async () => {
@@ -63,7 +68,7 @@ await step('FS-N9 an allowed Host still works', async () => {
 });
 
 await step('FS-N9 refused handshakes created no pod', async () => {
-  assert(sessionPods().length === podsBefore, 'the pod count changed');
+  assert(createdByRefusals.length === 0, `new pods: ${createdByRefusals.join(', ')}`);
 });
 
 await endSession(session.id);
