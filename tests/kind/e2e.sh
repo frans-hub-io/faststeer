@@ -254,6 +254,7 @@ run helm upgrade --install "$RELEASE" "$CHART" \
   --set-string "image.tag=${BROKER_IMAGE##*:}" \
   --set-string "config.egress.verify=$verify" \
   --set-string "fastproof.url=http://$FIXTURE.$NAMESPACE.svc.cluster.local:8080" \
+  --set "config.fastproof.allowInsecure=true" \
   --wait --timeout 300s
 run kubectl -n "$NAMESPACE" rollout status deploy/"$RELEASE" --timeout=180s
 run kubectl -n "$SESSIONS_NAMESPACE" rollout status ds/"$RELEASE-prepull" --timeout=240s

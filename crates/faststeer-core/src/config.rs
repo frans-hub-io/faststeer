@@ -676,6 +676,9 @@ pub struct FastproofConfig {
     pub token_file: Option<PathBuf>,
     /// Egress rules the chart adds for the broker to reach FastProof.
     pub egress_allow: Vec<EgressRule>,
+    /// Allow an `http` URL to a host other than loopback (the token then crosses the network
+    /// in clear text; S2-08).
+    pub allow_insecure: bool,
 }
 
 /// `platform`.
@@ -1238,13 +1241,25 @@ impl Config {
             1,
             limits::LIST_PAGE.ceiling,
         )?;
-        if let Some(u) = &self.fastproof.url
-            && (!matches!(u.scheme(), "http" | "https") || u.host_str().is_none())
-        {
-            return Err(invalid(
-                "fastproof.url",
-                "must be an http or https URL with a host",
-            ));
+        if let Some(u) = &self.fastproof.url {
+            if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() {
+                return Err(invalid(
+                    "fastproof.url",
+                    "must be an http or https URL with a host",
+                ));
+            }
+            let loopback = match u.host() {
+                Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            };
+            if u.scheme() == "http" && !loopback && !self.fastproof.allow_insecure {
+                return Err(invalid(
+                    "fastproof.url",
+                    "must use https (the FastProof token is sent with every signal); set fastproof.allowInsecure to accept http",
+                ));
+            }
         }
         check_egress("fastproof.egressAllow", &self.fastproof.egress_allow)?;
         let prefix = &self.platform.token_prefix;
@@ -1811,6 +1826,30 @@ fn check_policy(at: &str, s: &TeamSettings, p: &TeamPolicy) -> Result<(), Config
 mod tests {
     use super::*;
 
+    #[test]
+    fn fastproof_http_only_on_loopback_or_when_allowed() {
+        let m = minimal();
+        for url in [
+            "https://fastproof.example.com",
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+        ] {
+            let yaml = format!("{m}fastproof: {{url: \"{url}\"}}\n");
+            assert!(load(&yaml).is_ok(), "{url}: {:?}", load(&yaml).err());
+        }
+        assert!(
+            err(&format!(
+                "{m}fastproof: {{url: \"http://fastproof.example.com\"}}\n"
+            ))
+            .contains("must use https")
+        );
+        let allowed = format!(
+            "{m}fastproof: {{url: \"http://fastproof.example.com\", allowInsecure: true}}\n"
+        );
+        assert!(load(&allowed).is_ok());
+    }
+
     pub(crate) const DIGEST: &str =
         "1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579";
 
@@ -1956,6 +1995,7 @@ fastproof:
   url: null
   tokenFile: null
   egressAllow: []
+  allowInsecure: false
 platform:
   accessFile: /etc/faststeer/access.yaml
   staticTokensFile: /etc/faststeer/tokens/tokens
@@ -2180,6 +2220,10 @@ platform:
             (
                 format!("{m}egress: {{probeTargets: [\"198.51.100.10\"]}}\n"),
                 "egress.probeTargets[0]: must be host:port",
+            ),
+            (
+                format!("{m}fastproof: {{url: \"http://fastproof.example.com\"}}\n"),
+                "fastproof.url: must use https",
             ),
             (
                 format!("{m}egress: {{probeControl: [\"169.254.20.10:53\", \"dns\"]}}\n"),

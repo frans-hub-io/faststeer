@@ -566,6 +566,19 @@ pub const CDP_PORT: u16 = 6665;
 /// a forwarder instead.
 pub const CHROME_DEVTOOLS_PORT: u16 = 6000;
 
+/// Environment variable of the browser container that holds the pod's DevTools key: 64
+/// lowercase hex characters (32 random bytes) chosen by the broker when it builds the pod.
+/// The forwarder on [`CDP_PORT`] relays a connection only after it reads
+/// [`DEVTOOLS_PREAMBLE_PREFIX`], the key and `\n` within [`DEVTOOLS_PREAMBLE_TIMEOUT_SECONDS`];
+/// anything else is closed without a byte reaching Chrome (S2-02).
+pub const DEVTOOLS_KEY_ENV: &str = "FASTSTEER_DEVTOOLS_KEY";
+/// First bytes of every broker connection to [`CDP_PORT`], followed by the key and `\n`.
+pub const DEVTOOLS_PREAMBLE_PREFIX: &[u8] = b"FSDT1 ";
+/// Hex characters of a DevTools key.
+pub const DEVTOOLS_KEY_HEX_LEN: usize = 64;
+/// Seconds the forwarder waits for the preamble.
+pub const DEVTOOLS_PREAMBLE_TIMEOUT_SECONDS: u64 = 5;
+
 /// Chrome switches `cdp.args` must not set: they would move the DevTools listener off
 /// [`CDP_PORT`], allow restricted ports again, or allow page origins on the DevTools socket.
 pub const FORBIDDEN_CDP_SWITCHES: &[&str] = &[
