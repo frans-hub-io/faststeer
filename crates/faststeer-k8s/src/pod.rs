@@ -23,10 +23,11 @@ pub const SERVER_INIT_CONTAINER: &str = "playwright-server";
 pub const PLAYWRIGHT_PORT_NAME: &str = "playwright";
 /// Name of the DevTools port.
 pub const CDP_PORT_NAME: &str = "cdp";
-/// The DevTools port of CDP session pods: [`faststeer_core::model::CDP_PORT`], on Chrome's
-/// restricted-port list (S1-03). The image's own entrypoint (chromedp `run.sh`: socat on 9222 to
-/// Chrome on 9223) is overridden by the flags the builder appends last (Chrome takes the last
-/// value of a switch), so its socat forwards to a closed port.
+/// The DevTools port of CDP session pods on the pod's addresses:
+/// [`faststeer_core::model::CDP_PORT`], on Chrome's restricted-port list (S1-03). A forwarder in
+/// the browser container listens on it and connects to Chrome on
+/// [`faststeer_core::model::CHROME_DEVTOOLS_PORT`] on loopback, because Chrome binds DevTools to
+/// loopback only. The image's own entrypoint is replaced.
 pub const DEVTOOLS_PORT: u16 = faststeer_core::model::CDP_PORT;
 pub use faststeer_core::model::{FORBIDDEN_CDP_SWITCHES, forbidden_cdp_switch};
 /// Variables the kubelet sets in every container for the API server's `kubernetes` Service,
@@ -60,7 +61,12 @@ fn session_env(vars: &[(&str, &str)]) -> Vec<EnvVar> {
 pub const CDP_VERSION_PATH: &str = "/json/version";
 /// Starts the headless shell of a Playwright image (`cdp.fromPlaywright`); the revision in the
 /// directory name differs per Playwright release, so the binary is found by glob.
-const PLAYWRIGHT_HEADLESS_SHELL_SCRIPT: &str = "for b in /ms-playwright/chromium_headless_shell-*/chrome-*/chrome-headless-shell /ms-playwright/chromium_headless_shell-*/chrome-*/headless_shell; do if [ -x \"$b\" ]; then exec \"$b\" \"$@\"; fi; done; echo 'no Chromium headless shell under /ms-playwright' >&2; exit 127";
+const _: () = assert!(
+    DEVTOOLS_PORT == 6665 && faststeer_core::model::CHROME_DEVTOOLS_PORT == 6000,
+    "the forwarder scripts hard-code the DevTools ports"
+);
+const CHROMEDP_SCRIPT: &str = "socat TCP4-LISTEN:6665,fork,reuseaddr TCP4:127.0.0.1:6000 & exec /headless-shell/headless-shell --no-sandbox --use-gl=angle --use-angle=swiftshader \"$@\"";
+const PLAYWRIGHT_HEADLESS_SHELL_SCRIPT: &str = "node -e \"const n=require('net');n.createServer(c=>{const u=n.connect(6000,'127.0.0.1');c.pipe(u);u.pipe(c);u.on('error',()=>c.destroy());c.on('error',()=>u.destroy())}).listen(6665,'0.0.0.0')\" & for b in /ms-playwright/chromium_headless_shell-*/chrome-*/chrome-headless-shell /ms-playwright/chromium_headless_shell-*/chrome-*/headless_shell; do if [ -x \"$b\" ]; then exec \"$b\" \"$@\"; fi; done; echo 'no Chromium headless shell under /ms-playwright' >&2; exit 127";
 /// Seconds added to the max TTL for `activeDeadlineSeconds`, so the reaper ends sessions first.
 pub const ACTIVE_DEADLINE_SLACK_SECONDS: u64 = 60;
 
@@ -165,8 +171,10 @@ pub fn build_session_pod(
             }
             let mut args = vec!["--user-data-dir=/tmp/profile".to_string()];
             args.extend(cfg.cdp.args.iter().cloned());
-            args.push("--remote-debugging-address=0.0.0.0".into());
-            args.push(format!("--remote-debugging-port={DEVTOOLS_PORT}"));
+            args.push(format!(
+                "--remote-debugging-port={}",
+                faststeer_core::model::CHROME_DEVTOOLS_PORT
+            ));
             let (command, args) = if cfg.cdp.from_playwright.is_some() {
                 let mut a = strings(&[
                     "-c",
@@ -177,7 +185,9 @@ pub fn build_session_pod(
                 a.extend(args);
                 (Some(strings(&["/bin/sh"])), a)
             } else {
-                (None, args)
+                let mut a = strings(&["-c", CHROMEDP_SCRIPT, "headless-shell"]);
+                a.extend(args);
+                (Some(strings(&["/bin/sh"])), a)
             };
             Container {
                 name: BROWSER_CONTAINER.into(),
@@ -534,7 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn cdp_pod_uses_image_entrypoint() {
+    fn cdp_pod_runs_chrome_behind_a_forwarder() {
         let mut cfg = config();
         cfg.cdp.args = vec!["--lang=en-US".into()];
         let spec = cdp_spec("web", "alice@example.com");
@@ -542,18 +552,21 @@ mod tests {
         let s = pod.spec.as_ref().unwrap();
         assert!(s.init_containers.is_none());
         let c = &s.containers[0];
-        assert_eq!(c.command, None);
+        assert_eq!(c.command.as_deref().unwrap(), ["/bin/sh"]);
+        let args = c.args.as_deref().unwrap();
+        assert_eq!(args[0], "-c");
+        assert!(args[1].starts_with("socat TCP4-LISTEN:6665,fork,reuseaddr TCP4:127.0.0.1:6000 & exec /headless-shell/headless-shell "));
         assert_eq!(
-            c.args.as_deref().unwrap(),
+            &args[2..],
             [
+                "headless-shell",
                 "--user-data-dir=/tmp/profile",
                 "--lang=en-US",
-                "--remote-debugging-address=0.0.0.0",
                 "--remote-debugging-port=6000"
             ]
         );
         assert_eq!(c.ports.as_ref().unwrap()[0].name.as_deref(), Some("cdp"));
-        assert_eq!(c.ports.as_ref().unwrap()[0].container_port, 6000);
+        assert_eq!(c.ports.as_ref().unwrap()[0].container_port, 6665);
         assert_eq!(
             s.security_context.as_ref().unwrap().run_as_user,
             Some(65534)
@@ -567,11 +580,11 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_value(c.readiness_probe.as_ref().unwrap()).unwrap(),
-            json!({"httpGet": {"path": "/json/version", "port": 6000}, "periodSeconds": 1, "failureThreshold": 60})
+            json!({"httpGet": {"path": "/json/version", "port": 6665}, "periodSeconds": 1, "failureThreshold": 60})
         );
         assert_eq!(
             serde_json::to_value(c.liveness_probe.as_ref().unwrap()).unwrap(),
-            json!({"tcpSocket": {"port": 6000}, "periodSeconds": 10, "failureThreshold": 3})
+            json!({"tcpSocket": {"port": 6665}, "periodSeconds": 10, "failureThreshold": 3})
         );
         assert!(
             s.volumes
@@ -598,6 +611,8 @@ mod tests {
         let args = c.args.as_deref().unwrap();
         assert_eq!(args[0], "-c");
         assert!(args[1].contains("/ms-playwright/chromium_headless_shell-*/"));
+        assert!(args[1].contains(".listen(6665,'0.0.0.0')"));
+        assert!(args[1].contains("n.connect(6000,'127.0.0.1')"));
         assert_eq!(
             &args[2..],
             [
@@ -605,7 +620,6 @@ mod tests {
                 "--no-sandbox",
                 "--user-data-dir=/tmp/profile",
                 "--lang=en-US",
-                "--remote-debugging-address=0.0.0.0",
                 "--remote-debugging-port=6000"
             ]
         );
@@ -629,6 +643,7 @@ mod tests {
             6668, 6669, 6697, 10080,
         ];
         assert!(RESTRICTED.contains(&DEVTOOLS_PORT));
+        assert!(RESTRICTED.contains(&faststeer_core::model::CHROME_DEVTOOLS_PORT));
         for from_playwright in [false, true] {
             let mut cfg = config();
             if from_playwright {
@@ -641,11 +656,11 @@ mod tests {
             let c = &pod.spec.as_ref().unwrap().containers[0];
             let args = c.args.as_deref().unwrap();
             assert_eq!(
-                &args[args.len() - 2..],
-                [
-                    "--remote-debugging-address=0.0.0.0".to_string(),
-                    format!("--remote-debugging-port={DEVTOOLS_PORT}")
-                ]
+                &args[args.len() - 1..],
+                [format!(
+                    "--remote-debugging-port={}",
+                    faststeer_core::model::CHROME_DEVTOOLS_PORT
+                )]
             );
             assert_eq!(
                 args.iter()

@@ -90,9 +90,9 @@ through the internet rule.
 IPv6 is off by default, which blocks all IPv6 egress. With `networkPolicy.sessions.ipv6: true` the chart renders a
 `::/0` rule and requires at least one IPv6 range each in `clusterCIDRs` and `serviceCIDRs`.
 
-The DevTools port of the browser container (6000 by default, a port that Chrome refuses to navigate to) must be
-reachable from the broker only. If you change it, set `networkPolicy.sessions.cdpPort` to the port the broker dials
-and `FASTSTEER_CDP_PORT` in the Playwright server image build to the same value.
+The DevTools port of the browser container (6665) must be reachable from the broker only; `networkPolicy.sessions.cdpPort`
+opens it. Chrome binds its own DevTools listener to loopback (port 6000), and a forwarder in the browser container
+exposes it on 6665. Both are ports Chrome refuses to load, so pages in the session cannot reach either.
 
 ## FQDN rules with Cilium
 

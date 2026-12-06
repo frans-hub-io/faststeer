@@ -564,7 +564,7 @@ mod tests {
         let img = map
             .resolve_playwright(&ua, None, BrowserName::Chromium)
             .unwrap();
-        assert_eq!(img.cdp_port, Some(6000));
+        assert_eq!(img.cdp_port, Some(6665));
         let img = map
             .resolve_playwright(&ua, Some(m("1.64")), BrowserName::Chromium)
             .unwrap();
@@ -659,8 +659,8 @@ mod tests {
         let cdp = map.resolve_cdp();
         assert_eq!(cdp.key, "cdp-chromium");
         assert_eq!(cdp.version, "159");
-        assert_eq!(cdp.port, 6000);
-        assert_eq!(cdp.cdp_port, Some(6000));
+        assert_eq!(cdp.port, 6665);
+        assert_eq!(cdp.cdp_port, Some(6665));
         assert_eq!(cdp.run_as_user, 65534);
         assert_eq!(cdp.server_image, None);
         assert_eq!(

@@ -557,7 +557,7 @@ mod tests {
             .unwrap();
         assert_eq!(ready.state, SessionState::Ready);
         let up = ready.upstream().unwrap();
-        assert_eq!(up.addr.port(), 6000);
+        assert_eq!(up.addr.port(), 6665);
         assert!(up.addr.to_string().starts_with("198.51.100."));
         b.attach(&spec.id).await.unwrap();
         b.attach(&spec.id).await.unwrap();

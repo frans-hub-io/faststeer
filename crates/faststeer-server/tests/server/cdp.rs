@@ -39,7 +39,7 @@ async fn implicit_cdp_session_lives_as_long_as_its_socket() {
     assert_eq!(*path, WsPath::Browser);
     assert_eq!(conn.kind, ConnKind::CdpBrowser);
     assert_eq!(target.addr.port(), faststeer_core::model::CDP_PORT);
-    assert_eq!(target.addr.port(), 6000);
+    assert_eq!(target.addr.port(), 6665);
     assert_eq!(
         target.ws_base,
         format!("wss://faststeer.example.com/cdp/{}", conn.session)

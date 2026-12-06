@@ -549,16 +549,22 @@ pub struct ResolvedImage {
 
 /// Playwright `run-server` port.
 pub const PLAYWRIGHT_PORT: u16 = 3000;
-/// DevTools port of session pods (S1-03): Chrome listens on it on every address, and it is the
-/// port the broker dials, the readiness probe checks and the session NetworkPolicy opens
-/// (`networkPolicy.sessions.cdpPort` in the chart). The single source of truth: the Kubernetes
-/// backend's `DEVTOOLS_PORT` and the Playwright live-view wrapper use this value.
+/// DevTools port of session pods (S1-03) on the pod's addresses: the port the broker dials, the
+/// readiness probe checks and the session NetworkPolicy opens (`networkPolicy.sessions.cdpPort`
+/// in the chart). Chrome itself listens on loopback only ([`CHROME_DEVTOOLS_PORT`]); a TCP
+/// forwarder in the browser container listens on this port and connects to it. The single source
+/// of truth: the Kubernetes backend's `DEVTOOLS_PORT` uses this value.
 ///
-/// It must be on Chrome's restricted-port list (`net/base/port_util.cc`, `ERR_UNSAFE_PORT`), so
-/// nothing that runs inside the browser can load, fetch or WebSocket-connect to the DevTools
-/// endpoint, whatever the host. 6000 (X11) has been on the list since the first Chrome release
-/// and is not privileged.
-pub const CDP_PORT: u16 = 6000;
+/// Both ports must be on Chrome's restricted-port list (`net/base/port_util.cc`,
+/// `ERR_UNSAFE_PORT`), so nothing that runs inside the browser can load, fetch or
+/// WebSocket-connect to either of them, whatever the host. 6665 (IRC) and 6000 (X11) are on the
+/// list and are not privileged.
+pub const CDP_PORT: u16 = 6665;
+
+/// Port of Chrome's own DevTools listener inside session pods. Current Chrome binds it to
+/// loopback whatever `--remote-debugging-address` says, so the pod exposes [`CDP_PORT`] through
+/// a forwarder instead.
+pub const CHROME_DEVTOOLS_PORT: u16 = 6000;
 
 /// Chrome switches `cdp.args` must not set: they would move the DevTools listener off
 /// [`CDP_PORT`], allow restricted ports again, or allow page origins on the DevTools socket.
@@ -1070,7 +1076,8 @@ mod tests {
 
     #[test]
     fn cdp_port_is_chrome_restricted_and_switches_are_matched() {
-        assert_eq!(CDP_PORT, 6000);
+        assert_eq!(CDP_PORT, 6665);
+        assert_eq!(CHROME_DEVTOOLS_PORT, 6000);
         for (arg, want) in [
             (
                 "--explicitly-allowed-ports=6000",

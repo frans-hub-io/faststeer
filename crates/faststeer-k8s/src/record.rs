@@ -329,7 +329,7 @@ mod tests {
         want.image.cdp_port = Some(DEVTOOLS_PORT);
         assert_eq!(r.spec, want);
         assert_eq!(r.token_sha256, spec.token_sha256);
-        assert_eq!(r.spec.image.cdp_port, Some(6000));
+        assert_eq!(r.spec.image.cdp_port, Some(6665));
     }
 
     #[test]
