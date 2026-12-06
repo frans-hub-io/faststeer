@@ -18,6 +18,7 @@ export const env = {
   release: process.env.FASTSTEER_RELEASE ?? 'faststeer',
   kubectl: process.env.KUBECTL ?? 'kubectl',
   egressEnforced: (process.env.FASTSTEER_EGRESS_ENFORCED ?? '1') === '1',
+  liveView: (process.env.FASTSTEER_LIVE_VIEW ?? '1') === '1',
   publicUrl: process.env.FASTSTEER_PUBLIC_URL ?? 'https://example.com',
   busybox: process.env.FASTSTEER_BUSYBOX_IMAGE ?? 'docker.io/library/busybox:1.38.0-musl@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6',
   outDir: process.env.FASTSTEER_OUT_DIR ?? '',
@@ -264,8 +265,38 @@ spec:
 `;
 }
 
+export function brokerPositionManifest(name) {
+  return `apiVersion: v1
+kind: Pod
+metadata:
+  name: ${name}
+  namespace: ${env.namespace}
+  labels:
+    app.kubernetes.io/name: faststeer
+    app.kubernetes.io/instance: ${env.release}
+    app.kubernetes.io/component: broker
+    faststeer.franshub.io/e2e: "true"
+spec:
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  terminationGracePeriodSeconds: 0
+  securityContext: {runAsNonRoot: true, runAsUser: 65534, runAsGroup: 65534, seccompProfile: {type: RuntimeDefault}}
+  containers:
+    - name: c
+      image: ${env.busybox}
+      command: ["/bin/busybox", "sleep", "3600"]
+      readinessProbe:
+        exec:
+          command: ["/bin/busybox", "false"]
+        periodSeconds: 60
+      resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {cpu: 100m, memory: 32Mi}}
+      securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+`;
+}
+
 export function cleanupFixtures() {
   kubeTry(['delete', 'pods,services', '-n', env.sessionsNamespace, '-l', 'faststeer.franshub.io/e2e=true', '--wait=false']);
+  kubeTry(['delete', 'pods', '-n', env.namespace, '-l', 'faststeer.franshub.io/e2e=true', '--wait=false']);
 }
 
 export function waitReady(selector, seconds = 120) {

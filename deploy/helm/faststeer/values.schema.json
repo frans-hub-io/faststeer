@@ -123,48 +123,7 @@
         "allow": {
           "type": "array",
           "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-              "cidr": {
-                "$ref": "#/definitions/cidr"
-              },
-              "fqdn": {
-                "type": "string",
-                "pattern": "^(\\*\\.)?[a-zA-Z0-9]([-a-zA-Z0-9.]{0,251}[a-zA-Z0-9])?$"
-              },
-              "namespace": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 63
-              },
-              "podSelector": {
-                "$ref": "#/definitions/stringMap"
-              },
-              "ports": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/definitions/port"
-                }
-              }
-            },
-            "oneOf": [
-              {
-                "required": [
-                  "cidr"
-                ]
-              },
-              {
-                "required": [
-                  "fqdn"
-                ]
-              },
-              {
-                "required": [
-                  "namespace"
-                ]
-              }
-            ]
+            "$ref": "#/definitions/egressRule"
           }
         }
       }
@@ -222,7 +181,12 @@
           ]
         },
         "warmPool": {
-          "type": "object"
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 50
+          }
         },
         "fastproofProject": {
           "type": [
@@ -415,6 +379,13 @@
               "$ref": "#/definitions/quantity"
             }
           }
+        },
+        "sealKeyFile": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Set by the chart from sessionSeal; leave unset"
         }
       }
     },
@@ -569,6 +540,14 @@
               "items": {
                 "type": "string"
               }
+            },
+            "probeControl": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "string",
+                "pattern": "^(\\[[0-9A-Fa-f:.]+\\]|[A-Za-z0-9]([-A-Za-z0-9.]{0,251}[A-Za-z0-9])?):[0-9]{1,5}$"
+              }
             }
           }
         },
@@ -609,8 +588,9 @@
           "properties": {
             "egressAllow": {
               "type": "array",
+              "maxItems": 64,
               "items": {
-                "type": "string"
+                "$ref": "#/definitions/egressRule"
               }
             }
           }
@@ -654,6 +634,50 @@
           "type": "object"
         }
       }
+    },
+    "egressRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cidr": {
+          "$ref": "#/definitions/cidr"
+        },
+        "fqdn": {
+          "type": "string",
+          "pattern": "^(\\*\\.)?[a-zA-Z0-9]([-a-zA-Z0-9.]{0,251}[a-zA-Z0-9])?$"
+        },
+        "namespace": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63
+        },
+        "podSelector": {
+          "$ref": "#/definitions/stringMap"
+        },
+        "ports": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/port"
+          }
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "cidr"
+          ]
+        },
+        {
+          "required": [
+            "fqdn"
+          ]
+        },
+        {
+          "required": [
+            "namespace"
+          ]
+        }
+      ]
     }
   },
   "properties": {
@@ -1114,7 +1138,8 @@
       "additionalProperties": false,
       "properties": {
         "url": {
-          "type": "string"
+          "type": "string",
+          "pattern": "^$|^https?://[^/?#\\s]+(/[^?#\\s]*)?$"
         },
         "existingSecret": {
           "type": "string"
@@ -1224,6 +1249,30 @@
         "key": {
           "type": "string",
           "minLength": 1
+        }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dashboard": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "configMap": {
+              "type": "boolean"
+            },
+            "namespace": {
+              "type": "string"
+            },
+            "labels": {
+              "$ref": "#/definitions/stringMap"
+            },
+            "annotations": {
+              "$ref": "#/definitions/stringMap"
+            }
+          }
         }
       }
     }

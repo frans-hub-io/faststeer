@@ -4,13 +4,15 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 2 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 env:
@@ -31,7 +33,7 @@ env:
   PYTHON_VERSION: "3.13"
   KIND_VERSION: v0.33.0
   KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
-  KUBERNETES_SCHEMA_VERSIONS: 1.36.0
+  KUBERNETES_SCHEMA_VERSIONS: 1.35.0 1.36.0 1.37.0
   NO_MKDOCS_2_WARNING: "1"
   npm_config_fetch_retries: "5"
   npm_config_fetch_retry_mintimeout: "20000"
@@ -45,6 +47,8 @@ jobs:
     timeout-minutes: 5
     outputs:
       workspace: ${{ steps.detect.outputs.workspace }}
+      ui: ${{ steps.detect.outputs.ui }}
+      platform-rev: ${{ steps.detect.outputs.platform-rev }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -57,6 +61,14 @@ jobs:
             echo "workspace=false" >> "$GITHUB_OUTPUT"
             echo "::notice::no Rust workspace yet, Rust and slice jobs are skipped"
           fi
+          if [ -f ui/package.json ]; then
+            echo "ui=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ui=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::no ui/ yet, the UI job is skipped"
+          fi
+          rev=$(sed -n 's/^franshub-[a-z-]* = { git = "https:\/\/github.com\/frans-hub-io\/franshub-platform", rev = "\([0-9a-f]\{40\}\)".*/\1/p' Cargo.toml 2>/dev/null | sort -u)
+          echo "platform-rev=$rev" >> "$GITHUB_OUTPUT"
 
   scripts:
     name: shell and Node scripts
@@ -71,21 +83,37 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
       - name: shellcheck
         run: |
-          shellcheck -x tests/kind/*.sh tests/e2e/cdp-clients/run.sh tests/e2e/security/run.sh images/playwright-server/make-browsers-path.sh .github/scripts/*.sh
+          shellcheck -x tests/kind/*.sh tests/e2e/*/run.sh images/playwright-server/make-browsers-path.sh .github/scripts/*.sh
       - name: node syntax
         run: |
-          for f in tests/e2e/playwright-matrix/slice.mjs tests/e2e/common/*.mjs tests/e2e/cdp-clients/*.mjs tests/e2e/security/*.mjs tests/e2e/security/suites/*.mjs; do
+          for f in tests/e2e/*/*.mjs tests/e2e/security/suites/*.mjs images/playwright-server/*.cjs; do
             node --check "$f"
+          done
+      - name: Playwright server image scripts
+        run: node --test images/playwright-server/test/image.test.cjs
+      - name: FastProof fixture
+        run: node --test tests/e2e/fastproof-fixture/server.test.mjs
+      - name: Playwright server lockfiles match versions.txt
+        run: |
+          for v in $(cat images/playwright-server/versions.txt); do
+            test "$(node -p "require('./images/playwright-server/locks/$v/package-lock.json').packages['node_modules/playwright-core'].version")" = "$v"
           done
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: python syntax
-        run: python -I -m py_compile tests/e2e/cdp-clients/browser_use_cdp.py
+        run: python -I -m py_compile tests/e2e/cdp-clients/browser_use_cdp.py .github/scripts/check-dashboard.py
+      - name: Grafana dashboard
+        run: python -I .github/scripts/check-dashboard.py "$GITHUB_WORKSPACE"
       - name: dry run of the slice
-        run: FASTSTEER_SLICE_DRY_RUN=1 FASTSTEER_OUT_DIR="$RUNNER_TEMP/out" bash tests/kind/slice.sh
+        run: |
+          FASTSTEER_SLICE_DRY_RUN=1 FASTSTEER_OUT_DIR="$RUNNER_TEMP/out" bash tests/kind/slice.sh
+          FASTSTEER_SLICE_DRY_RUN=1 FASTSTEER_PLAYWRIGHT_VERSION=1.63.0 FASTSTEER_KUBERNETES=1.35 FASTSTEER_OUT_DIR="$RUNNER_TEMP/out" bash tests/kind/slice.sh
       - name: dry run of the e2e install
-        run: FASTSTEER_DRY_RUN=1 FASTSTEER_OUT_DIR="$RUNNER_TEMP/out-e2e" bash tests/kind/e2e.sh
+        run: |
+          FASTSTEER_DRY_RUN=1 FASTSTEER_OUT_DIR="$RUNNER_TEMP/out-e2e" bash tests/kind/e2e.sh
+          FASTSTEER_DRY_RUN=1 FASTSTEER_CNI=calico FASTSTEER_OUT_DIR="$RUNNER_TEMP/out-e2e" bash tests/kind/e2e.sh
+          FASTSTEER_DRY_RUN=1 FASTSTEER_CNI=kindnet FASTSTEER_KYVERNO=1 FASTSTEER_WARM_POOL=cdp-chromium=1,playwright-1.65=1 FASTSTEER_OUT_DIR="$RUNNER_TEMP/out-e2e" bash tests/kind/e2e.sh
       - name: dry run of the cluster tests
         run: FASTSTEER_DRY_RUN=1 bash tests/kind/cluster.sh
 
@@ -204,9 +232,109 @@ jobs:
       - run: bash .github/scripts/retry.sh pip install --require-hashes --no-deps -r .github/requirements/docs.txt
       - run: mkdocs build --strict
 
+  images:
+    name: broker and Playwright server images
+    needs: detect
+    if: needs.detect.outputs.workspace == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: build the broker image
+        env:
+          DOCKER_BUILDKIT: "1"
+        run: |
+          docker build \
+            --build-arg VERSION="0.0.0-ci.${GITHUB_RUN_NUMBER}" \
+            --build-arg REVISION="$GITHUB_SHA" \
+            -t faststeer:ci .
+      - name: build the Playwright server images
+        env:
+          DOCKER_BUILDKIT: "1"
+        run: |
+          for v in $(cat images/playwright-server/versions.txt); do
+            docker build -t "faststeer-playwright-server:$v" \
+              --build-arg PLAYWRIGHT_VERSION="$v" --build-arg REVISION="$GITHUB_SHA" images/playwright-server
+          done
+      - name: check the server image contents
+        run: |
+          for v in $(cat images/playwright-server/versions.txt); do
+            docker run --rm --entrypoint /bin/sh "faststeer-playwright-server:$v" -c \
+              'test -x /opt/faststeer/bin/make-browsers-path.sh && test -f /opt/faststeer/bin/run-server.cjs && test -f /opt/faststeer/node_modules/playwright-core/cli.js'
+          done
+      - name: save the images
+        run: |
+          docker save -o "$RUNNER_TEMP/images.tar" faststeer:ci $(sed 's/^/faststeer-playwright-server:/' images/playwright-server/versions.txt)
+          ls -l "$RUNNER_TEMP/images.tar"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: images
+          path: ${{ runner.temp }}/images.tar
+          retention-days: 2
+          compression-level: 1
+
+  ui:
+    name: UI lint, types, unit tests, e2e and axe
+    needs: detect
+    if: needs.detect.outputs.ui == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: faststeer
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          repository: frans-hub-io/franshub-platform
+          ref: ${{ needs.detect.outputs.platform-rev }}
+          path: franshub-platform
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: build ui-shell at the platform rev of Cargo.toml
+        working-directory: franshub-platform/packages/ui-shell
+        env:
+          PLATFORM_REV: ${{ needs.detect.outputs.platform-rev }}
+        run: |
+          test "$(git -C "$GITHUB_WORKSPACE/franshub-platform" rev-parse HEAD)" = "$PLATFORM_REV"
+          npm ci
+          npm run build
+      - name: install
+        working-directory: faststeer/ui
+        run: npm ci
+      - name: lint
+        working-directory: faststeer/ui
+        run: npm run lint
+      - name: typecheck
+        working-directory: faststeer/ui
+        run: npm run typecheck
+      - name: unit tests
+        working-directory: faststeer/ui
+        run: npm test
+      - name: build
+        working-directory: faststeer/ui
+        run: npm run build
+      - name: install the e2e browser
+        working-directory: faststeer/ui
+        run: bash "$GITHUB_WORKSPACE/faststeer/.github/scripts/retry.sh" npx playwright install --with-deps chromium
+      - name: e2e against mocks, with axe
+        working-directory: faststeer/ui
+        run: npm run e2e
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ui-e2e
+          path: faststeer/ui/test-results
+          if-no-files-found: ignore
+          retention-days: 7
+
   kind-slice:
-    name: kind slice (kindnet, Kubernetes 1.36, Playwright 1.65)
-    needs: [detect, rust, helm]
+    name: kind slice (kindnet, Kubernetes 1.36, Playwright 1.65, all browsers, live view)
+    needs: [detect, rust, helm, images]
     if: needs.detect.outputs.workspace == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -225,18 +353,16 @@ jobs:
           bash "$GITHUB_WORKSPACE/.github/scripts/fetch.sh" sha256 "$KIND_SHA256" "$RUNNER_TEMP/kind" \
             "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
           sudo install -m 0755 "$RUNNER_TEMP/kind" /usr/local/bin/kind
-      - name: build the broker image
-        env:
-          DOCKER_BUILDKIT: "1"
-        run: |
-          docker build \
-            --build-arg VERSION="0.0.0-ci.${GITHUB_RUN_NUMBER}" \
-            --build-arg REVISION="$GITHUB_SHA" \
-            -t faststeer:slice .
-      - name: build the Playwright server image
-        run: docker build -t faststeer-playwright-server:1.65.1 --build-arg PLAYWRIGHT_VERSION=1.65.1 images/playwright-server
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: images
+          path: ${{ runner.temp }}/images
+      - name: load the images
+        run: docker load -i "$RUNNER_TEMP/images/images.tar"
       - name: run the slice
         env:
+          FASTSTEER_BROKER_IMAGE: faststeer:ci
+          FASTSTEER_BROWSERS: chromium firefox webkit
           FASTSTEER_OUT_DIR: ${{ runner.temp }}/slice-out
         run: bash tests/kind/slice.sh
       - if: always()
@@ -272,7 +398,7 @@ jobs:
 
   kind-cluster-tests:
     name: kind cluster tests of the Kubernetes backend (Cilium, egress probe enforced)
-    needs: [detect, rust]
+    needs: [detect, rust, images]
     if: needs.detect.outputs.workspace == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -296,23 +422,22 @@ jobs:
           bash "$GITHUB_WORKSPACE/.github/scripts/fetch.sh" sha256 "$KIND_SHA256" "$RUNNER_TEMP/kind" \
             "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
           sudo install -m 0755 "$RUNNER_TEMP/kind" /usr/local/bin/kind
-      - name: build the broker image
-        env:
-          DOCKER_BUILDKIT: "1"
-        run: |
-          docker build \
-            --build-arg VERSION="0.0.0-ci.${GITHUB_RUN_NUMBER}" \
-            --build-arg REVISION="$GITHUB_SHA" \
-            -t faststeer:cluster .
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: images
+          path: ${{ runner.temp }}/images
+      - name: load the images
+        run: docker load -i "$RUNNER_TEMP/images/images.tar"
       - name: run the cluster tests
         env:
+          FASTSTEER_BROKER_IMAGE: faststeer:ci
           FASTSTEER_CNI: cilium
           FASTSTEER_POD_ROUTE: "1"
         run: bash tests/kind/cluster.sh
 
   kind-e2e:
-    name: kind e2e, CDP clients and security suites (Cilium)
-    needs: [detect, rust, helm]
+    name: kind e2e, Playwright, CDP clients, security and FastProof suites (Cilium)
+    needs: [detect, rust, helm, images]
     if: needs.detect.outputs.workspace == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -334,18 +459,15 @@ jobs:
           bash "$GITHUB_WORKSPACE/.github/scripts/fetch.sh" sha256 "$KIND_SHA256" "$RUNNER_TEMP/kind" \
             "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
           sudo install -m 0755 "$RUNNER_TEMP/kind" /usr/local/bin/kind
-      - name: build the broker image
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: images
+          path: ${{ runner.temp }}/images
+      - name: load the images
+        run: docker load -i "$RUNNER_TEMP/images/images.tar"
+      - name: install, then run the Playwright, CDP client, security and FastProof suites
         env:
-          DOCKER_BUILDKIT: "1"
-        run: |
-          docker build \
-            --build-arg VERSION="0.0.0-ci.${GITHUB_RUN_NUMBER}" \
-            --build-arg REVISION="$GITHUB_SHA" \
-            -t faststeer:e2e .
-      - name: build the Playwright server image
-        run: docker build -t faststeer-playwright-server:1.65.1 --build-arg PLAYWRIGHT_VERSION=1.65.1 images/playwright-server
-      - name: install, then run the CDP client and security suites
-        env:
+          FASTSTEER_BROKER_IMAGE: faststeer:ci
           FASTSTEER_CNI: cilium
           FASTSTEER_OUT_DIR: ${{ runner.temp }}/e2e-out
         run: bash tests/kind/e2e.sh
@@ -354,5 +476,149 @@ jobs:
         with:
           name: e2e-out
           path: ${{ runner.temp }}/e2e-out
+          if-no-files-found: ignore
+          retention-days: 7
+
+  kind-matrix:
+    name: kind slice (Kubernetes ${{ matrix.kubernetes }}, Playwright ${{ matrix.playwright }})
+    needs: [detect, helm, images]
+    if: needs.detect.outputs.workspace == 'true' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        playwright: [1.63.0, 1.64.1, 1.65.1]
+        kubernetes: ["1.35", "1.36", "1.37"]
+        exclude:
+          - playwright: 1.65.1
+            kubernetes: "1.36"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: install kind
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/fetch.sh" sha256 "$KIND_SHA256" "$RUNNER_TEMP/kind" \
+            "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          sudo install -m 0755 "$RUNNER_TEMP/kind" /usr/local/bin/kind
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: images
+          path: ${{ runner.temp }}/images
+      - name: load the images
+        run: docker load -i "$RUNNER_TEMP/images/images.tar"
+      - name: run the slice
+        env:
+          FASTSTEER_BROKER_IMAGE: faststeer:ci
+          FASTSTEER_PLAYWRIGHT_VERSION: ${{ matrix.playwright }}
+          FASTSTEER_KUBERNETES: ${{ matrix.kubernetes }}
+          FASTSTEER_BROWSERS: ${{ matrix.kubernetes == '1.36' && 'chromium firefox webkit' || 'chromium' }}
+          FASTSTEER_OUT_DIR: ${{ runner.temp }}/slice-out
+        run: bash tests/kind/slice.sh
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: slice-out-${{ matrix.playwright }}-${{ matrix.kubernetes }}
+          path: ${{ runner.temp }}/slice-out
+          if-no-files-found: ignore
+          retention-days: 7
+
+  kind-calico:
+    name: kind e2e (Calico, nightly)
+    needs: [detect, helm, images]
+    if: needs.detect.outputs.workspace == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: install kind
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/fetch.sh" sha256 "$KIND_SHA256" "$RUNNER_TEMP/kind" \
+            "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          sudo install -m 0755 "$RUNNER_TEMP/kind" /usr/local/bin/kind
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: images
+          path: ${{ runner.temp }}/images
+      - name: load the images
+        run: docker load -i "$RUNNER_TEMP/images/images.tar"
+      - name: install with Calico, then run every suite
+        env:
+          FASTSTEER_BROKER_IMAGE: faststeer:ci
+          FASTSTEER_CNI: calico
+          FASTSTEER_KIND_CLUSTER: faststeer-calico
+          FASTSTEER_OUT_DIR: ${{ runner.temp }}/calico-out
+        run: bash tests/kind/e2e.sh
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: calico-out
+          path: ${{ runner.temp }}/calico-out
+          if-no-files-found: ignore
+          retention-days: 7
+
+  kind-kyverno:
+    name: kind under Kyverno and Pod Security restricted (warm pool on)
+    needs: [detect, helm, images]
+    if: needs.detect.outputs.workspace == 'true' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: install kind
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/fetch.sh" sha256 "$KIND_SHA256" "$RUNNER_TEMP/kind" \
+            "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          sudo install -m 0755 "$RUNNER_TEMP/kind" /usr/local/bin/kind
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: images
+          path: ${{ runner.temp }}/images
+      - name: load the images
+        run: docker load -i "$RUNNER_TEMP/images/images.tar"
+      - name: install under Kyverno, then run the Playwright and CDP client suites
+        env:
+          FASTSTEER_BROKER_IMAGE: faststeer:ci
+          FASTSTEER_CNI: kindnet
+          FASTSTEER_KYVERNO: "1"
+          FASTSTEER_WARM_POOL: cdp-chromium=1,playwright-1.65=1
+          FASTSTEER_SUITES: playwright clients
+          FASTSTEER_KIND_CLUSTER: faststeer-kyverno
+          FASTSTEER_OUT_DIR: ${{ runner.temp }}/kyverno-out
+        run: bash tests/kind/e2e.sh
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: kyverno-out
+          path: ${{ runner.temp }}/kyverno-out
           if-no-files-found: ignore
           retention-days: 7

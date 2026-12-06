@@ -36,9 +36,9 @@ spec:
       expression: {{ $images | toJson | quote }}
   validations:
     - expression: {{ printf "has(object.metadata.name) && object.metadata.name.startsWith('fs-')" | quote }}
-      message: session pods are named fs-<id>
-    - expression: {{ printf "has(object.metadata.labels) && 'app.kubernetes.io/managed-by' in object.metadata.labels && object.metadata.labels['app.kubernetes.io/managed-by'] == 'faststeer' && '%s/session' in object.metadata.labels && object.metadata.labels['%s/session'] == 'true' && '%s/schema' in object.metadata.labels && '%s/instance' in object.metadata.labels && object.metadata.labels['%s/instance'] == %s && ('%s/probe' in object.metadata.labels || ('%s/team' in object.metadata.labels && '%s/session-id' in object.metadata.labels))" $lbl $lbl $lbl $lbl $lbl (include "faststeer.sessionInstance" . | squote) $lbl $lbl $lbl | quote }}
-      message: session pods need the managed-by, session, schema, instance and team or probe labels of this installation
+      message: session pods are named fs-<id> or fs-warm-<hash>-<n>
+    - expression: {{ printf "has(object.metadata.labels) && 'app.kubernetes.io/managed-by' in object.metadata.labels && object.metadata.labels['app.kubernetes.io/managed-by'] == 'faststeer' && '%s/session' in object.metadata.labels && object.metadata.labels['%s/session'] == 'true' && '%s/schema' in object.metadata.labels && '%s/instance' in object.metadata.labels && object.metadata.labels['%s/instance'] == %s && ('%s/probe' in object.metadata.labels || ('%s/team' in object.metadata.labels && '%s/session-id' in object.metadata.labels) || (request.operation == 'CREATE' && '%s/warm' in object.metadata.labels && object.metadata.labels['%s/warm'] == 'true' && !('%s/team' in object.metadata.labels) && !('%s/session-id' in object.metadata.labels)))" $lbl $lbl $lbl $lbl $lbl (include "faststeer.sessionInstance" . | squote) $lbl $lbl $lbl $lbl $lbl $lbl $lbl | quote }}
+      message: session pods need the managed-by, session, schema and instance labels of this installation and either the team and session-id labels, the probe label, or the warm label without a team
     - expression: {{ printf "object.spec.serviceAccountName == %s" ($.Values.sessions.serviceAccount.name | default "faststeer-session" | squote) | quote }}
       message: session pods run as the session service account
     - expression: {{ "has(object.spec.automountServiceAccountToken) && object.spec.automountServiceAccountToken == false" | quote }}

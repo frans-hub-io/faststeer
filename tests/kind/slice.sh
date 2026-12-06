@@ -3,17 +3,20 @@ set -euo pipefail
 
 here=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repo=$(CDPATH='' cd -- "$here/../.." && pwd)
+. "$here/lib.sh"
 
 CLUSTER=${FASTSTEER_KIND_CLUSTER:-faststeer-slice}
 NAMESPACE=${FASTSTEER_NAMESPACE:-faststeer}
 RELEASE=${FASTSTEER_RELEASE:-faststeer}
 LOCAL_PORT=${FASTSTEER_LOCAL_PORT:-18080}
 BROKER_IMAGE=${FASTSTEER_BROKER_IMAGE:-faststeer:slice}
-SERVER_IMAGE=${FASTSTEER_SERVER_IMAGE:-faststeer-playwright-server:1.65.1}
-PLAYWRIGHT_IMAGE=${FASTSTEER_PLAYWRIGHT_IMAGE:-mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579}
+SERVER_IMAGE=${FASTSTEER_SERVER_IMAGE:-faststeer-playwright-server:$PLAYWRIGHT_VERSION}
 KIND_CONFIG=${FASTSTEER_KIND_CONFIG:-$here/kind-kindnet.yaml}
+NODE_IMAGE=${FASTSTEER_KIND_NODE_IMAGE:-}
 KEEP_CLUSTER=${FASTSTEER_KEEP_CLUSTER:-0}
-DRY_RUN=${FASTSTEER_SLICE_DRY_RUN:-0}
+DRY_RUN=${FASTSTEER_SLICE_DRY_RUN:-${FASTSTEER_DRY_RUN:-0}}
+LIVE_VIEW=${FASTSTEER_LIVE_VIEW:-1}
+BROWSERS=${FASTSTEER_BROWSERS:-chromium}
 OUT_DIR=${FASTSTEER_OUT_DIR:-$repo/tests/kind/out}
 CHART=$repo/deploy/helm/faststeer
 MATRIX=$repo/tests/e2e/playwright-matrix
@@ -87,9 +90,13 @@ if [ "$DRY_RUN" != "1" ]; then
   done
 fi
 
-log "kind cluster $CLUSTER"
+log "kind cluster $CLUSTER${NODE_IMAGE:+ ($NODE_IMAGE)}"
 if [ "$DRY_RUN" = "1" ] || ! kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then
-  run kind create cluster --name "$CLUSTER" --config "$KIND_CONFIG" --wait 120s
+  if [ -n "$NODE_IMAGE" ]; then
+    run kind create cluster --name "$CLUSTER" --config "$KIND_CONFIG" --image "$NODE_IMAGE" --wait 120s
+  else
+    run kind create cluster --name "$CLUSTER" --config "$KIND_CONFIG" --wait 120s
+  fi
   created_cluster=1
 fi
 run kubectl config use-context "kind-$CLUSTER"
@@ -98,9 +105,13 @@ run kubectl wait --for=condition=Ready node --all --timeout=120s
 for image in "$BROKER_IMAGE" "$SERVER_IMAGE"; do
   run kind load docker-image "$image" --name "$CLUSTER"
 done
-for node in $(kind get nodes --name "$CLUSTER"); do
-  run bash "$repo/.github/scripts/retry.sh" docker exec "$node" crictl pull "$PLAYWRIGHT_IMAGE"
-done
+if [ "$DRY_RUN" = "1" ]; then
+  printf 'dry-run: crictl pull on every node of %s: %s\n' "$CLUSTER" "$PLAYWRIGHT_IMAGE"
+else
+  for node in $(kind get nodes --name "$CLUSTER"); do
+    bash "$repo/.github/scripts/retry.sh" docker exec "$node" crictl pull "$PLAYWRIGHT_IMAGE"
+  done
+fi
 
 log "token"
 token="fst_$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
@@ -110,10 +121,24 @@ run kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | run kubectl
 run kubectl -n "$NAMESPACE" create secret generic faststeer-slice-tokens \
   --from-file=tokens="$workdir/tokens" --dry-run=client -o yaml | run kubectl apply -f -
 
-log "helm install"
+live_view=false
+if [ "$LIVE_VIEW" = "1" ]; then
+  live_view=true
+fi
+{
+  printf 'config:\n  playwright:\n    liveView: %s\n    versions:\n' "$live_view"
+  printf '      - minor: "%s"\n        image: %s\n        serverImage: %s\n' "$PLAYWRIGHT_MINOR" "$PLAYWRIGHT_IMAGE" "$SERVER_IMAGE"
+  printf '        browsers: [chromium, firefox, webkit]\n        channels: [chromium, chromium-headless-shell]\n        runAsUser: 1001\n'
+} > "$workdir/version-values.yaml"
+if [ "$DRY_RUN" = "1" ]; then
+  cat "$workdir/version-values.yaml"
+fi
+
+log "helm install (Playwright $PLAYWRIGHT_VERSION, live view $live_view)"
 run helm upgrade --install "$RELEASE" "$CHART" \
   --namespace "$NAMESPACE" \
   --values "$here/slice-values.yaml" \
+  --values "$workdir/version-values.yaml" \
   --set-string "image.repository=${BROKER_IMAGE%%:*}" \
   --set-string "image.tag=${BROKER_IMAGE##*:}" \
   --wait --timeout 180s
@@ -144,7 +169,9 @@ run env \
   FASTSTEER_TOKEN="$token" \
   FASTSTEER_TEAM=web \
   FASTSTEER_SESSIONS_NAMESPACE="$NAMESPACE" \
-  FASTSTEER_EXPECT_MINOR=1.65 \
+  FASTSTEER_EXPECT_MINOR="$PLAYWRIGHT_MINOR" \
+  FASTSTEER_EXPECT_LIVE_VIEW="$LIVE_VIEW" \
+  FASTSTEER_BROWSERS="$BROWSERS" \
   FASTSTEER_POD_GONE_SECONDS=5 \
   FASTSTEER_OUT_DIR="$OUT_DIR" \
   node "$MATRIX/slice.mjs"

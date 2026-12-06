@@ -3,6 +3,7 @@ import {
 } from '../../common/lib.mjs';
 
 const evil = 'https://evil.example';
+const allowMissing = process.env.FASTSTEER_ALLOW_MISSING_ROUTES === '1';
 const session = await createCdpSession({ ref: 'fs-n9' });
 const podNames = () => new Set(sessionPods().map((p) => p.metadata.name));
 const createdByRefusals = [];
@@ -24,8 +25,8 @@ for (const [path, headers] of sockets) {
     baseline = await upgrade(baseUrl, path, headers);
     assert(baseline.status !== 403 && baseline.status !== 421, `baseline status ${baseline.status}`);
   });
-  if (baseline && baseline.status === 404 && path.endsWith('/screencast')) {
-    skip(`FS-N9 ${shown} refuses a foreign Origin`, 'the live view socket is not implemented yet');
+  if (baseline && baseline.status === 404 && path.endsWith('/screencast') && allowMissing) {
+    skip(`FS-N9 ${shown} refuses a foreign Origin`, 'the live view socket is not implemented in this build');
     continue;
   }
   const beforeRefusals = podNames();
@@ -44,10 +45,11 @@ for (const [path, headers] of sockets) {
 
 await step('FS-N9 /mcp refuses a foreign Origin', async () => {
   const probe = await rawRequest(baseUrl, 'POST', '/mcp', { ...auth, 'Content-Type': 'application/json' }, '{}');
-  if (probe.status === 404) {
-    console.log('# /mcp is not implemented yet');
+  if (probe.status === 404 && allowMissing) {
+    console.log('# /mcp is not implemented in this build');
     return;
   }
+  assert(probe.status !== 404, '/mcp answered 404');
   const res = await rawRequest(baseUrl, 'POST', '/mcp', { ...auth, 'Content-Type': 'application/json', Origin: evil }, '{}');
   assert(res.status === 403, `status ${res.status}`);
 });

@@ -1,0 +1,66 @@
+suite: Grafana dashboard ConfigMap
+templates:
+  - templates/dashboard.yaml
+release:
+  name: fs
+  namespace: qa
+values:
+  - ../ci/minimal-values.yaml
+tests:
+  - it: is not rendered by default
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: carries the dashboard with the sidecar label when switched on
+    set:
+      metrics.dashboard.configMap: true
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: ConfigMap
+      - equal:
+          path: metadata.name
+          value: fs-faststeer-dashboard
+      - equal:
+          path: metadata.namespace
+          value: qa
+      - equal:
+          path: metadata.labels.grafana_dashboard
+          value: "1"
+      - matchRegex:
+          path: data["faststeer-dashboard.json"]
+          pattern: '"uid": "faststeer-overview"'
+      - matchRegex:
+          path: data["faststeer-dashboard.json"]
+          pattern: '"name": "datasource"'
+      - matchRegex:
+          path: data["faststeer-dashboard.json"]
+          pattern: faststeer_sessions_active
+
+  - it: goes to the Grafana namespace with custom labels and annotations
+    set:
+      metrics.dashboard.configMap: true
+      metrics.dashboard.namespace: monitoring
+      metrics.dashboard.labels:
+        grafana_dashboard: "1"
+        team: platform
+      metrics.dashboard.annotations:
+        grafana_folder: Browsers
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: monitoring
+      - equal:
+          path: metadata.labels.team
+          value: platform
+      - equal:
+          path: metadata.annotations.grafana_folder
+          value: Browsers
+
+  - it: rejects unknown dashboard keys
+    set:
+      metrics.dashboard.folder: x
+    asserts:
+      - failedTemplate: {}

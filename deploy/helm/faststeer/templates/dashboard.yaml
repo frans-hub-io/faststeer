@@ -1,0 +1,20 @@
+{{- if .Values.metrics.dashboard.configMap }}
+{{- $d := .Values.metrics.dashboard -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "faststeer.fullname" . }}-dashboard
+  namespace: {{ default .Release.Namespace $d.namespace }}
+  labels:
+    {{- include "faststeer.labels" . | nindent 4 }}
+    {{- with $d.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with $d.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  faststeer-dashboard.json: |-
+    {{- .Files.Get "dashboards/faststeer-dashboard.json" | trim | nindent 4 }}
+{{- end }}

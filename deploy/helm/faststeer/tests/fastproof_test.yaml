@@ -1,0 +1,115 @@
+suite: FastProof signals
+templates:
+  - templates/validate.yaml
+  - templates/configmap.yaml
+  - templates/deployment.yaml
+release:
+  name: fs
+  namespace: qa
+values:
+  - ../ci/minimal-values.yaml
+tests:
+  - it: is off by default
+    template: templates/configmap.yaml
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: "fastproof:"
+
+  - it: writes the URL and the token file into the config
+    template: templates/configmap.yaml
+    set:
+      fastproof.url: https://fastproof.example.com
+      fastproof.existingSecret: fastproof-token
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "fastproof:\\n  tokenFile: /etc/faststeer/fastproof/token\\n  url: https://fastproof.example.com"
+
+  - it: mounts only the token key of the existing Secret, read-only, and points the broker at it
+    template: templates/deployment.yaml
+    set:
+      fastproof.url: https://fastproof.example.com
+      fastproof.existingSecret: fastproof-token
+      fastproof.secretKey: api-token
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FASTSTEER_FASTPROOF_TOKEN_FILE
+            value: /etc/faststeer/fastproof/token
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: fastproof
+            mountPath: /etc/faststeer/fastproof
+            readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: fastproof
+            secret:
+              secretName: fastproof-token
+              defaultMode: 0440
+              items:
+                - key: api-token
+                  path: token
+
+  - it: never passes the token as an environment value
+    template: templates/deployment.yaml
+    set:
+      fastproof.url: https://fastproof.example.com
+      fastproof.existingSecret: fastproof-token
+    asserts:
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].env[?(@.name == "FASTSTEER_FASTPROOF_TOKEN_FILE")].value
+          pattern: "^[^/]"
+
+  - it: refuses a URL without the token Secret
+    template: templates/validate.yaml
+    set:
+      fastproof.url: https://fastproof.example.com
+    asserts:
+      - failedTemplate:
+          errorPattern: "fastproof.url needs fastproof.existingSecret"
+
+  - it: refuses a URL that is not http or https
+    template: templates/validate.yaml
+    set:
+      fastproof.url: ftp://fastproof.example.com
+      fastproof.existingSecret: fastproof-token
+    asserts:
+      - failedTemplate: {}
+
+  - it: accepts a project per team and in the defaults
+    template: templates/configmap.yaml
+    set:
+      config.defaults.fastproofProject: browsers
+      teams:
+        - name: web
+          fastproofProject: web-e2e
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "fastproofProject: browsers"
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "fastproofProject: web-e2e"
+
+  - it: takes broker egress rules for FastProof in the core shape
+    template: templates/configmap.yaml
+    set:
+      config.fastproof.egressAllow:
+        - cidr: 198.51.100.10/32
+          ports: [443]
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "egressAllow:\\n  - cidr: 198.51.100.10/32\\n    ports:\\n    - 443"
+
+  - it: rejects broker egress rules given as plain strings
+    template: templates/validate.yaml
+    set:
+      config.fastproof.egressAllow: ["198.51.100.10/32"]
+    asserts:
+      - failedTemplate: {}
