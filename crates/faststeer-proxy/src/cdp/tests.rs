@@ -590,7 +590,7 @@ fn ws_base_forms() {
 #[test]
 fn rewrites_version() {
     let body = br#"{"Browser":"HeadlessChrome/159.0.8154.6","Protocol-Version":"1.3",
-        "webSocketDebuggerUrl":"ws://192.0.2.10:9222/devtools/browser/a07e2f6c-64f7-4675-a4a1-71581d8463ce"}"#;
+        "webSocketDebuggerUrl":"ws://192.0.2.10:6000/devtools/browser/a07e2f6c-64f7-4675-a4a1-71581d8463ce"}"#;
     let out: Value = serde_json::from_slice(&rewrite_discovery(body, &base()).unwrap()).unwrap();
     assert_eq!(
         out["webSocketDebuggerUrl"],
@@ -602,9 +602,9 @@ fn rewrites_version() {
 
 #[test]
 fn rewrites_list_with_token_form() {
-    let body = br#"[{"description":"","devtoolsFrontendUrl":"https://chrome-devtools-frontend.appspot.com/serve_rev/@x/inspector.html?ws=192.0.2.10:9222/devtools/page/2C10",
+    let body = br#"[{"description":"","devtoolsFrontendUrl":"https://chrome-devtools-frontend.appspot.com/serve_rev/@x/inspector.html?ws=192.0.2.10:6000/devtools/page/2C10",
         "devtoolsFrontendUrlCompat":"x","id":"2C102082BC053A72A8D6C000A42B9652","title":"about:blank","type":"page","url":"about:blank",
-        "webSocketDebuggerUrl":"ws://192.0.2.10:9222/devtools/page/2C102082BC053A72A8D6C000A42B9652"},
+        "webSocketDebuggerUrl":"ws://192.0.2.10:6000/devtools/page/2C102082BC053A72A8D6C000A42B9652"},
         {"id":"B","type":"service_worker","url":"https://example.com/sw.js"}]"#;
     let b: url::Url = format!("{}/t/fss_abc", base()).parse().unwrap();
     let out: Value = serde_json::from_slice(&rewrite_discovery(body, &b).unwrap()).unwrap();
@@ -622,16 +622,16 @@ fn rewrites_list_with_token_form() {
 #[test]
 fn unexpected_urls_are_removed() {
     for u in [
-        json!("http://192.0.2.10:9222/devtools/page/X"),
-        json!("wss://192.0.2.10:9222/devtools/page/X"),
-        json!("ws://192.0.2.10:9222/other/page/X"),
-        json!("ws://192.0.2.10:9222/devtools/"),
-        json!("ws://192.0.2.10:9222/devtools/../json"),
-        json!("ws://192.0.2.10:9222/devtools/page//X"),
-        json!("ws://192.0.2.10:9222/devtools/page/X?ws=1"),
-        json!("ws://192.0.2.10:9222/devtools/page/X#f"),
-        json!("ws://192.0.2.10:9222/devtools/page/%2e%2e"),
-        json!("ws://192.0.2.10:9222"),
+        json!("http://192.0.2.10:6000/devtools/page/X"),
+        json!("wss://192.0.2.10:6000/devtools/page/X"),
+        json!("ws://192.0.2.10:6000/other/page/X"),
+        json!("ws://192.0.2.10:6000/devtools/"),
+        json!("ws://192.0.2.10:6000/devtools/../json"),
+        json!("ws://192.0.2.10:6000/devtools/page//X"),
+        json!("ws://192.0.2.10:6000/devtools/page/X?ws=1"),
+        json!("ws://192.0.2.10:6000/devtools/page/X#f"),
+        json!("ws://192.0.2.10:6000/devtools/page/%2e%2e"),
+        json!("ws://192.0.2.10:6000"),
         json!(1),
         json!(null),
     ] {
@@ -672,4 +672,162 @@ fn new_url_decoding() {
     assert_eq!(decode_new_url("%66ile:").as_deref(), Some("file:"));
     assert_eq!(decode_new_url("%ff"), None);
     assert_eq!(decode_new_url("").as_deref(), Some(""));
+}
+
+/// S1-03: navigations and `/json/new` to the pod's own host are refused whatever the port and the
+/// spelling.
+#[test]
+fn s1_03_navigation_to_the_pods_own_host_is_blocked() {
+    const LOCAL: &[&str] = &[
+        "http://127.0.0.1:6000/json/version",
+        "http://127.0.0.1:9222/json/new?file:///etc/passwd",
+        "http://127.1.2.3/",
+        "http://0x7f.1:9223/",
+        "http://2130706433/",
+        "http://0177.0.0.1/",
+        "http://localhost:9222/",
+        "http://LOCALHOST./",
+        "https://a.b.localhost/",
+        "http://0.0.0.0:9222/",
+        "http://0/",
+        "http://[::1]:9222/",
+        "http://[::]/",
+        "http://[::ffff:127.0.0.1]:9222/",
+        "http://[::ffff:7f00:1]/",
+        "http://[fe80::1]/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://169.254.20.10:53/",
+        " http://127.0.0.1/",
+    ];
+    for u in LOCAL {
+        for m in ["Page.navigate", "Target.createTarget"] {
+            let v = check(m, json!({ "url": u }));
+            assert_eq!(
+                blocked(&v),
+                Some((
+                    if m == "Page.navigate" {
+                        "Page.navigate"
+                    } else {
+                        "Target.createTarget"
+                    },
+                    LOCAL_HOST_REASON
+                )),
+                "{m} {u}"
+            );
+        }
+        assert_eq!(check_url(u).unwrap_err(), LOCAL_HOST_REASON, "{u}");
+    }
+    for u in [
+        "http://198.51.100.7:9222/",
+        "https://localhost.example.com/",
+        "https://example.com/localhost",
+        "http://[2001:db8::1]/",
+        "http://10.0.0.1/",
+        "about:blank",
+    ] {
+        assert!(check_url(u).is_ok(), "{u}");
+    }
+}
+
+/// S1-07: `Input.dispatchDragEvent` gets the `DOM.setFileInputFiles` rule (files only under
+/// `/tmp/`); a drag without files is forwarded (Playwright's drag and drop).
+#[test]
+fn s1_07_drag_event_files_are_limited_to_tmp() {
+    let m = "Input.dispatchDragEvent";
+    for files in [
+        json!(["/etc/passwd"]),
+        json!(["/tmp/ok.txt", "/proc/self/environ"]),
+        json!(["/tmp/../etc/passwd"]),
+        json!(["tmp/x"]),
+        json!([1]),
+        json!("/tmp/x"),
+        json!({"0": "/etc/passwd"}),
+    ] {
+        let p = json!({"type": "drop", "x": 1, "y": 1, "data": {"items": [], "files": files, "dragOperationsMask": 1}});
+        assert_eq!(
+            blocked(&check(m, p)),
+            Some((m, "Input.dispatchDragEvent accepts only files under /tmp/")),
+            "{files}"
+        );
+    }
+    for data in [json!(1), json!("x"), json!([])] {
+        assert!(blocked(&check(m, json!({"type": "drop", "data": data}))).is_some());
+    }
+    for p in [
+        json!({"type": "dragEnter", "x": 1, "y": 1, "data": {"items": [{"mimeType": "text/plain", "data": "x"}], "dragOperationsMask": 1}}),
+        json!({"type": "drop", "x": 1, "y": 1, "data": {"items": [], "files": [], "dragOperationsMask": 1}}),
+        json!({"type": "drop", "x": 1, "y": 1, "data": {"items": [], "files": null, "dragOperationsMask": 1}}),
+        json!({"type": "drop", "x": 1, "y": 1, "data": {"items": [], "files": ["/tmp/upload/a.txt"], "dragOperationsMask": 1}}),
+        json!({"type": "dragCancel", "x": 1, "y": 1}),
+    ] {
+        assert_eq!(check(m, p.clone()), Verdict::Forward, "{p}");
+    }
+    assert!(
+        blocked(&check(
+            "input.DISPATCHDRAGEVENT",
+            json!({"data": {"files": ["/etc/passwd"]}})
+        ))
+        .is_some()
+    );
+}
+
+/// S1-07: a URL that `Fetch.continueRequest` (or the older `Network.continueInterceptedRequest`)
+/// rewrites a request to must pass the navigation policy and must not point at the pod.
+/// Requests continued as they are, and rewrites to ordinary sites (Playwright's
+/// `route.continue({url})`), pass.
+#[test]
+fn s1_07_request_rewrites_toward_the_pod_are_blocked() {
+    for m in [
+        "Fetch.continueRequest",
+        "Network.continueInterceptedRequest",
+    ] {
+        for u in [
+            "http://127.0.0.1:9222/json/new?file:///etc/passwd",
+            "http://localhost:6000/json/new",
+            "http://[::1]:9223/json/new",
+            "file:///etc/passwd",
+            "chrome://version",
+        ] {
+            let v = check(m, json!({"requestId": "r1", "url": u, "method": "PUT"}));
+            assert_eq!(blocked(&v).map(|b| b.0), Some(m), "{m} {u}");
+        }
+        assert!(blocked(&check(m, json!({"requestId": "r1", "url": 7}))).is_some());
+        assert_eq!(
+            check(m, json!({"requestId": "r1", "method": "PUT"})),
+            Verdict::Forward
+        );
+        assert_eq!(
+            check(
+                m,
+                json!({"requestId": "r1", "url": "https://example.com/other", "method": "POST"})
+            ),
+            Verdict::Forward
+        );
+    }
+}
+
+/// Methods the review (I-03) and the proxy author flagged: absent or refused in today's headless
+/// shell, unfiltered in a full Chrome. Playwright and Puppeteer connect flows use none of them.
+#[test]
+fn s1_info_methods_are_denied() {
+    for (m, canonical) in [
+        ("Network.loadNetworkResource", "Network.loadNetworkResource"),
+        ("Target.openDevTools", "Target.openDevTools"),
+        (
+            "Browser.executeBrowserCommand",
+            "Browser.executeBrowserCommand",
+        ),
+        ("Extensions.loadUnpacked", "Extensions.*"),
+        ("extensions.getStorageItems", "Extensions.*"),
+        ("PWA.install", "PWA.*"),
+        ("pwa.launch", "PWA.*"),
+    ] {
+        assert_eq!(
+            blocked(&check(m, json!({}))).map(|b| b.0),
+            Some(canonical),
+            "{m}"
+        );
+    }
+    assert_eq!(check("PWAX.install", json!({})), Verdict::Forward);
+    assert_eq!(check("Network.enable", json!({})), Verdict::Forward);
 }

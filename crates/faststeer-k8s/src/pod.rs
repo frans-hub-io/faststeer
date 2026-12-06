@@ -23,6 +23,25 @@ pub const SERVER_INIT_CONTAINER: &str = "playwright-server";
 pub const PLAYWRIGHT_PORT_NAME: &str = "playwright";
 /// Name of the DevTools port.
 pub const CDP_PORT_NAME: &str = "cdp";
+/// The DevTools port of CDP session pods (S1-03): Chrome listens on it on every address, and it
+/// is the port the broker dials, the probes check and the NetworkPolicy opens.
+///
+/// It must be on Chrome's restricted-port list (`net/base/port_util.cc`, `ERR_UNSAFE_PORT`), so
+/// nothing that runs inside the browser can load, fetch or WebSocket-connect to the DevTools
+/// endpoint, whatever the host. 6000 (X11) has been on the list since the first Chrome release
+/// and is not privileged. The image's own entrypoint (chromedp `run.sh`: socat on 9222 to Chrome
+/// on 9223) is overridden by the flags the builder appends last (Chrome takes the last value of
+/// a switch), so its socat forwards to a closed port.
+pub const DEVTOOLS_PORT: u16 = 6000;
+/// Chrome switches `cdp.args` must not set: they would move the DevTools listener off
+/// [`DEVTOOLS_PORT`], allow restricted ports again, or allow page origins on the DevTools socket.
+pub const FORBIDDEN_CDP_SWITCHES: &[&str] = &[
+    "explicitly-allowed-ports",
+    "remote-debugging-port",
+    "remote-debugging-address",
+    "remote-debugging-pipe",
+    "remote-allow-origins",
+];
 /// DevTools HTTP endpoint that answers once the browser accepts connections.
 pub const CDP_VERSION_PATH: &str = "/json/version";
 /// Starts the headless shell of a Playwright image (`cdp.fromPlaywright`); the revision in the
@@ -44,11 +63,29 @@ pub enum PodBuildError {
     /// A configuration this build does not support yet.
     #[error("{0} is not supported in this build")]
     Unsupported(&'static str),
+    /// `cdp.args` sets a switch of [`FORBIDDEN_CDP_SWITCHES`].
+    #[error("cdp.args must not set --{0}")]
+    ForbiddenSwitch(&'static str),
+}
+
+/// The switch of [`FORBIDDEN_CDP_SWITCHES`] that `arg` sets, if any. Chrome on Linux takes
+/// `--name`, `-name`, `--name=value` and `-name=value`, and matches names exactly; this matches
+/// them without regard to ASCII case too.
+pub fn forbidden_cdp_switch(arg: &str) -> Option<&'static str> {
+    let a = arg.trim();
+    let name = a.strip_prefix("--").or_else(|| a.strip_prefix('-'))?;
+    let name = name.split('=').next().unwrap_or_default();
+    FORBIDDEN_CDP_SWITCHES
+        .iter()
+        .copied()
+        .find(|f| f.eq_ignore_ascii_case(name))
 }
 
 /// The pod of a session: §6.1 for Playwright (without the live-view init container in this
 /// build), §6.2 for CDP (the image's own entrypoint, or the Playwright image's headless shell
-/// with `cdp.fromPlaywright`; ready once `/json/version` answers). `now` becomes the initial `idle-since` annotation. Team placement
+/// with `cdp.fromPlaywright`; ready once `/json/version` answers). CDP pods listen on
+/// [`DEVTOOLS_PORT`] whatever `spec.image.port` says; `cdp.args` must not set a switch of
+/// [`FORBIDDEN_CDP_SWITCHES`]. `now` becomes the initial `idle-since` annotation. Team placement
 /// (runtime class, priority class, node selector, tolerations) comes from the team policy, or
 /// from `defaults` when the team is not configured.
 pub fn build_session_pod(
@@ -121,17 +158,20 @@ pub fn build_session_pod(
             }
         }
         SessionKind::Cdp => {
+            if let Some(f) = cfg.cdp.args.iter().find_map(|a| forbidden_cdp_switch(a)) {
+                return Err(PodBuildError::ForbiddenSwitch(f));
+            }
             let mut args = vec!["--user-data-dir=/tmp/profile".to_string()];
             args.extend(cfg.cdp.args.iter().cloned());
+            args.push("--remote-debugging-address=0.0.0.0".into());
+            args.push(format!("--remote-debugging-port={DEVTOOLS_PORT}"));
             let (command, args) = if cfg.cdp.from_playwright.is_some() {
                 let mut a = strings(&[
                     "-c",
                     PLAYWRIGHT_HEADLESS_SHELL_SCRIPT,
                     "headless-shell",
                     "--no-sandbox",
-                    "--remote-debugging-address=0.0.0.0",
                 ]);
-                a.push(format!("--remote-debugging-port={}", img.port));
                 a.extend(args);
                 (Some(strings(&["/bin/sh"])), a)
             } else {
@@ -143,16 +183,18 @@ pub fn build_session_pod(
                 image_pull_policy: Some("IfNotPresent".into()),
                 command,
                 args: Some(args),
-                ports: Some(vec![container_port(CDP_PORT_NAME, img.port)]),
+                ports: Some(vec![container_port(CDP_PORT_NAME, DEVTOOLS_PORT)]),
                 ..Default::default()
             }
         }
     };
-    let readiness = match spec.kind {
-        SessionKind::Playwright => tcp_probe(img.port, 1, 60),
-        SessionKind::Cdp => http_probe(img.port, CDP_VERSION_PATH, 1, 60),
+    let (readiness, probe_port) = match spec.kind {
+        SessionKind::Playwright => (tcp_probe(img.port, 1, 60), img.port),
+        SessionKind::Cdp => (
+            http_probe(DEVTOOLS_PORT, CDP_VERSION_PATH, 1, 60),
+            DEVTOOLS_PORT,
+        ),
     };
-    let probe_port = img.port;
     let r = &img.resources;
     let browser = Container {
         env: Some(vec![EnvVar {
@@ -477,10 +519,15 @@ mod tests {
         assert_eq!(c.command, None);
         assert_eq!(
             c.args.as_deref().unwrap(),
-            ["--user-data-dir=/tmp/profile", "--lang=en-US"]
+            [
+                "--user-data-dir=/tmp/profile",
+                "--lang=en-US",
+                "--remote-debugging-address=0.0.0.0",
+                "--remote-debugging-port=6000"
+            ]
         );
         assert_eq!(c.ports.as_ref().unwrap()[0].name.as_deref(), Some("cdp"));
-        assert_eq!(c.ports.as_ref().unwrap()[0].container_port, 9222);
+        assert_eq!(c.ports.as_ref().unwrap()[0].container_port, 6000);
         assert_eq!(
             s.security_context.as_ref().unwrap().run_as_user,
             Some(65534)
@@ -494,11 +541,11 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_value(c.readiness_probe.as_ref().unwrap()).unwrap(),
-            json!({"httpGet": {"path": "/json/version", "port": 9222}, "periodSeconds": 1, "failureThreshold": 60})
+            json!({"httpGet": {"path": "/json/version", "port": 6000}, "periodSeconds": 1, "failureThreshold": 60})
         );
         assert_eq!(
             serde_json::to_value(c.liveness_probe.as_ref().unwrap()).unwrap(),
-            json!({"tcpSocket": {"port": 9222}, "periodSeconds": 10, "failureThreshold": 3})
+            json!({"tcpSocket": {"port": 6000}, "periodSeconds": 10, "failureThreshold": 3})
         );
         assert!(
             s.volumes
@@ -530,10 +577,10 @@ mod tests {
             [
                 "headless-shell",
                 "--no-sandbox",
-                "--remote-debugging-address=0.0.0.0",
-                "--remote-debugging-port=9222",
                 "--user-data-dir=/tmp/profile",
-                "--lang=en-US"
+                "--lang=en-US",
+                "--remote-debugging-address=0.0.0.0",
+                "--remote-debugging-port=6000"
             ]
         );
         assert!(!args.iter().any(|a| a.starts_with("--remote-allow-origins")));
@@ -542,6 +589,84 @@ mod tests {
             pod.metadata.labels.unwrap()[label::VERSION],
             "playwright-1.65".to_string()
         );
+    }
+
+    /// S1-03: the DevTools port of CDP pods is one Chrome refuses to load (`ERR_UNSAFE_PORT`), so
+    /// no page in the pod can reach `/json/new` on loopback; the image's flags are overridden
+    /// (Chrome takes the last value of a switch), probes and the container port follow, and
+    /// `cdp.args` cannot move the port, re-allow it or allow origins.
+    #[test]
+    fn s1_03_devtools_port_is_a_chrome_restricted_port() {
+        // Chrome's restricted ports above 1023 (net/base/port_util.cc).
+        const RESTRICTED: &[u16] = &[
+            1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667,
+            6668, 6669, 6697, 10080,
+        ];
+        assert!(RESTRICTED.contains(&DEVTOOLS_PORT));
+        for from_playwright in [false, true] {
+            let mut cfg = config();
+            if from_playwright {
+                cfg.cdp.from_playwright = Some("1.65".parse().unwrap());
+            }
+            let mut spec = cdp_spec("web", "alice@example.com");
+            spec.image.port = 9222;
+            spec.image.cdp_port = Some(9222);
+            let pod = build_session_pod(&spec, &cfg, at()).unwrap();
+            let c = &pod.spec.as_ref().unwrap().containers[0];
+            let args = c.args.as_deref().unwrap();
+            assert_eq!(
+                &args[args.len() - 2..],
+                [
+                    "--remote-debugging-address=0.0.0.0".to_string(),
+                    format!("--remote-debugging-port={DEVTOOLS_PORT}")
+                ]
+            );
+            assert_eq!(
+                args.iter()
+                    .filter(|a| a.starts_with("--remote-debugging-port"))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                c.ports.as_ref().unwrap()[0].container_port,
+                i32::from(DEVTOOLS_PORT)
+            );
+            let port = |p: &Option<Probe>| serde_json::to_value(p.as_ref().unwrap()).unwrap();
+            assert_eq!(
+                port(&c.readiness_probe)["httpGet"]["port"],
+                json!(DEVTOOLS_PORT)
+            );
+            assert_eq!(
+                port(&c.liveness_probe)["tcpSocket"]["port"],
+                json!(DEVTOOLS_PORT)
+            );
+            let r = crate::record_from_pod(&pod).unwrap();
+            assert_eq!(r.spec.image.port, DEVTOOLS_PORT);
+            assert_eq!(r.spec.image.cdp_port, Some(DEVTOOLS_PORT));
+        }
+        for bad in [
+            "--explicitly-allowed-ports=6000",
+            "-explicitly-allowed-ports=6000",
+            "--remote-debugging-port=9222",
+            "--REMOTE-DEBUGGING-ADDRESS=127.0.0.1",
+            "--remote-debugging-pipe",
+            "--remote-allow-origins=*",
+            " --remote-debugging-port=1",
+        ] {
+            let mut cfg = config();
+            cfg.cdp.args = vec!["--lang=en-US".into(), bad.into()];
+            let spec = cdp_spec("web", "alice@example.com");
+            assert!(
+                matches!(
+                    build_session_pod(&spec, &cfg, at()),
+                    Err(PodBuildError::ForbiddenSwitch(_))
+                ),
+                "{bad}"
+            );
+        }
+        assert_eq!(forbidden_cdp_switch("--lang=en-US"), None);
+        assert_eq!(forbidden_cdp_switch("--remote-debugging-portx"), None);
+        assert_eq!(forbidden_cdp_switch("explicitly-allowed-ports"), None);
     }
 
     #[test]

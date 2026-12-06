@@ -22,9 +22,9 @@ mod json;
 mod ws;
 
 pub use inspect::{
-    BLOCKED_CODE, ClientMessage, DOWNLOAD_DIR, DUPLICATE_KEY, NOT_A_COMMAND, POLICY_PREFIX,
-    TOO_LARGE, Verdict, blocked_reply, check_client_message, download_path_allowed, inspect,
-    upload_path_allowed,
+    BLOCKED_CODE, ClientMessage, DOWNLOAD_DIR, DUPLICATE_KEY, LOCAL_HOST_REASON, NOT_A_COMMAND,
+    POLICY_PREFIX, TOO_LARGE, Verdict, blocked_reply, check_client_message, check_url,
+    download_path_allowed, inspect, is_pod_local, upload_path_allowed,
 };
 pub use json::{
     JsonEndpoint, MAX_JSON_BODY, MAX_PROTOCOL_BODY, RewriteError, decode_new_url, proxy_json,
@@ -74,7 +74,7 @@ impl CdpPolicy {
 /// A CDP session pod as the proxies see it.
 #[derive(Clone, Debug)]
 pub struct CdpTarget {
-    /// Pod IP and the DevTools port (9222).
+    /// Pod IP and the DevTools port of the pod.
     pub addr: SocketAddr,
     /// What replaces `ws://<pod>` in discovery answers: see [`ws_base`].
     pub ws_base: Url,

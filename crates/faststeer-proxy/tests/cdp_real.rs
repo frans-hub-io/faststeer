@@ -43,11 +43,18 @@ async fn chrome(bin: &str, name: &str) -> Chrome {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
     drop(l);
+    chrome_on(bin, name, port, &[]).await
+}
+
+/// Chrome with DevTools on `port`, after `before` (switches that an image entrypoint passes
+/// first; Chrome takes the last value of a switch).
+async fn chrome_on(bin: &str, name: &str, port: u16, before: &[&str]) -> Chrome {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("faststeer-cdp-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let child = Command::new(bin)
+        .args(before)
         .args([
             "--headless",
             "--no-sandbox",
@@ -447,4 +454,173 @@ async fn playwright_connect_over_cdp() {
         );
         eprintln!("connectOverCDP via {endpoint}: {v}");
     }
+}
+
+const S1_JS: &str = r#"
+const [pwPath, endpoint, port, okFile] = process.argv.slice(-4);
+const pw = require(pwPath);
+const first = (e) => String((e && e.message) || e).split('\n')[0];
+(async () => {
+  const out = {};
+  try {
+    const browser = await pw.chromium.connectOverCDP(endpoint, { timeout: 30000 });
+    const ctx = browser.contexts()[0];
+    const page = await ctx.newPage();
+    for (const [k, u] of [['gotoLoopback', `http://127.0.0.1:${port}/json/version`],
+                          ['gotoLocalhost', `http://localhost:${port}/json/version`]]) {
+      try { await page.goto(u, { timeout: 10000 }); out[k] = 'opened'; } catch (e) { out[k] = first(e); }
+    }
+    await page.goto('about:blank');
+    // Chrome itself must refuse the DevTools port.
+    out.scriptFetch = await page.evaluate(async (p) => {
+      try { const r = await fetch(`http://127.0.0.1:${p}/json/new?file:///etc/passwd`, { method: 'PUT' });
+            return 'status ' + r.status; } catch (e) { return 'refused'; } }, port);
+    const nav = await ctx.newPage();
+    await nav.goto('about:blank');
+    await nav.evaluate((p) => { location.href = `http://127.0.0.1:${p}/json/version`; }, port);
+    await new Promise(r => setTimeout(r, 1500));
+    out.scriptNavigation = (await nav.content()).includes('webSocketDebuggerUrl') ? 'opened' : 'refused';
+    // A request rewrite toward the pod is refused.
+    const s = await ctx.newCDPSession(page);
+    await s.send('Fetch.enable', { patterns: [{ urlPattern: '*' }] });
+    s.on('Fetch.requestPaused', async (ev) => {
+      try {
+        await s.send('Fetch.continueRequest', { requestId: ev.requestId, method: 'PUT',
+          url: `http://127.0.0.1:${port}/json/new?file:///etc/passwd` });
+        out.rewrite = 'forwarded';
+      } catch (e) {
+        out.rewrite = first(e);
+        await s.send('Fetch.failRequest', { requestId: ev.requestId, errorReason: 'Aborted' }).catch(() => {});
+      }
+    });
+    try { await page.goto('http://faststeer-s1.invalid/', { timeout: 10000 }); } catch (e) {}
+    await s.send('Fetch.disable');
+    // Input.dispatchDragEvent with a file outside /tmp/, then (control) one under /tmp/.
+    await page.goto('about:blank');
+    await page.evaluate(() => {
+      document.body.innerHTML = '<div id=d style="width:300px;height:300px">drop</div>';
+      const d = document.getElementById('d');
+      window.got = null;
+      d.addEventListener('dragover', e => e.preventDefault());
+      d.addEventListener('drop', async e => { e.preventDefault(); const f = e.dataTransfer.files[0];
+        window.got = f ? (await f.text()).slice(0, 16) : 'nofile'; });
+    });
+    const drag = async (file) => {
+      const data = { items: [], files: [file], dragOperationsMask: 1 };
+      try {
+        for (const type of ['dragEnter', 'dragOver', 'drop'])
+          await s.send('Input.dispatchDragEvent', { type, x: 50, y: 50, data });
+      } catch (e) { return first(e); }
+      await new Promise(r => setTimeout(r, 500));
+      return await page.evaluate(() => window.got);
+    };
+    out.dragPasswd = await drag('/etc/passwd');
+    out.dragTmp = okFile === '-' ? 'skipped' : await drag(okFile);
+    for (const [m, p] of [['Network.loadNetworkResource', { url: 'file:///etc/passwd', options: { disableCache: true, includeCredentials: false } }],
+                          ['Target.openDevTools', { targetId: 'x' }], ['Extensions.loadUnpacked', { path: '/tmp' }],
+                          ['PWA.getOsAppState', { manifestId: 'x' }]]) {
+      try { await s.send(m, p); out[m] = 'ok'; } catch (e) { out[m] = first(e); }
+    }
+    await new Promise(r => setTimeout(r, 1000));
+    out.filePages = ctx.pages().map(p => p.url()).filter(u => !u.startsWith('http') && !u.startsWith('about:') && !u.startsWith('chrome-error:'));
+    out.ok = true;
+  } catch (e) { out.ok = false; out.error = first(e); }
+  console.log(JSON.stringify(out));
+  process.exit(0);
+})();
+"#;
+
+/// S1-03 and S1-07 against a real browser through the proxy, with DevTools on the pod port
+/// (`faststeer_k8s::DEVTOOLS_PORT`, after the image's own `--remote-debugging-port=9223` the
+/// way the pod builder appends it): no `file:` target opens and no file outside `/tmp/` is read,
+/// whether the proxy filter or Chrome itself refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1_03_s1_07_real_browser_routes_to_files_are_closed() {
+    let (Ok(bin), Some(dir)) = (
+        std::env::var("FASTSTEER_TEST_CHROME"),
+        std::env::var_os("FASTSTEER_TEST_PLAYWRIGHT_DIR"),
+    ) else {
+        eprintln!("skipped: set FASTSTEER_TEST_CHROME and FASTSTEER_TEST_PLAYWRIGHT_DIR");
+        return;
+    };
+    let port = faststeer_k8s::DEVTOOLS_PORT;
+    if TcpListener::bind(("127.0.0.1", port)).await.is_err() {
+        panic!("port {port} (the pod DevTools port) is taken on this machine");
+    }
+    let core = playwright_core(Path::new(&dir)).expect("no playwright-core found");
+    let node = std::env::var("FASTSTEER_TEST_NODE").unwrap_or_else(|_| "node".into());
+    let c = chrome_on(
+        &bin,
+        "s1",
+        port,
+        &[
+            "--remote-debugging-address=127.0.0.1",
+            "--remote-debugging-port=9223",
+        ],
+    )
+    .await;
+    assert_eq!(c.addr.port(), port);
+    let ok_file = if std::env::temp_dir().starts_with("/tmp") {
+        let f = std::env::temp_dir().join(format!("faststeer-s1-{}.txt", std::process::id()));
+        std::fs::write(&f, "tmp-file-ok").unwrap();
+        Some(f)
+    } else {
+        None
+    };
+    let f = cdp_front(c.addr, CdpPolicy::default(), limits(), Stop::default()).await;
+    let out = Command::new(&node)
+        .arg("-e")
+        .arg(S1_JS)
+        .arg(core.display().to_string())
+        .arg(f.http())
+        .arg(port.to_string())
+        .arg(
+            ok_file
+                .as_ref()
+                .map_or("-".to_string(), |p| p.display().to_string()),
+        )
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(120), out)
+        .await
+        .expect("node did not finish in 120 s")
+        .expect("run node");
+    if let Some(p) = &ok_file {
+        let _ = std::fs::remove_file(p);
+    }
+    let line = String::from_utf8_lossy(&out.stdout);
+    let v: Value = serde_json::from_str(line.trim().lines().last().unwrap_or(""))
+        .unwrap_or_else(|_| panic!("{line} / {}", String::from_utf8_lossy(&out.stderr)));
+    eprintln!("S1 routes: {v}");
+    assert_eq!(v["ok"], true, "{v}");
+    let policy = |k: &str| {
+        assert!(
+            v[k].as_str()
+                .unwrap_or_default()
+                .contains("FastSteer policy"),
+            "{k}: {v}"
+        )
+    };
+    policy("gotoLoopback");
+    policy("gotoLocalhost");
+    assert_eq!(v["scriptFetch"], "refused", "{v}");
+    assert_eq!(v["scriptNavigation"], "refused", "{v}");
+    policy("rewrite");
+    policy("dragPasswd");
+    if ok_file.is_some() {
+        assert_eq!(
+            v["dragTmp"], "tmp-file-ok",
+            "control: a drop from /tmp/ works: {v}"
+        );
+    }
+    for m in [
+        "Network.loadNetworkResource",
+        "Target.openDevTools",
+        "Extensions.loadUnpacked",
+        "PWA.getOsAppState",
+    ] {
+        policy(m);
+    }
+    assert_eq!(v["filePages"], serde_json::json!([]), "{v}");
 }

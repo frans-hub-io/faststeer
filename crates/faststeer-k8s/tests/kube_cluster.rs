@@ -190,6 +190,11 @@ async fn scenario(client: Client, ns: String, instance: String) {
     let leases: Api<Lease> = Api::namespaced(client.clone(), &ns);
     let pods: Api<Pod> = Api::namespaced(client.clone(), &ns);
     let mut events = b.subscribe();
+    let slot0 = faststeer_k8s::slot_lease_name(
+        &instance,
+        &faststeer_core::TeamName::parse("it").expect("team"),
+        0,
+    );
 
     // create -> ready -> end
     let s = spec(AGNHOST);
@@ -197,7 +202,7 @@ async fn scenario(client: Client, ns: String, instance: String) {
         panic!("the first session did not get a slot");
     };
     assert_eq!(rec.state, SessionState::Starting);
-    let lease = leases.get("fs-slot-it-0").await.expect("slot lease");
+    let lease = leases.get(&slot0).await.expect("slot lease");
     assert_eq!(
         lease.spec.and_then(|l| l.holder_identity).as_deref(),
         Some(s.id.as_str())
@@ -226,11 +231,7 @@ async fn scenario(client: Client, ns: String, instance: String) {
         .await
         .expect("end");
     assert!(
-        leases
-            .get_opt("fs-slot-it-0")
-            .await
-            .expect("get lease")
-            .is_none(),
+        leases.get_opt(&slot0).await.expect("get lease").is_none(),
         "the slot is released right after the delete call"
     );
     let ended = wait_for_end(&mut events, &s.id).await;
@@ -253,13 +254,7 @@ async fn scenario(client: Client, ns: String, instance: String) {
         matches!(f.reason, EndReason::ImagePull | EndReason::StartupTimeout),
         "{f:?}"
     );
-    assert!(
-        leases
-            .get_opt("fs-slot-it-0")
-            .await
-            .expect("get lease")
-            .is_none()
-    );
+    assert!(leases.get_opt(&slot0).await.expect("get lease").is_none());
     let ended = wait_for_end(&mut events, &s.id).await;
     assert_eq!(ended.end_reason, Some(f.reason));
     shutdown.cancel();
@@ -379,7 +374,7 @@ async fn attach_idle_and_cdp(client: Client, ns: String, instance: String) {
         .wait_ready(&c.id, Duration::from_secs(240))
         .await
         .expect("the CDP session did not become ready");
-    assert_eq!(ready.spec.image.port, 9222);
+    assert_eq!(ready.spec.image.port, faststeer_k8s::DEVTOOLS_PORT);
     let live = pods.get(&c.id.pod_name()).await.expect("cdp pod");
     let browser = &live.spec.as_ref().expect("spec").containers[0];
     assert_eq!(
@@ -391,8 +386,9 @@ async fn attach_idle_and_cdp(client: Client, ns: String, instance: String) {
         Some(faststeer_k8s::CDP_VERSION_PATH)
     );
     let path = format!(
-        "/api/v1/namespaces/{ns}/pods/{}:9222/proxy/json/version",
-        c.id.pod_name()
+        "/api/v1/namespaces/{ns}/pods/{}:{}/proxy/json/version",
+        c.id.pod_name(),
+        faststeer_k8s::DEVTOOLS_PORT
     );
     let body = client
         .request_text(http::Request::get(path).body(Vec::new()).expect("request"))

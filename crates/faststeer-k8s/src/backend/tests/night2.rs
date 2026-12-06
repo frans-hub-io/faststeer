@@ -540,7 +540,7 @@ async fn reaper_ends_idle_sessions_and_releases_their_slots() {
     assert_eq!(del["gracePeriodSeconds"], 3);
     assert!(
         c.iter()
-            .any(|c| c.starts_with(&format!("DELETE {LEASES}/fs-slot-web-0")))
+            .any(|c| c.starts_with(&format!("DELETE {LEASES}/fs-slot-e3fa9d0e-web-0")))
     );
     assert_eq!(
         b.get(&spec.id).unwrap().end_reason,
@@ -720,18 +720,22 @@ async fn reaper_releases_leaked_slots() {
         uid: format!("u{n}"),
         created: Some(now - chrono::Duration::seconds(age)),
     };
-    b.lock().slots.insert("fs-slot-web-0".into(), mk(0, 120));
-    b.lock().slots.insert("fs-slot-web-1".into(), mk(1, 10));
+    b.lock()
+        .slots
+        .insert("fs-slot-e3fa9d0e-web-0".into(), mk(0, 120));
+    b.lock()
+        .slots
+        .insert("fs-slot-e3fa9d0e-web-1".into(), mk(1, 10));
     let actions = b.reap_once(now).await;
     assert_eq!(
         actions,
-        vec![reap::Action::SlotReleased("fs-slot-web-0".into())]
+        vec![reap::Action::SlotReleased("fs-slot-e3fa9d0e-web-0".into())]
     );
     assert_eq!(
         body_of(&calls, &format!("DELETE {LEASES}"))["preconditions"],
         json!({"uid": "u0"})
     );
-    assert!(b.lock().slots.contains_key("fs-slot-web-1"));
+    assert!(b.lock().slots.contains_key("fs-slot-e3fa9d0e-web-1"));
 }
 
 #[tokio::test]
@@ -749,7 +753,8 @@ async fn create_refuses_sessions_until_egress_is_verified() {
     assert_eq!(
         b.create(&explicit_spec()).await.unwrap_err(),
         BackendError::Unavailable(
-            "egress enforcement has not been verified yet (egress.verify: required)".into()
+            "egress enforcement for team web has not been verified yet (egress.verify: required)"
+                .into()
         )
     );
     b.set_egress(EgressStatus::NotEnforced {
@@ -759,7 +764,7 @@ async fn create_refuses_sessions_until_egress_is_verified() {
     assert_eq!(
         b.create(&explicit_spec()).await.unwrap_err(),
         BackendError::Unavailable(
-            "the cluster does not enforce the session egress policy (reachable: 10.96.0.1:443); sessions are refused while egress.verify is required".into()
+            "the cluster does not enforce the egress policy of team web (reachable: 10.96.0.1:443); its sessions are refused while egress.verify is required".into()
         )
     );
     assert!(calls.lock().unwrap().is_empty());
@@ -889,6 +894,126 @@ async fn egress_probe_outcomes() {
         next_egress_status(&not, &ProbeOutcome::Enforced, t),
         enforced
     );
+}
+
+/// K-01: a probe round runs the base probe and one probe per configured team with the team's
+/// label; the status is kept per team, a team whose probe reached a denied target is refused
+/// while other teams keep working, and the combined status names the team.
+#[tokio::test]
+async fn k_01_egress_is_probed_and_enforced_per_team() {
+    use faststeer_core::config::{EgressConfig, TeamSettings};
+    let mut cfg = config();
+    cfg.teams = vec![
+        TeamSettings {
+            name: Some("web".into()),
+            max_sessions: Some(2),
+            egress: Some(EgressConfig {
+                internet: true,
+                allow: vec![faststeer_core::config::EgressRule {
+                    cidr: Some("10.0.0.0/8".into()),
+                    ports: vec![443],
+                    ..Default::default()
+                }],
+            }),
+            ..Default::default()
+        },
+        TeamSettings {
+            name: Some("data".into()),
+            max_sessions: Some(2),
+            egress: Some(EgressConfig {
+                internet: false,
+                allow: vec![],
+            }),
+            ..Default::default()
+        },
+    ];
+    let opts = StartOptions {
+        broker_image: Some("docker.io/franshub/faststeer:0.1.0".into()),
+        probe_timeout: Duration::from_millis(800),
+        probe_poll: Duration::from_millis(20),
+        probe_control: vec!["10.96.0.10:53".into()],
+        ..Default::default()
+    };
+    let (b, calls, fake) = fake_backend(cfg, opts).await;
+    b.set_egress(EgressStatus::Unknown);
+    // Probe pods finish at their first read: the one labelled team=web reached the API Service
+    // (its 10.0.0.0/8 rule opens it), the others found everything closed.
+    fake.lock().unwrap().hook = Some(Arc::new(|st: &mut FakeState, call: &str, _: &Value| {
+        if call.starts_with(&format!("GET {PODS}/fs-egress-probe-")) {
+            let name = call.split('/').next_back()?.split('?').next()?.to_string();
+            let p = st.pods.get_mut(&name)?;
+            let team = p["metadata"]["labels"][label::TEAM]
+                .as_str()
+                .map(String::from);
+            p["status"] = if team.as_deref() == Some("web") {
+                probe_status(3, "10.96.0.1:443\n")
+            } else {
+                probe_status(0, "")
+            };
+        }
+        None
+    }));
+    assert!(!b.egress_round().await, "no probe was inconclusive");
+    let posted: Vec<Value> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(c, _)| c.starts_with(&format!("POST {PODS}")))
+        .map(|(_, v)| v.clone())
+        .collect();
+    let mut teams: Vec<Option<String>> = posted
+        .iter()
+        .map(|p| {
+            p["metadata"]["labels"][label::TEAM]
+                .as_str()
+                .map(String::from)
+        })
+        .collect();
+    teams.sort();
+    assert_eq!(teams, vec![None, Some("data".into()), Some("web".into())]);
+    for p in &posted {
+        let args: Vec<&str> = p["spec"]["containers"][0]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        assert!(args.contains(&"--allow") && args.contains(&"10.96.0.10:53"));
+        let internet = args.contains(&crate::egress::INTERNET_PROBE_TARGET);
+        let team = p["metadata"]["labels"][label::TEAM].as_str();
+        assert_eq!(internet, team != Some("web"), "{team:?}: {args:?}");
+    }
+    let web = TeamName::parse("web").unwrap();
+    let data = TeamName::parse("data").unwrap();
+    assert!(matches!(
+        b.egress_for_team(&web),
+        EgressStatus::NotEnforced { ref reachable, .. } if reachable == &["10.96.0.1:443".to_string()]
+    ));
+    assert!(matches!(
+        b.egress_for_team(&data),
+        EgressStatus::Enforced { .. }
+    ));
+    assert!(matches!(
+        b.egress_for_team(&TeamName::parse("other").unwrap()),
+        EgressStatus::Enforced { .. }
+    ));
+    assert_eq!(b.egress_per_team().len(), 2);
+    match b.status().egress {
+        EgressStatus::NotEnforced { reachable, .. } => {
+            assert_eq!(reachable, vec!["10.96.0.1:443 (team web)".to_string()])
+        }
+        other => panic!("{other:?}"),
+    }
+    let mut s = explicit_spec();
+    assert!(matches!(
+        b.create(&s).await.unwrap_err(),
+        BackendError::Unavailable(m) if m.contains("team web")
+    ));
+    s.team = data;
+    assert!(matches!(
+        b.create(&s).await.unwrap(),
+        CreateOutcome::Created(_)
+    ));
 }
 
 #[tokio::test]

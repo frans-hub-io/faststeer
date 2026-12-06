@@ -125,7 +125,7 @@ fn body_of(calls: &Calls, prefix: &str) -> Value {
 
 fn slot(b: &KubeBackend, n: u32, holder: &str, uid: &str) {
     b.lock().slots.insert(
-        format!("fs-slot-web-{n}"),
+        format!("fs-slot-e3fa9d0e-web-{n}"),
         Slot {
             team: TeamName::parse("web").unwrap(),
             n,
@@ -194,7 +194,7 @@ async fn create_claims_the_first_free_slot_then_creates_the_pod() {
         vec![format!("POST {LEASES}?"), format!("POST {PODS}?")]
     );
     let lease = body_of(&calls, "POST /apis");
-    assert_eq!(lease["metadata"]["name"], "fs-slot-web-1");
+    assert_eq!(lease["metadata"]["name"], "fs-slot-e3fa9d0e-web-1");
     assert_eq!(lease["spec"]["holderIdentity"], spec.id.as_str());
     assert_eq!(lease["metadata"]["labels"][label::SLOT], "true");
     assert_eq!(lease["metadata"]["labels"][label::TEAM], "web");
@@ -215,11 +215,11 @@ async fn create_claims_the_first_free_slot_then_creates_the_pod() {
 async fn already_existing_slot_moves_to_the_next_and_full_team_is_no_slot() {
     let (b, calls) = backend(Arc::new(|call: &str, body: &Value| {
         if call.starts_with(&format!("POST {LEASES}")) {
-            if body["metadata"]["name"] == "fs-slot-web-0" {
+            if body["metadata"]["name"] == "fs-slot-e3fa9d0e-web-0" {
                 status(
                     409,
                     "AlreadyExists",
-                    "leases \"fs-slot-web-0\" already exists",
+                    "leases \"fs-slot-e3fa9d0e-web-0\" already exists",
                 )
             } else {
                 created(body, "lease-uid")
@@ -272,7 +272,7 @@ async fn quota_refusal_rolls_back_the_slot() {
     assert!(message.contains("exceeded quota"));
     assert_eq!(
         calls_of(&calls)[2],
-        format!("DELETE {LEASES}/fs-slot-web-0?")
+        format!("DELETE {LEASES}/fs-slot-e3fa9d0e-web-0?")
     );
     assert_eq!(
         body_of(&calls, "DELETE")["preconditions"],
@@ -321,7 +321,7 @@ async fn pod_errors_roll_back_and_map() {
         assert_eq!(b.create(&spec).await.unwrap_err(), expected, "{code}");
         assert_eq!(
             calls_of(&calls).last().unwrap(),
-            &format!("DELETE {LEASES}/fs-slot-web-0?")
+            &format!("DELETE {LEASES}/fs-slot-e3fa9d0e-web-0?")
         );
     }
 }
@@ -347,7 +347,7 @@ async fn pod_create_timeout_deletes_the_pod_and_the_slot() {
     );
     let c = calls_of(&calls);
     assert!(c.contains(&format!("DELETE {PODS}/{}?", spec.id.pod_name())));
-    assert!(c.contains(&format!("DELETE {LEASES}/fs-slot-web-0?")));
+    assert!(c.contains(&format!("DELETE {LEASES}/fs-slot-e3fa9d0e-web-0?")));
     let del = body_of(&calls, &format!("DELETE {PODS}"));
     assert_eq!(del["gracePeriodSeconds"], 3);
     assert!(del.get("preconditions").is_none());
@@ -445,7 +445,7 @@ async fn end_patches_the_reason_deletes_with_uid_and_releases_the_slot() {
         vec![
             format!("PATCH {PODS}/{name}?"),
             format!("DELETE {PODS}/{name}?"),
-            format!("DELETE {LEASES}/fs-slot-web-0?"),
+            format!("DELETE {LEASES}/fs-slot-e3fa9d0e-web-0?"),
         ]
     );
     let patch = body_of(&calls, "PATCH");
@@ -724,7 +724,7 @@ async fn deleted_pods_release_leaked_slots() {
     }
     assert_eq!(
         calls_of(&calls),
-        vec![format!("DELETE {LEASES}/fs-slot-web-0?")]
+        vec![format!("DELETE {LEASES}/fs-slot-e3fa9d0e-web-0?")]
     );
 }
 
@@ -766,6 +766,69 @@ async fn token_hash_and_attach_before_ready() {
     assert!(matches!(st.egress, EgressStatus::Enforced { .. }));
 }
 
+/// K-04: with a seal key the backend seals every pod it creates (so its own pods are sessions)
+/// and re-seals on token rotation (the token hash is sealed).
+#[tokio::test]
+async fn k_04_created_pods_are_sealed_and_rotation_reseals() {
+    let key = crate::seal::SealKey::new(&[b'k'; 48]).unwrap();
+    let pod = Arc::new(StdMutex::new(None));
+    let inner = happy(pod.clone());
+    let respond: Responder = Arc::new(move |call: &str, body: &Value| {
+        let mut r = inner(call, body);
+        if call.starts_with(&format!("POST {PODS}")) {
+            r.1["metadata"]["creationTimestamp"] = json!(Utc::now().to_rfc3339());
+            *pod.lock().unwrap() = Some(r.1.clone());
+        }
+        r
+    });
+    let (client, calls) = mock(respond).await;
+    let b = Arc::new(KubeBackend::new(
+        client,
+        Arc::new(config()),
+        ReplicaId {
+            pod_name: "faststeer-0".into(),
+            pod_uid: "00000000-0000-4000-8000-000000000001".into(),
+        },
+        StartOptions {
+            api_timeout: Duration::from_millis(300),
+            seal_key: Some(key.clone()),
+            ..Default::default()
+        },
+    ));
+    {
+        let mut c = b.lock();
+        c.apply_pod_event(Event::Init, Utc::now());
+        c.apply_pod_event(Event::InitDone, Utc::now());
+        c.apply_lease_event(Event::Init);
+        c.apply_lease_event(Event::InitDone);
+    }
+    b.set_egress(EgressStatus::Enforced {
+        checked_at: Utc::now(),
+    });
+    let spec = playwright_spec("web");
+    let CreateOutcome::Created(_) = b.create(&spec).await.unwrap() else {
+        panic!("not created");
+    };
+    let sent: Pod = serde_json::from_value(body_of(&calls, "POST /api/v1")).unwrap();
+    assert_eq!(crate::seal::verify_pod(&key, &sent), Ok(()));
+    assert!(
+        b.get(&spec.id).is_some(),
+        "the backend's own pod is a session"
+    );
+    let h = faststeer_core::SessionToken::generate().sha256_hex();
+    b.set_token_hash(&spec.id, &h).await.unwrap();
+    let patch = body_of(&calls, "PATCH");
+    assert!(
+        patch["metadata"]["annotations"][crate::seal::SEAL_ANNOTATION].is_string(),
+        "{patch}"
+    );
+    assert_eq!(
+        b.get(&spec.id).unwrap().token_sha256.as_deref(),
+        Some(h.as_str()),
+        "the re-sealed pod with the new hash is accepted"
+    );
+}
+
 #[tokio::test]
 async fn start_lists_both_watches_and_syncs() {
     let spec = playwright_spec("web");
@@ -773,7 +836,7 @@ async fn start_lists_both_watches_and_syncs() {
         serde_json::to_value(build_session_pod(&spec, &config(), Utc::now()).unwrap()).unwrap();
     p["metadata"]["uid"] = json!("pod-uid");
     p["metadata"]["resourceVersion"] = json!("4");
-    let lease = json!({"metadata": {"name": "fs-slot-web-1", "uid": "lease-uid", "resourceVersion": "3"},
+    let lease = json!({"metadata": {"name": "fs-slot-e3fa9d0e-web-1", "uid": "lease-uid", "resourceVersion": "3"},
                        "spec": {"holderIdentity": spec.id.as_str()}});
     let (client, calls) = mock(Arc::new(move |call: &str, _: &Value| {
         if call.contains("watch=true") {
