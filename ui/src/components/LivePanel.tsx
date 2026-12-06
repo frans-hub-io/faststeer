@@ -66,7 +66,7 @@ function Viewer({ session }: { session: SessionView }) {
           data-testid="live-target"
         />
       </Group>
-      {refused && <Unavailable detail="The server refused the live connection for this session (it may not support it, or you may not be allowed to watch)." />}
+      {refused && <Unavailable detail={live.errorMessage ? `The server said: ${live.errorMessage}.` : "The server refused the live connection for this session (it may not support it, or you may not be allowed to watch)."} />}
       {limited && (
         <Alert color="orange" variant="light" icon={<IconPlugConnectedX size={18} />} title="Too many viewers" data-testid="live-limit">
           This session already has the maximum number of viewers. Try again in a moment.

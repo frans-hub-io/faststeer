@@ -7,8 +7,10 @@ export const MAX_FRAME_BYTES = 4 * 1024 * 1024;
 export const MAX_FRAME_SIDE = 8192;
 export const MAX_TARGETS = 100;
 export const MAX_FAILURES = 5;
-const CLOSE_VIEWER_LIMIT = new Set([1013, 4429]);
-const CLOSE_REFUSED = new Set([1008, 4401, 4403, 4404]);
+const CLOSE_VIEWER_LIMIT = new Set([4429]);
+const CLOSE_REFUSED = new Set([1008, 1009, 4403, 4404, 4409]);
+const LIMIT_CODES = new Set(['rate_limited', 'user_limit']);
+const RETRY_CODES = new Set(['upstream_unavailable']);
 
 export function screencastUrl(id: string, loc: Pick<Location, 'protocol' | 'host'> = window.location): string {
   const scheme = loc.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -39,14 +41,7 @@ export function parseLiveMessage(raw: string): LiveMessage | null {
       const t = it as Record<string, unknown>;
       const id = text(t.id, 128);
       if (!id) continue;
-      const target: LiveTarget = { id };
-      const url = text(t.url, 512);
-      const title = text(t.title, 256);
-      const type = text(t.type, 32);
-      if (url !== undefined) target.url = url;
-      if (title !== undefined) target.title = title;
-      if (type !== undefined) target.type = type;
-      items.push(target);
+      items.push({ id, url: text(t.url, 512) ?? '', title: text(t.title, 256) ?? '', type: text(t.type, 32) ?? 'page' });
     }
     return { type: 'targets', items };
   }
@@ -55,7 +50,11 @@ export function parseLiveMessage(raw: string): LiveMessage | null {
     const { width, height } = o;
     if (!target || typeof width !== 'number' || typeof height !== 'number') return null;
     if (!(width > 0 && width <= MAX_FRAME_SIDE && height > 0 && height <= MAX_FRAME_SIDE)) return null;
-    return { type: 'frame', target, width: Math.round(width), height: Math.round(height) };
+    const at = text(o.at, 64);
+    return { type: 'frame', target, width: Math.round(width), height: Math.round(height), ...(at ? { at } : {}) };
+  }
+  if (o.type === 'error') {
+    return { type: 'error', code: text(o.code, 64) ?? 'error', message: text(o.message, 256) ?? '' };
   }
   if (o.type === 'ended') {
     const reason = text(o.reason, 128);
@@ -69,6 +68,7 @@ export interface LiveView {
   targets: LiveTarget[];
   current: string | null;
   endedReason: string | null;
+  errorMessage: string | null;
   hasFrame: boolean;
   select: (target: string) => void;
   retry: () => void;
@@ -85,6 +85,7 @@ export function useLiveView(sessionId: string, enabled: boolean, canvasRef: RefO
   const [targets, setTargets] = useState<LiveTarget[]>([]);
   const [current, setCurrent] = useState<string | null>(null);
   const [endedReason, setEndedReason] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [hasFrame, setHasFrame] = useState(false);
   const [epoch, setEpoch] = useState(0);
   const socket = useRef<WebSocket | null>(null);
@@ -120,7 +121,16 @@ export function useLiveView(sessionId: string, enabled: boolean, canvasRef: RefO
           if (!msg) return;
           if (msg.type === 'targets') setTargets(msg.items);
           else if (msg.type === 'frame') meta = { target: msg.target, width: msg.width, height: msg.height };
-          else {
+          else if (msg.type === 'error') {
+            setErrorMessage(msg.message || null);
+            if (LIMIT_CODES.has(msg.code)) {
+              finished = true;
+              setStatus('limit');
+            } else if (!RETRY_CODES.has(msg.code)) {
+              finished = true;
+              setStatus('unavailable');
+            }
+          } else {
             finished = true;
             setEndedReason(msg.reason ?? null);
             setStatus(msg.reason === 'viewer_limit' ? 'limit' : 'ended');
@@ -190,6 +200,7 @@ export function useLiveView(sessionId: string, enabled: boolean, canvasRef: RefO
     setCurrent(null);
     setHasFrame(false);
     setEndedReason(null);
+    setErrorMessage(null);
     connect();
 
     return () => {
@@ -212,7 +223,7 @@ export function useLiveView(sessionId: string, enabled: boolean, canvasRef: RefO
 
   const retry = useCallback(() => setEpoch((e) => e + 1), []);
 
-  return { status, targets, current, endedReason, hasFrame, select, retry };
+  return { status, targets, current, endedReason, errorMessage, hasFrame, select, retry };
 }
 
 export function liveViewBlocker(s: SessionView, mayWatch: boolean): string | null {

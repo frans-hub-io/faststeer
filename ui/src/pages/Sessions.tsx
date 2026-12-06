@@ -25,7 +25,7 @@ export default function SessionsPage() {
   const mine = params.get('owner') === 'me';
   const ref = params.get('ref') ?? undefined;
   const ended = params.get('ended') === 'true' || !!ref;
-  const filters: SessionFilters = { ...(team ? { team } : {}), ...(state ? { state } : {}), ...(kind ? { kind } : {}), mine, ended };
+  const filters: SessionFilters = { ...(team ? { team } : {}), ...(state ? { state } : {}), ...(kind ? { kind } : {}), mine, ended, ...(ref ? { ref } : {}) };
   const teams = useTeams();
   const sessions = useSessions(filters);
 
@@ -41,8 +41,7 @@ export default function SessionsPage() {
     );
   };
 
-  const all = sessions.data?.pages.flatMap((p) => p.items) ?? [];
-  const items = ref ? all.filter((s) => s.ref === ref) : all;
+  const items = sessions.data?.pages.flatMap((p) => p.items) ?? [];
 
   return (
     <>

@@ -67,6 +67,8 @@ export const handlers = [
     if (team) items = items.filter((s) => s.team === team);
     if (st) items = items.filter((s) => s.state === st);
     if (kind) items = items.filter((s) => s.kind === kind);
+    const ref = q.get('ref');
+    if (ref) items = items.filter((s) => s.ref === ref);
     if (q.get('owner') === 'me') items = items.filter((s) => s.owner.name === meFor(currentRole()).name);
     const limit = Number(q.get('limit') ?? '50');
     const after = q.get('after');

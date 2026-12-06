@@ -20,6 +20,7 @@ export interface SessionFilters {
   kind?: SessionKind;
   mine: boolean;
   ended: boolean;
+  ref?: string;
 }
 
 export function useInfo() {
@@ -45,6 +46,7 @@ export function useSessions(filters: SessionFilters) {
           team: filters.team,
           state: filters.state,
           kind: filters.kind,
+          ref: filters.ref,
           owner: filters.mine ? 'me' : undefined,
           ended: withEnded ? 'true' : undefined,
           limit: 50,
@@ -67,7 +69,7 @@ export function useSession(id: string) {
 export function useSessionEvents(id: string, live: boolean) {
   return useQuery({
     queryKey: qk.events(id),
-    queryFn: () => request<EventList>(`${API}/sessions/${encodeURIComponent(id)}/events`).then((r) => r.items),
+    queryFn: () => request<EventList>(`${API}/sessions/${encodeURIComponent(id)}/events`).then((r) => [...r.items].sort((a, b) => b.id - a.id)),
     refetchInterval: live ? REFRESH_MS : false,
   });
 }

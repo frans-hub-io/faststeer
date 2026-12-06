@@ -22,8 +22,13 @@ describe('backoffMs', () => {
 describe('parseLiveMessage', () => {
   it('parses targets, frame and ended', () => {
     expect(parseLiveMessage('{"type":"targets","items":[{"id":"t1","url":"https://example.com","title":"Home","type":"page"}]}')).toEqual({ type: 'targets', items: [{ id: 't1', url: 'https://example.com', title: 'Home', type: 'page' }] });
-    expect(parseLiveMessage('{"type":"frame","target":"t1","width":800,"height":600,"at":1}')).toEqual({ type: 'frame', target: 't1', width: 800, height: 600 });
+    expect(parseLiveMessage('{"type":"frame","target":"t1","width":800,"height":600,"at":"2026-12-04T10:00:00.123Z"}')).toEqual({ type: 'frame', target: 't1', width: 800, height: 600, at: '2026-12-04T10:00:00.123Z' });
     expect(parseLiveMessage('{"type":"ended","reason":"idle_timeout"}')).toEqual({ type: 'ended', reason: 'idle_timeout' });
+  });
+
+  it('parses an error message and fills target defaults', () => {
+    expect(parseLiveMessage('{"type":"error","code":"forbidden","message":"no"}')).toEqual({ type: 'error', code: 'forbidden', message: 'no' });
+    expect(parseLiveMessage('{"type":"targets","items":[{"id":"t"}]}')).toEqual({ type: 'targets', items: [{ id: 't', url: '', title: '', type: 'page' }] });
   });
 
   it('drops malformed and oversized input', () => {

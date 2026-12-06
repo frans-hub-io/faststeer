@@ -17,6 +17,7 @@ export async function expectNoSeriousAxeViolations(page: Page, label: string): P
 
 export async function shot(page: Page, name: string): Promise<void> {
   await page.waitForFunction(() => document.getAnimations().every((a) => a.playState !== 'running'));
+  await page.evaluate(() => window.scrollTo(0, 0));
   await page.screenshot({ path: path.join(SHOTS, `${name}.png`), fullPage: true });
 }
 
@@ -43,14 +44,15 @@ export async function mockScreencast(page: Page, browser: Browser, mode: 'frames
   await page.routeWebSocket(/\/api\/v1\/sessions\/[^/]+\/screencast$/, (ws) => {
     opens += 1;
     if (mode === 'refuse') {
-      void ws.close({ code: 1008, reason: 'refused' });
+      ws.send(JSON.stringify({ type: 'error', code: 'bad_request', message: 'live view not available for this session' }));
+      void ws.close({ code: 4409, reason: 'not available' });
       return;
     }
     ws.onMessage((m) => {
       received.push(String(m));
       const msg = JSON.parse(String(m)) as { type: string; target: string };
       if (msg.type === 'select') {
-        ws.send(JSON.stringify({ type: 'frame', target: msg.target, width: 960, height: 540, at: Date.now() }));
+        ws.send(JSON.stringify({ type: 'frame', target: msg.target, width: 960, height: 540, at: new Date().toISOString() }));
         ws.send(msg.target === 't2' ? checkout : home);
       }
     });
@@ -63,7 +65,7 @@ export async function mockScreencast(page: Page, browser: Browser, mode: 'frames
         ],
       }),
     );
-    ws.send(JSON.stringify({ type: 'frame', target: 't1', width: 960, height: 540, at: Date.now() }));
+    ws.send(JSON.stringify({ type: 'frame', target: 't1', width: 960, height: 540, at: new Date().toISOString() }));
     ws.send(home);
     if (mode === 'ended') {
       setTimeout(() => ws.send(JSON.stringify({ type: 'ended', reason: 'idle_timeout' })), 300);

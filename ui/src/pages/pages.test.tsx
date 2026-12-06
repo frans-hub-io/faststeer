@@ -48,12 +48,13 @@ describe('sessions list', () => {
     expect(await screen.findByText('No sessions')).toBeInTheDocument();
   });
 
-  it('filters by ref (including ended sessions) as /r/{ref} redirects expect', async () => {
+  it('asks the server for a ref (including ended sessions) as /r/{ref} redirects expect', async () => {
     const seen: URL[] = [];
     server.events.on('request:start', ({ request }) => seen.push(new URL(request.url)));
     renderApp('/sessions?ref=ci-4790-w1');
     const rows = await screen.findAllByTestId('session-row');
     expect(rows.map((r) => r.dataset.id)).toEqual([SESSION_ENDED]);
+    expect(seen.some((u) => u.pathname === '/api/v1/sessions' && u.searchParams.get('ref') === 'ci-4790-w1')).toBe(true);
     expect(screen.getByTestId('ref-chip')).toHaveTextContent('ci-4790-w1');
     expect(seen.some((u) => u.pathname === '/api/v1/sessions' && u.searchParams.get('ended') === 'true')).toBe(true);
   });

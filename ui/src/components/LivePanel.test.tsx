@@ -148,6 +148,44 @@ describe('LivePanel', () => {
     expect(FakeSocket.instances).toHaveLength(2);
   });
 
+  it('shows the server message and stops on an error message followed by close 4409', () => {
+    vi.useFakeTimers();
+    panel();
+    run(() => socket().open());
+    run(() => socket().text({ type: 'error', code: 'bad_request', message: 'live view not available for this session' }));
+    run(() => socket().drop(4409));
+    expect(screen.getByTestId('live-unavailable')).toHaveTextContent('live view not available for this session');
+    run(() => vi.advanceTimersByTime(60_000));
+    expect(FakeSocket.instances).toHaveLength(1);
+  });
+
+  it.each([4403, 4404, 4409, 1008, 1009])('stops at once on close code %i', (code) => {
+    vi.useFakeTimers();
+    panel();
+    run(() => socket().open());
+    run(() => socket().drop(code));
+    expect(screen.getByText('Live view is not available for this session')).toBeInTheDocument();
+    run(() => vi.advanceTimersByTime(60_000));
+    expect(FakeSocket.instances).toHaveLength(1);
+  });
+
+  it('reconnects after 1011 (browser unreachable)', () => {
+    vi.useFakeTimers();
+    panel();
+    run(() => socket().open());
+    run(() => socket().text({ type: 'error', code: 'upstream_unavailable', message: 'browser not reachable' }));
+    run(() => socket().drop(1011));
+    run(() => vi.advanceTimersByTime(1000));
+    expect(FakeSocket.instances).toHaveLength(2);
+  });
+
+  it('shows the viewer limit for an error message with code rate_limited', () => {
+    panel();
+    run(() => socket().open());
+    run(() => socket().text({ type: 'error', code: 'rate_limited', message: 'too many viewers' }));
+    expect(screen.getByTestId('live-limit')).toBeInTheDocument();
+  });
+
   it('shows the viewer limit message when the server says so before closing', () => {
     panel();
     run(() => socket().open());

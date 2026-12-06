@@ -1,3 +1,7 @@
+import type { components } from './schema.gen';
+
+type S = components['schemas'];
+
 export type IsoDateTime = string;
 
 export type SessionKind = 'playwright' | 'cdp';
@@ -6,110 +10,17 @@ export type SessionState = 'queued' | 'starting' | 'ready' | 'ending' | 'ended';
 export const SESSION_STATES: SessionState[] = ['queued', 'starting', 'ready', 'ending', 'ended'];
 export const SESSION_KINDS: SessionKind[] = ['playwright', 'cdp'];
 
-export interface Owner {
-  name: string;
-  kind: string;
-}
-
-export interface SessionTtl {
-  idleSeconds?: number | null;
-  maxSeconds?: number | null;
-}
-
-export interface SessionView {
-  id: string;
-  kind: SessionKind;
-  browser: string;
-  team: string;
-  owner: Owner;
-  state: SessionState;
-  version: string;
-  image: string;
-  client?: string | null;
-  ref?: string | null;
-  labels: Record<string, string>;
-  createdAt: IsoDateTime;
-  readyAt?: IsoDateTime | null;
-  endedAt?: IsoDateTime | null;
-  ttl: SessionTtl;
-  expiresAt: IsoDateTime;
-  attached: number;
-  idleSince?: IsoDateTime | null;
-  endReason?: string | null;
-  endMessage?: string | null;
-  liveView: boolean;
-  links: { self: string };
-}
-
-export interface SessionList {
-  items: SessionView[];
-  next?: string | null;
-}
-
-export interface AuditEvent {
-  id: number;
-  at: IsoDateTime;
-  principal: string;
-  principalKind?: string;
-  roles?: string;
-  scope?: string;
-  action: string;
-  detail?: unknown;
-}
-
-export interface EventList {
-  items: AuditEvent[];
-}
-
-export interface EgressRule {
-  cidr?: string | null;
-  fqdn?: string | null;
-  namespace?: string | null;
-  podSelector?: Record<string, string> | null;
-  ports: number[];
-}
-
-export interface TeamInfo {
-  name: string;
-  active: number;
-  starting: number;
-  limit: number;
-  queued: number;
-  maxSessionsPerUser: number;
-  queue: { maxLength: number; maxWaitSeconds: number };
-  kinds: string[];
-  browsers: string[];
-  ttl: { idleDefaultSeconds: number; idleMaxSeconds: number; maxDefaultSeconds: number; maxMaxSeconds: number };
-  egress: { internet: boolean; allow: EgressRule[] };
-}
-
-export interface TeamList {
-  items: TeamInfo[];
-}
-
-export interface PrepullInfo {
-  key: string;
-  ready: boolean;
-  nodesReady: number;
-  nodesDesired: number;
-}
-
-export interface Info {
-  version: string;
-  playwright: { supported: string[]; browsers: Record<string, string[]> };
-  cdp: { browser: string; version: string };
-  liveView: { cdp: boolean; playwright: boolean };
-  egress?: { status: string; checkedAt?: IsoDateTime | null; reachable?: string[] | null } | null;
-  prepull?: PrepullInfo[] | null;
-  limits?: {
-    createsPerSecond: number;
-    createsBurst: number;
-    tokenFailuresPerMinute: number;
-    listMax: number;
-    startupTimeoutSeconds: number;
-  } | null;
-  auth: { oidc: boolean; managedTokens: boolean; auditQuery: boolean };
-}
+export type SessionView = Omit<S['SessionView'], 'kind' | 'state'> & { kind: SessionKind; state: SessionState };
+export type SessionList = Omit<S['SessionList'], 'items'> & { items: SessionView[] };
+export type Owner = S['Owner'];
+export type AuditEvent = Omit<S['AuditEvent'], 'detail'> & { detail?: unknown };
+export type EventList = Omit<S['SessionEventList'], 'items'> & { items: AuditEvent[] };
+export type EgressRule = S['EgressRule'];
+export type TeamInfo = S['TeamInfo'];
+export type TeamList = S['TeamList'];
+export type PrepullInfo = S['PrepullInfo'];
+export type Info = S['Info'];
+export type LiveTarget = S['LiveViewTarget'];
 
 export type TokenStatus = 'active' | 'expired' | 'revoked';
 
@@ -163,14 +74,8 @@ export interface TokenOptions {
   roles: GrantableRole[];
 }
 
-export interface LiveTarget {
-  id: string;
-  url?: string;
-  title?: string;
-  type?: string;
-}
-
 export type LiveMessage =
   | { type: 'targets'; items: LiveTarget[] }
-  | { type: 'frame'; target: string; width: number; height: number; at?: string | number }
-  | { type: 'ended'; reason?: string };
+  | { type: 'frame'; target: string; width: number; height: number; at?: string }
+  | { type: 'ended'; reason?: string }
+  | { type: 'error'; code: string; message: string };
