@@ -23,25 +23,39 @@ pub const SERVER_INIT_CONTAINER: &str = "playwright-server";
 pub const PLAYWRIGHT_PORT_NAME: &str = "playwright";
 /// Name of the DevTools port.
 pub const CDP_PORT_NAME: &str = "cdp";
-/// The DevTools port of CDP session pods (S1-03): Chrome listens on it on every address, and it
-/// is the port the broker dials, the probes check and the NetworkPolicy opens.
-///
-/// It must be on Chrome's restricted-port list (`net/base/port_util.cc`, `ERR_UNSAFE_PORT`), so
-/// nothing that runs inside the browser can load, fetch or WebSocket-connect to the DevTools
-/// endpoint, whatever the host. 6000 (X11) has been on the list since the first Chrome release
-/// and is not privileged. The image's own entrypoint (chromedp `run.sh`: socat on 9222 to Chrome
-/// on 9223) is overridden by the flags the builder appends last (Chrome takes the last value of
-/// a switch), so its socat forwards to a closed port.
-pub const DEVTOOLS_PORT: u16 = 6000;
-/// Chrome switches `cdp.args` must not set: they would move the DevTools listener off
-/// [`DEVTOOLS_PORT`], allow restricted ports again, or allow page origins on the DevTools socket.
-pub const FORBIDDEN_CDP_SWITCHES: &[&str] = &[
-    "explicitly-allowed-ports",
-    "remote-debugging-port",
-    "remote-debugging-address",
-    "remote-debugging-pipe",
-    "remote-allow-origins",
+/// The DevTools port of CDP session pods: [`faststeer_core::model::CDP_PORT`], on Chrome's
+/// restricted-port list (S1-03). The image's own entrypoint (chromedp `run.sh`: socat on 9222 to
+/// Chrome on 9223) is overridden by the flags the builder appends last (Chrome takes the last
+/// value of a switch), so its socat forwards to a closed port.
+pub const DEVTOOLS_PORT: u16 = faststeer_core::model::CDP_PORT;
+pub use faststeer_core::model::{FORBIDDEN_CDP_SWITCHES, forbidden_cdp_switch};
+/// Variables the kubelet sets in every container for the API server's `kubernetes` Service,
+/// even with `enableServiceLinks: false` (FS-N15). Session containers set them to empty values,
+/// which take precedence, so nothing in the browser learns where the API server is.
+pub const KUBERNETES_SERVICE_ENV: &[&str] = &[
+    "KUBERNETES_SERVICE_HOST",
+    "KUBERNETES_SERVICE_PORT",
+    "KUBERNETES_SERVICE_PORT_HTTPS",
+    "KUBERNETES_PORT",
+    "KUBERNETES_PORT_443_TCP",
+    "KUBERNETES_PORT_443_TCP_PROTO",
+    "KUBERNETES_PORT_443_TCP_PORT",
+    "KUBERNETES_PORT_443_TCP_ADDR",
 ];
+
+/// `env` of a session container: `vars`, then [`KUBERNETES_SERVICE_ENV`] with empty values.
+fn session_env(vars: &[(&str, &str)]) -> Vec<EnvVar> {
+    vars.iter()
+        .copied()
+        .chain(KUBERNETES_SERVICE_ENV.iter().map(|k| (*k, "")))
+        .map(|(name, value)| EnvVar {
+            name: name.into(),
+            value: Some(value.into()),
+            ..Default::default()
+        })
+        .collect()
+}
+
 /// DevTools HTTP endpoint that answers once the browser accepts connections.
 pub const CDP_VERSION_PATH: &str = "/json/version";
 /// Starts the headless shell of a Playwright image (`cdp.fromPlaywright`); the revision in the
@@ -66,19 +80,6 @@ pub enum PodBuildError {
     /// `cdp.args` sets a switch of [`FORBIDDEN_CDP_SWITCHES`].
     #[error("cdp.args must not set --{0}")]
     ForbiddenSwitch(&'static str),
-}
-
-/// The switch of [`FORBIDDEN_CDP_SWITCHES`] that `arg` sets, if any. Chrome on Linux takes
-/// `--name`, `-name`, `--name=value` and `-name=value`, and matches names exactly; this matches
-/// them without regard to ASCII case too.
-pub fn forbidden_cdp_switch(arg: &str) -> Option<&'static str> {
-    let a = arg.trim();
-    let name = a.strip_prefix("--").or_else(|| a.strip_prefix('-'))?;
-    let name = name.split('=').next().unwrap_or_default();
-    FORBIDDEN_CDP_SWITCHES
-        .iter()
-        .copied()
-        .find(|f| f.eq_ignore_ascii_case(name))
 }
 
 /// The pod of a session: §6.1 for Playwright (without the live-view init container in this
@@ -130,6 +131,7 @@ pub fn build_session_pod(
                     )),
                     security_context: Some(restricted()),
                     volume_mounts: Some(vec![mount(FASTSTEER_VOLUME, FASTSTEER_MOUNT, false)]),
+                    env: Some(session_env(&[])),
                     ..Default::default()
                 });
             }
@@ -197,11 +199,7 @@ pub fn build_session_pod(
     };
     let r = &img.resources;
     let browser = Container {
-        env: Some(vec![EnvVar {
-            name: "HOME".into(),
-            value: Some("/tmp".into()),
-            ..Default::default()
-        }]),
+        env: Some(session_env(&[("HOME", "/tmp")])),
         readiness_probe: Some(readiness),
         liveness_probe: Some(tcp_probe(probe_port, 10, 3)),
         resources: Some(requirements(
@@ -419,7 +417,17 @@ mod tests {
                         "command": ["/bin/cp", "-a", "/opt/faststeer/.", "/faststeer/"],
                         "resources": {"requests": {"cpu": "10m", "memory": "16Mi"}, "limits": {"cpu": "200m", "memory": "64Mi"}},
                         "securityContext": {"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true, "capabilities": {"drop": ["ALL"]}},
-                        "volumeMounts": [{"name": "faststeer", "mountPath": "/faststeer"}]
+                        "volumeMounts": [{"name": "faststeer", "mountPath": "/faststeer"}],
+                        "env": [
+                            {"name": "KUBERNETES_SERVICE_HOST", "value": ""},
+                            {"name": "KUBERNETES_SERVICE_PORT", "value": ""},
+                            {"name": "KUBERNETES_SERVICE_PORT_HTTPS", "value": ""},
+                            {"name": "KUBERNETES_PORT", "value": ""},
+                            {"name": "KUBERNETES_PORT_443_TCP", "value": ""},
+                            {"name": "KUBERNETES_PORT_443_TCP_PROTO", "value": ""},
+                            {"name": "KUBERNETES_PORT_443_TCP_PORT", "value": ""},
+                            {"name": "KUBERNETES_PORT_443_TCP_ADDR", "value": ""}
+                        ]
                     }],
                     "containers": [{
                         "name": "browser",
@@ -427,7 +435,17 @@ mod tests {
                         "imagePullPolicy": "IfNotPresent",
                         "command": ["node", "/faststeer/bin/run-server.cjs", "run-server",
                                     "--port", "3000", "--host", "0.0.0.0", "--path", "/", "--max-clients", "1"],
-                        "env": [{"name": "HOME", "value": "/tmp"}],
+                        "env": [
+                            {"name": "HOME", "value": "/tmp"},
+                            {"name": "KUBERNETES_SERVICE_HOST", "value": ""},
+                            {"name": "KUBERNETES_SERVICE_PORT", "value": ""},
+                            {"name": "KUBERNETES_SERVICE_PORT_HTTPS", "value": ""},
+                            {"name": "KUBERNETES_PORT", "value": ""},
+                            {"name": "KUBERNETES_PORT_443_TCP", "value": ""},
+                            {"name": "KUBERNETES_PORT_443_TCP_PROTO", "value": ""},
+                            {"name": "KUBERNETES_PORT_443_TCP_PORT", "value": ""},
+                            {"name": "KUBERNETES_PORT_443_TCP_ADDR", "value": ""}
+                        ],
                         "ports": [{"name": "playwright", "containerPort": 3000, "protocol": "TCP"}],
                         "readinessProbe": {"tcpSocket": {"port": 3000}, "periodSeconds": 1, "failureThreshold": 60},
                         "livenessProbe": {"tcpSocket": {"port": 3000}, "periodSeconds": 10, "failureThreshold": 3},
@@ -481,7 +499,10 @@ mod tests {
         let pod = build_session_pod(&spec, &cfg, at()).unwrap();
         let c = &pod.spec.as_ref().unwrap().containers[0];
         assert_eq!(c.ports.as_ref().unwrap().len(), 1);
-        assert_eq!(c.env.as_ref().unwrap().len(), 1);
+        assert_eq!(
+            c.env.as_ref().unwrap().len(),
+            1 + KUBERNETES_SERVICE_ENV.len()
+        );
         assert_eq!(pod.spec.unwrap().init_containers.unwrap().len(), 1);
     }
 
@@ -667,6 +688,58 @@ mod tests {
         assert_eq!(forbidden_cdp_switch("--lang=en-US"), None);
         assert_eq!(forbidden_cdp_switch("--remote-debugging-portx"), None);
         assert_eq!(forbidden_cdp_switch("explicitly-allowed-ports"), None);
+    }
+
+    /// FS-N15: no session container learns the API server's address from the environment:
+    /// service links are off, and the variables the kubelet sets anyway for the `kubernetes`
+    /// Service are overridden with empty values in every container (plain values, no
+    /// `valueFrom`). The browser container keeps only `HOME` otherwise.
+    #[test]
+    fn fs_n15_session_pods_have_no_kubernetes_service_env() {
+        let cfg = config();
+        for spec in [playwright_spec("web"), cdp_spec("web", "alice@example.com")] {
+            let pod = build_session_pod(&spec, &cfg, at()).unwrap();
+            let ps = pod.spec.as_ref().unwrap();
+            assert_eq!(ps.enable_service_links, Some(false));
+            assert_eq!(ps.automount_service_account_token, Some(false));
+            let all: Vec<&Container> = ps
+                .containers
+                .iter()
+                .chain(ps.init_containers.iter().flatten())
+                .collect();
+            assert_eq!(
+                all.len(),
+                if spec.kind == SessionKind::Playwright {
+                    2
+                } else {
+                    1
+                }
+            );
+            for c in all {
+                let env = c.env.as_ref().expect("env is set");
+                assert!(c.env_from.is_none());
+                for k in KUBERNETES_SERVICE_ENV {
+                    let v: Vec<&EnvVar> = env.iter().filter(|e| e.name == *k).collect();
+                    assert_eq!(v.len(), 1, "{} {k}", c.name);
+                    assert_eq!(v[0].value.as_deref(), Some(""), "{} {k}", c.name);
+                    assert!(v[0].value_from.is_none());
+                }
+                assert!(env.iter().all(|e| e.value_from.is_none()));
+                let other: Vec<&str> = env
+                    .iter()
+                    .map(|e| e.name.as_str())
+                    .filter(|n| !KUBERNETES_SERVICE_ENV.contains(n))
+                    .collect();
+                let want: &[&str] = if c.name == BROWSER_CONTAINER {
+                    &["HOME"]
+                } else {
+                    &[]
+                };
+                assert_eq!(other, want, "{}", c.name);
+            }
+        }
+        assert!(KUBERNETES_SERVICE_ENV.contains(&"KUBERNETES_SERVICE_HOST"));
+        assert!(KUBERNETES_SERVICE_ENV.contains(&"KUBERNETES_PORT_443_TCP_ADDR"));
     }
 
     #[test]

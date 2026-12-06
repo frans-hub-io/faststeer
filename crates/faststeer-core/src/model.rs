@@ -535,9 +535,10 @@ pub struct ResolvedImage {
     pub version: String,
     /// UID of the browser container.
     pub run_as_user: i64,
-    /// Session port: 3000 for Playwright, 9222 for CDP.
+    /// Session port: [`PLAYWRIGHT_PORT`] for Playwright, [`CDP_PORT`] for CDP.
     pub port: u16,
-    /// DevTools port: 9222 for CDP sessions and for Chromium Playwright sessions with live view.
+    /// DevTools port: [`CDP_PORT`] for CDP sessions and for Chromium Playwright sessions with
+    /// live view.
     pub cdp_port: Option<u16>,
     /// Browser container resources. [`crate::ImageMap`] fills in the configured defaults; the
     /// server replaces them with the team's resources.
@@ -548,8 +549,43 @@ pub struct ResolvedImage {
 
 /// Playwright `run-server` port.
 pub const PLAYWRIGHT_PORT: u16 = 3000;
-/// DevTools port of session pods.
-pub const CDP_PORT: u16 = 9222;
+/// DevTools port of session pods (S1-03): Chrome listens on it on every address, and it is the
+/// port the broker dials, the readiness probe checks and the session NetworkPolicy opens
+/// (`networkPolicy.sessions.cdpPort` in the chart). The single source of truth: the Kubernetes
+/// backend's `DEVTOOLS_PORT` and the Playwright live-view wrapper use this value.
+///
+/// It must be on Chrome's restricted-port list (`net/base/port_util.cc`, `ERR_UNSAFE_PORT`), so
+/// nothing that runs inside the browser can load, fetch or WebSocket-connect to the DevTools
+/// endpoint, whatever the host. 6000 (X11) has been on the list since the first Chrome release
+/// and is not privileged.
+pub const CDP_PORT: u16 = 6000;
+
+/// Chrome switches `cdp.args` must not set: they would move the DevTools listener off
+/// [`CDP_PORT`], allow restricted ports again, or allow page origins on the DevTools socket.
+pub const FORBIDDEN_CDP_SWITCHES: &[&str] = &[
+    "explicitly-allowed-ports",
+    "remote-debugging-port",
+    "remote-debugging-address",
+    "remote-debugging-pipe",
+    "remote-allow-origins",
+];
+
+/// The switch of [`FORBIDDEN_CDP_SWITCHES`] that `arg` sets, if any. Chrome on Linux takes
+/// `--name`, `-name`, `--name=value` and `-name=value` and matches names exactly; this also
+/// matches without regard to ASCII case, after surrounding whitespace and with any number of
+/// leading dashes. An argument without a leading dash is not a switch.
+pub fn forbidden_cdp_switch(arg: &str) -> Option<&'static str> {
+    let a = arg.trim();
+    if !a.starts_with('-') {
+        return None;
+    }
+    let name = a.trim_start_matches('-');
+    let name = name.split('=').next().unwrap_or_default().trim();
+    FORBIDDEN_CDP_SWITCHES
+        .iter()
+        .copied()
+        .find(|f| f.eq_ignore_ascii_case(name))
+}
 
 /// What the scheduler asks the backend to start. Built by the server after authorization and
 /// policy.
@@ -1031,6 +1067,38 @@ pub fn trace_id(traceparent: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cdp_port_is_chrome_restricted_and_switches_are_matched() {
+        assert_eq!(CDP_PORT, 6000);
+        for (arg, want) in [
+            (
+                "--explicitly-allowed-ports=6000",
+                Some("explicitly-allowed-ports"),
+            ),
+            (
+                "-EXPLICITLY-ALLOWED-PORTS=1",
+                Some("explicitly-allowed-ports"),
+            ),
+            (
+                "--remote-debugging-port=9222",
+                Some("remote-debugging-port"),
+            ),
+            (
+                "  --Remote-Debugging-Address=0.0.0.0 ",
+                Some("remote-debugging-address"),
+            ),
+            ("--remote-debugging-pipe", Some("remote-debugging-pipe")),
+            ("---remote-allow-origins=*", Some("remote-allow-origins")),
+            ("--remote-allow-origins =*", Some("remote-allow-origins")),
+            ("--lang=en-US", None),
+            ("--remote-debugging-portx", None),
+            ("explicitly-allowed-ports", None),
+            ("", None),
+        ] {
+            assert_eq!(forbidden_cdp_switch(arg), want, "{arg}");
+        }
+    }
 
     #[test]
     fn s1_02_owner_is_matched_by_subject() {

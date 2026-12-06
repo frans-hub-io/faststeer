@@ -22,7 +22,7 @@ use crate::refusal;
 /// used the path form: it goes into `/json/*` answers only, never into logs (`Debug` masks it).
 #[derive(Clone, PartialEq, Eq)]
 pub struct CdpTarget {
-    /// The pod's DevTools address (`<pod ip>:9222`).
+    /// The pod's DevTools address (`<pod ip>:`[`faststeer_core::model::CDP_PORT`]).
     pub addr: SocketAddr,
     /// What `ws://<pod>/devtools/<rest>` becomes in `/json/*` answers:
     /// `wss://<public host>/cdp/<id>` plus `/t/<token>` when the request used the path token.

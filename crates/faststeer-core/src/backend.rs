@@ -58,8 +58,14 @@ pub trait SessionBackend: Send + Sync + 'static {
     fn usage(&self, team: &TeamName) -> TeamUsage;
     /// Every change of the cache.
     fn subscribe(&self) -> tokio::sync::broadcast::Receiver<SessionEvent>;
-    /// Health of the backend for `/readyz` and `/api/v1/info`.
+    /// Health of the backend for `/readyz` and `/api/v1/info`. Its `egress` combines every
+    /// policy: not enforced when any team's is not.
     fn status(&self) -> BackendStatus;
+    /// The egress status sessions of `team` run under (K-01): the probe result of the team's
+    /// own policy, or of the base policy for a team without one. New sessions of a team are
+    /// refused only on this status, so one team whose rules open a blocked range does not stop
+    /// the others. A backend that probes only once may return [`BackendStatus::egress`].
+    fn egress_for_team(&self, team: &TeamName) -> EgressStatus;
 }
 
 /// Result of [`SessionBackend::create`].

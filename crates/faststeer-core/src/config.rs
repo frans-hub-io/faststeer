@@ -49,6 +49,13 @@ pub mod env {
     pub const DATABASE_URL: &str = "FASTSTEER_DATABASE_URL";
     /// Overrides `fastproof.tokenFile`.
     pub const FASTPROOF_TOKEN_FILE: &str = "FASTSTEER_FASTPROOF_TOKEN_FILE";
+    /// The session seal key itself (at least 32 bytes); wins over `sessions.sealKeyFile`. Read
+    /// by the server, never stored in [`super::Config`].
+    pub const SESSION_SEAL_KEY: &str = "FASTSTEER_SESSION_SEAL_KEY";
+    /// Overrides `sessions.sealKeyFile`.
+    pub const SESSION_SEAL_KEY_FILE: &str = "FASTSTEER_SESSION_SEAL_KEY_FILE";
+    /// Overrides `egress.probeControl` (comma-separated `host:port`).
+    pub const EGRESS_PROBE_CONTROL: &str = "FASTSTEER_EGRESS_PROBE_CONTROL";
     /// Prefix of the OIDC variables read by `franshub_oidc::OidcConfig::from_env`.
     pub const OIDC_PREFIX: &str = "FASTSTEER_";
     /// Broker pod name (downward API).
@@ -295,6 +302,11 @@ pub struct SessionsConfig {
     pub termination_grace_period_seconds: u32,
     /// Sizes of the `/tmp` and `/dev/shm` volumes.
     pub empty_dir: EmptyDirConfig,
+    /// File that holds the session seal key (K-04: an HMAC key of at least 32 bytes, the same
+    /// on every replica). Session pods are sealed at create and only sealed pods count as
+    /// sessions. Without a key (and without `FASTSTEER_SESSION_SEAL_KEY`) pods are recognised by
+    /// name and labels only.
+    pub seal_key_file: Option<PathBuf>,
 }
 
 impl Default for SessionsConfig {
@@ -310,6 +322,7 @@ impl Default for SessionsConfig {
             tolerations: Vec::new(),
             termination_grace_period_seconds: 3,
             empty_dir: EmptyDirConfig::default(),
+            seal_key_file: None,
         }
     }
 }
@@ -382,7 +395,10 @@ pub struct CdpConfig {
     pub image: String,
     /// UID of the browser container.
     pub run_as_user: i64,
-    /// Extra Chrome flags (admin only); `--remote-allow-origins` is rejected.
+    /// Extra Chrome flags (admin only). The switches of
+    /// [`crate::model::FORBIDDEN_CDP_SWITCHES`] (`--explicitly-allowed-ports`,
+    /// `--remote-debugging-port`, `--remote-debugging-address`, `--remote-debugging-pipe`,
+    /// `--remote-allow-origins`; one or two dashes, any case) are rejected.
     pub args: Vec<String>,
     /// Control connections per session.
     pub max_control_connections: u32,
@@ -593,6 +609,11 @@ pub struct EgressCheckConfig {
     pub probe_interval_seconds: u64,
     /// Extra `host:port` targets that must be unreachable.
     pub probe_targets: Vec<String>,
+    /// `host:port` targets session pods must reach (K-12): the probe's control check, which
+    /// tells "the policy blocks everything" from "the probe could not run". Empty means the
+    /// resolver of the probe pod on port 53; set it when that resolver is a node-local DNS
+    /// cache the session policy does not open.
+    pub probe_control: Vec<String>,
 }
 
 impl Default for EgressCheckConfig {
@@ -601,6 +622,7 @@ impl Default for EgressCheckConfig {
             verify: EgressVerify::Required,
             probe_interval_seconds: 21600,
             probe_targets: Vec::new(),
+            probe_control: Vec::new(),
         }
     }
 }
@@ -802,6 +824,34 @@ impl Config {
         if let Some(v) = get(env::FASTPROOF_TOKEN_FILE) {
             self.fastproof.token_file = Some(PathBuf::from(v));
         }
+        if let Some(v) = get(env::SESSION_SEAL_KEY_FILE) {
+            let p = PathBuf::from(v);
+            if !p.is_absolute() {
+                return Err(invalid(
+                    env::SESSION_SEAL_KEY_FILE,
+                    "must be an absolute path, such as /etc/faststeer/seal/seal-key",
+                ));
+            }
+            self.sessions.seal_key_file = Some(p);
+        }
+        if let Some(v) = get(env::EGRESS_PROBE_CONTROL) {
+            let list: Vec<String> = v
+                .split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(String::from)
+                .collect();
+            if let Some(i) = list.iter().position(|t| !is_probe_target(t)) {
+                return Err(invalid(
+                    env::EGRESS_PROBE_CONTROL,
+                    format!(
+                        "entry {} must be host:port, such as 169.254.20.10:53",
+                        i + 1
+                    ),
+                ));
+            }
+            self.egress.probe_control = list;
+        }
         Ok(())
     }
 
@@ -918,6 +968,14 @@ impl Config {
                 "must be a DNS subdomain name",
             ));
         }
+        if let Some(f) = &s.seal_key_file
+            && !f.is_absolute()
+        {
+            return Err(invalid(
+                "sessions.sealKeyFile",
+                "must be an absolute path, such as /etc/faststeer/seal/seal-key",
+            ));
+        }
         check_range(
             "sessions.startupTimeoutSeconds",
             s.startup_timeout_seconds,
@@ -994,11 +1052,19 @@ impl Config {
         }
         check_uid("cdp.runAsUser", c.run_as_user)?;
         for (i, a) in c.args.iter().enumerate() {
-            let name = a.trim_start_matches('-').split('=').next().unwrap_or("");
-            if name.eq_ignore_ascii_case("remote-allow-origins") {
+            if let Some(f) = crate::model::forbidden_cdp_switch(a) {
+                let why = match f {
+                    "remote-allow-origins" => {
+                        "it would let web pages open the browser's DevTools socket"
+                    }
+                    "explicitly-allowed-ports" => {
+                        "it would let pages in the browser reach restricted ports such as the DevTools port"
+                    }
+                    _ => "FastSteer sets the DevTools listener itself",
+                };
                 return Err(invalid(
                     format!("cdp.args[{i}]"),
-                    "--remote-allow-origins is not allowed: it would let web pages open the browser's DevTools socket",
+                    format!("--{f} is not allowed: {why}"),
                 ));
             }
             if a.is_empty() || a.chars().any(char::is_control) {
@@ -1131,10 +1197,24 @@ impl Config {
             7 * 86400,
         )?;
         for (i, t) in self.egress.probe_targets.iter().enumerate() {
-            if !valid_host_port(t) || !t.contains(':') {
+            if !is_probe_target(t) {
                 return Err(invalid(
                     format!("egress.probeTargets[{i}]"),
                     "must be host:port, such as 198.51.100.10:443",
+                ));
+            }
+        }
+        if self.egress.probe_control.len() > PROBE_CONTROL_MAX {
+            return Err(invalid(
+                "egress.probeControl",
+                format!("at most {PROBE_CONTROL_MAX} targets"),
+            ));
+        }
+        for (i, t) in self.egress.probe_control.iter().enumerate() {
+            if !is_probe_target(t) {
+                return Err(invalid(
+                    format!("egress.probeControl[{i}]"),
+                    "must be host:port, such as 169.254.20.10:53",
                 ));
             }
         }
@@ -1496,6 +1576,14 @@ fn valid_host_port(s: &str) -> bool {
             .and_then(|h| h.strip_suffix(']'))
             .is_some_and(|h| h.parse::<std::net::Ipv6Addr>().is_ok());
     port_ok && host_ok
+}
+
+/// Most `egress.probeControl` targets.
+pub const PROBE_CONTROL_MAX: usize = 8;
+
+/// A probe target: `host:port` with a port.
+fn is_probe_target(t: &str) -> bool {
+    valid_host_port(t) && t.contains(':')
 }
 
 fn valid_origin(s: &str) -> bool {
@@ -1969,6 +2057,31 @@ platform:
                 "cdp.args[0]: --remote-allow-origins is not allowed",
             ),
             (
+                m.replace(
+                    "cdp:\n",
+                    "cdp:\n  args: [\"--lang=en-US\", \"--Explicitly-Allowed-Ports=6000\"]\n",
+                ),
+                "cdp.args[1]: --explicitly-allowed-ports is not allowed",
+            ),
+            (
+                m.replace(
+                    "cdp:\n",
+                    "cdp:\n  args: [\"-remote-debugging-port=9222\"]\n",
+                ),
+                "cdp.args[0]: --remote-debugging-port is not allowed",
+            ),
+            (
+                m.replace(
+                    "cdp:\n",
+                    "cdp:\n  args: [\"--REMOTE-DEBUGGING-ADDRESS=127.0.0.1\"]\n",
+                ),
+                "cdp.args[0]: --remote-debugging-address is not allowed",
+            ),
+            (
+                m.replace("cdp:\n", "cdp:\n  args: [\"--remote-debugging-pipe\"]\n"),
+                "cdp.args[0]: --remote-debugging-pipe is not allowed",
+            ),
+            (
                 m.replace("cdp:\n", "cdp:\n  maxControlConnections: 17\n"),
                 "cdp.maxControlConnections: must be between 1 and 16, got 17",
             ),
@@ -2067,6 +2180,21 @@ platform:
             (
                 format!("{m}egress: {{probeTargets: [\"198.51.100.10\"]}}\n"),
                 "egress.probeTargets[0]: must be host:port",
+            ),
+            (
+                format!("{m}egress: {{probeControl: [\"169.254.20.10:53\", \"dns\"]}}\n"),
+                "egress.probeControl[1]: must be host:port",
+            ),
+            (
+                format!(
+                    "{m}egress: {{probeControl: [{}]}}\n",
+                    ["\"198.51.100.1:53\""; 9].join(", ")
+                ),
+                "egress.probeControl: at most 8 targets",
+            ),
+            (
+                format!("{m}sessions: {{sealKeyFile: seal-key}}\n"),
+                "sessions.sealKeyFile: must be an absolute path",
             ),
             (
                 format!("{m}platform: {{tokenPrefix: fss_}}\n"),
@@ -2213,6 +2341,8 @@ platform:
                 env::STATIC_TOKENS_FILE => Some("/config/tokens".into()),
                 env::DATABASE_URL => Some("postgres://db.example.com/faststeer".into()),
                 env::FASTPROOF_TOKEN_FILE => Some("/config/fastproof".into()),
+                env::SESSION_SEAL_KEY_FILE => Some("/etc/faststeer/seal/seal-key".into()),
+                env::EGRESS_PROBE_CONTROL => Some(" 169.254.20.10:53, ,[fd00::a]:53".into()),
                 env::PLATFORM_STORE => Some(String::new()),
                 _ => None,
             }
@@ -2236,6 +2366,14 @@ platform:
             c.fastproof.token_file,
             Some(PathBuf::from("/config/fastproof"))
         );
+        assert_eq!(
+            c.sessions.seal_key_file,
+            Some(PathBuf::from("/etc/faststeer/seal/seal-key"))
+        );
+        assert_eq!(
+            c.egress.probe_control,
+            vec!["169.254.20.10:53", "[fd00::a]:53"]
+        );
 
         let bad = |k: &'static str, v: &'static str| move |q: &str| (q == k).then(|| v.to_string());
         assert_eq!(
@@ -2255,6 +2393,21 @@ platform:
                 .unwrap_err()
                 .to_string(),
             "FASTSTEER_PLATFORM_STORE: must be kube, memory or postgres"
+        );
+        assert_eq!(
+            Config::from_yaml_with_env(
+                &minimal(),
+                bad(env::EGRESS_PROBE_CONTROL, "169.254.20.10:53,dns")
+            )
+            .unwrap_err()
+            .to_string(),
+            "FASTSTEER_EGRESS_PROBE_CONTROL: entry 2 must be host:port, such as 169.254.20.10:53"
+        );
+        assert_eq!(
+            Config::from_yaml_with_env(&minimal(), bad(env::SESSION_SEAL_KEY_FILE, "seal"))
+                .unwrap_err()
+                .to_string(),
+            "FASTSTEER_SESSION_SEAL_KEY_FILE: must be an absolute path, such as /etc/faststeer/seal/seal-key"
         );
         let conflict = |k: &str| match k {
             env::PLATFORM_STORE => Some("memory".to_string()),

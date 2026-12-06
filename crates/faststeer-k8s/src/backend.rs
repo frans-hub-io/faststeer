@@ -81,12 +81,14 @@ pub struct StartOptions {
     /// Interval of the pre-pull status poll.
     pub prepull_interval: Duration,
     /// Key of the session pod seals (K-04): pods are sealed at create, and only pods with a valid
-    /// seal are sessions. `None` in [`KubeBackend::start_with`] = the key from
+    /// seal are sessions. `faststeer serve` passes the key of `sessions.sealKeyFile` or
+    /// [`crate::seal::SEAL_KEY_ENV`]; `None` in [`KubeBackend::start_with`] = the key from
     /// [`crate::seal::SEAL_KEY_ENV`] or [`crate::seal::SEAL_KEY_FILE_ENV`]; without one, pods are
     /// recognised by name and labels only.
     pub seal_key: Option<SealKey>,
-    /// `host:port` control targets of the egress probe that replace the DNS check (K-12);
-    /// empty in [`KubeBackend::start_with`] = [`crate::egress::PROBE_CONTROL_ENV`].
+    /// `host:port` control targets of the egress probe that replace the DNS check (K-12):
+    /// `egress.probeControl` in `faststeer serve`; empty in [`KubeBackend::start_with`] =
+    /// [`crate::egress::PROBE_CONTROL_ENV`].
     pub probe_control: Vec<String>,
 }
 
@@ -927,7 +929,7 @@ impl SessionBackend for KubeBackend {
             .team_policy(&spec.team)
             .ok_or_else(|| BackendError::Invalid(format!("unknown team {}", spec.team)))?;
         if self.cfg.egress.verify == EgressVerify::Required {
-            match self.egress_for_team(&spec.team) {
+            match self.team_egress(&spec.team) {
                 EgressStatus::Enforced { .. } | EgressStatus::Skipped => {}
                 EgressStatus::Unknown => {
                     return Err(BackendError::Unavailable(format!(
@@ -1215,6 +1217,10 @@ impl SessionBackend for KubeBackend {
             prepull,
             warm: Vec::new(),
         }
+    }
+
+    fn egress_for_team(&self, team: &TeamName) -> EgressStatus {
+        self.team_egress(team)
     }
 }
 

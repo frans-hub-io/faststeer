@@ -46,7 +46,7 @@ pub const INTERNET_PROBE_TARGET: &str = "1.1.1.1:443";
 /// Environment variable of the broker with `host:port` control targets (comma-separated) that
 /// replace the DNS control check (K-12), for clusters where the resolver in the probe pod's
 /// `/etc/resolv.conf` is not what sessions may reach.
-pub const PROBE_CONTROL_ENV: &str = "FASTSTEER_EGRESS_PROBE_CONTROL";
+pub const PROBE_CONTROL_ENV: &str = faststeer_core::config::env::EGRESS_PROBE_CONTROL;
 /// Broker image user.
 const PROBE_UID: i64 = 65532;
 const TERMINATION_LOG: &str = "/dev/termination-log";
@@ -351,11 +351,11 @@ fn dns_failure(servers: &[IpAddr]) -> String {
     });
     if local {
         format!(
-            "the resolver of the probe pod ({list}, a node-local DNS cache) did not answer on port 53; sessions cannot resolve names either. Allow it in the session NetworkPolicy, or set {PROBE_CONTROL_ENV} to a target sessions may reach"
+            "the resolver of the probe pod ({list}, a node-local DNS cache) did not answer on port 53; sessions cannot resolve names either. Allow it in the session NetworkPolicy, or set egress.probeControl ({PROBE_CONTROL_ENV}) to a target sessions may reach"
         )
     } else {
         format!(
-            "the resolver of the probe pod ({list}) did not answer on port 53; sessions cannot resolve names either. Check the DNS rule of the session NetworkPolicy, or set {PROBE_CONTROL_ENV} to a target sessions may reach"
+            "the resolver of the probe pod ({list}) did not answer on port 53; sessions cannot resolve names either. Check the DNS rule of the session NetworkPolicy, or set egress.probeControl ({PROBE_CONTROL_ENV}) to a target sessions may reach"
         )
     }
 }

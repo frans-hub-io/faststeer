@@ -140,6 +140,11 @@ pub fn check_config(lookup: impl Fn(&str) -> Option<String>) -> Result<String, S
     let tokens = loaded.static_tokens.len();
     let store = format!("{:?}", loaded.cfg.platform.store).to_lowercase();
     let oidc = if loaded.oidc.is_some() { "on" } else { "off" };
+    let seal = if loaded.seal_key.is_some() {
+        "on"
+    } else {
+        "off"
+    };
     let (built, _) = setup::platform(
         loaded,
         Arc::new(LineAudit::new(AuditOut::Off)),
@@ -154,7 +159,7 @@ pub fn check_config(lookup: impl Fn(&str) -> Option<String>) -> Result<String, S
         }
     };
     let mut out = format!(
-        "{file}: the configuration is valid\n  teams: {}\n  Playwright versions: {}\n  static tokens: {tokens}\n  platform store: {store}\n  OIDC: {oidc}\n",
+        "{file}: the configuration is valid\n  teams: {}\n  Playwright versions: {}\n  static tokens: {tokens}\n  platform store: {store}\n  session seal key: {seal}\n  OIDC: {oidc}\n",
         list(&teams),
         list(&versions),
     );
@@ -220,6 +225,7 @@ async fn run(loaded: setup::Loaded, replica: ReplicaEnv) -> anyhow::Result<()> {
         .await
         .context("connecting to the Kubernetes API (in-cluster service account or kubeconfig)")?;
     let stores = platform_stores(&client, &replica, &loaded.cfg);
+    let seal_key = loaded.seal_key.clone();
     let (built, cfg) = setup::platform(loaded, Arc::new(LineAudit::new(out)), stores.clone())?;
     for n in &built.notes {
         tracing::warn!("{n}");
@@ -238,6 +244,8 @@ async fn run(loaded: setup::Loaded, replica: ReplicaEnv) -> anyhow::Result<()> {
         stop.clone(),
         StartOptions {
             broker_namespace: Some(replica.namespace.clone()),
+            seal_key,
+            probe_control: cfg.egress.probe_control.clone(),
             ..StartOptions::default()
         },
     )

@@ -19,11 +19,13 @@ use sha2::{Digest, Sha256};
 /// Annotation that holds the seal.
 pub const SEAL_ANNOTATION: &str = "faststeer.franshub.io/seal";
 /// Environment variable with the key (at least [`MIN_KEY_BYTES`] bytes).
-pub const SEAL_KEY_ENV: &str = "FASTSTEER_SESSION_SEAL_KEY";
+pub const SEAL_KEY_ENV: &str = faststeer_core::config::env::SESSION_SEAL_KEY;
 /// Environment variable with the path of a file that holds the key.
-pub const SEAL_KEY_FILE_ENV: &str = "FASTSTEER_SESSION_SEAL_KEY_FILE";
+pub const SEAL_KEY_FILE_ENV: &str = faststeer_core::config::env::SESSION_SEAL_KEY_FILE;
 /// Shortest key accepted.
 pub const MIN_KEY_BYTES: usize = 32;
+/// Largest key file read.
+pub const MAX_KEY_FILE_BYTES: u64 = 4096;
 /// Largest difference between the seal's issue time and the pod's `creationTimestamp`.
 pub const MAX_SKEW: chrono::Duration = chrono::Duration::minutes(10);
 
@@ -80,13 +82,30 @@ impl SealKey {
                 .map_err(|e| format!("{SEAL_KEY_ENV}: {e}"));
         }
         if let Some(p) = std::env::var_os(SEAL_KEY_FILE_ENV).filter(|v| !v.is_empty()) {
-            let bytes = std::fs::read(&p)
-                .map_err(|e| format!("{SEAL_KEY_FILE_ENV}: cannot read the key file: {e}"))?;
-            return Self::new(&bytes)
+            return Self::from_file(std::path::Path::new(&p))
                 .map(Some)
                 .map_err(|e| format!("{SEAL_KEY_FILE_ENV}: {e}"));
         }
         Ok(None)
+    }
+
+    /// The key in the file at `path` (at most [`MAX_KEY_FILE_BYTES`]; surrounding whitespace is
+    /// ignored).
+    pub fn from_file(path: &std::path::Path) -> Result<Self, String> {
+        use std::io::Read;
+        let f = std::fs::File::open(path)
+            .map_err(|e| format!("cannot read the key file {}: {e}", path.display()))?;
+        let mut bytes = Vec::new();
+        f.take(MAX_KEY_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("cannot read the key file {}: {e}", path.display()))?;
+        if bytes.len() as u64 > MAX_KEY_FILE_BYTES {
+            return Err(format!(
+                "the key file {} is larger than {MAX_KEY_FILE_BYTES} bytes",
+                path.display()
+            ));
+        }
+        Self::new(&bytes)
     }
 
     fn mac(&self, msg: &[u8]) -> [u8; 32] {

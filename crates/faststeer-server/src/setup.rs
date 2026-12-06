@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use faststeer_core::access::{PERMISSIONS, PermissionScope, ROLES};
 use faststeer_core::config::{self, Config, ConfigError, StoreKind};
+use faststeer_k8s::SealKey;
 use franshub_access::{AccessPolicy, AuditStore, Catalog};
 use franshub_auth::{Platform, PlatformSettings, StaticScopes, StaticTokens};
 use franshub_oidc::{CALLBACK_PATH, Oidc, OidcConfig, OidcRuntime, OidcSettings};
@@ -72,6 +73,33 @@ pub struct Loaded {
     pub static_tokens: StaticTokens,
     /// OIDC settings from `FASTSTEER_OIDC_*`, when the issuer is set.
     pub oidc: Option<OidcConfig>,
+    /// The session seal key ([`seal_key`]), when one is configured.
+    pub seal_key: Option<SealKey>,
+}
+
+/// The session seal key (K-04): `FASTSTEER_SESSION_SEAL_KEY` (the key itself), else the file of
+/// `sessions.sealKeyFile` (or `FASTSTEER_SESSION_SEAL_KEY_FILE`, which overrides it); `None`
+/// when neither is set. Errors name the variable or the YAML path.
+pub fn seal_key(
+    lookup: &impl Fn(&str) -> Option<String>,
+    cfg: &Config,
+) -> Result<Option<SealKey>, SetupError> {
+    if let Some(v) = lookup(config::env::SESSION_SEAL_KEY).filter(|v| !v.is_empty()) {
+        return SealKey::new(v.as_bytes())
+            .map(Some)
+            .map_err(|e| SetupError(format!("{}: {e}", config::env::SESSION_SEAL_KEY)));
+    }
+    let Some(path) = &cfg.sessions.seal_key_file else {
+        return Ok(None);
+    };
+    let source = if lookup(config::env::SESSION_SEAL_KEY_FILE).is_some_and(|v| !v.is_empty()) {
+        config::env::SESSION_SEAL_KEY_FILE
+    } else {
+        "sessions.sealKeyFile"
+    };
+    SealKey::from_file(path)
+        .map(Some)
+        .map_err(|e| SetupError(format!("{source}: {e}")))
 }
 
 /// Reads `FASTSTEER_OIDC_*`; the redirect URL defaults to `server.publicUrl` + `/auth/callback`.
@@ -109,12 +137,14 @@ pub fn load(lookup: impl Fn(&str) -> Option<String>) -> Result<Loaded, SetupErro
     let tokens_file = cfg.platform.static_tokens_file.clone();
     let static_tokens = load_static_tokens(&tokens_file, &policy)?;
     let oidc = oidc_config(&lookup, &cfg)?;
+    let seal_key = seal_key(&lookup, &cfg)?;
     Ok(Loaded {
         config_file,
         cfg: Arc::new(cfg),
         policy: Arc::new(policy),
         static_tokens,
         oidc,
+        seal_key,
     })
 }
 

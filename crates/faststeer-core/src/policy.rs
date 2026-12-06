@@ -2,7 +2,7 @@
 //! launch options, navigation URLs and the choice of team.
 
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -537,27 +537,35 @@ pub enum UrlVerdict {
     },
 }
 
-/// The `scheme` of [`UrlVerdict::Blocked`] for an `http` or `https` URL to the pod itself.
+/// The `scheme` of [`UrlVerdict::Blocked`] for an `http` or `https` URL to the pod itself
+/// ([`is_pod_local`]).
 pub const BLOCKED_LOOPBACK: &str = "loopback";
 
-/// Whether a URL host is the browser pod itself: `localhost` (and `*.localhost`), or a loopback,
-/// unspecified or link-local address. Chrome's own DevTools HTTP endpoint listens there, and a
-/// page on its origin can open any URL through `/json/new` (S1-03).
-fn is_local_host(host: Option<url::Host<&str>>) -> bool {
-    use std::net::Ipv6Addr;
-    let v6_local = |ip: Ipv6Addr| {
-        ip.is_loopback() || ip.is_unspecified() || (ip.segments()[0] & 0xffc0) == 0xfe80
-    };
-    match host {
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified() || ip.is_link_local(),
-        Some(url::Host::Ipv6(ip)) => match ip.to_ipv4_mapped() {
-            Some(v4) => v4.is_loopback() || v4.is_unspecified() || v4.is_link_local(),
-            None => v6_local(ip),
-        },
+fn pod_local_v4(ip: Ipv4Addr) -> bool {
+    ip.is_loopback() || ip.is_link_local() || ip.octets()[0] == 0
+}
+
+fn pod_local_v6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return pod_local_v4(v4);
+    }
+    ip.is_loopback() || ip.is_unspecified() || (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
+/// Whether a URL points at the browser's own pod: a `localhost` name (also `*.localhost` and with
+/// a trailing dot), a loopback (`127.0.0.0/8`, `::1`), "this network" (`0.0.0.0/8`, `::`) or
+/// link-local (`169.254.0.0/16`, `fe80::/10`) address, also in IPv4-mapped IPv6 form. Chrome's
+/// own DevTools HTTP endpoint listens there, and a page on its origin could open any URL through
+/// `/json/new` (S1-03); nothing a client needs runs there. The WHATWG parser has already turned
+/// every IPv4 spelling (`0x7f.1`, `2130706433`, `0177.0.0.1`) into the dotted form.
+pub fn is_pod_local(url: &Url) -> bool {
+    match url.host() {
         Some(url::Host::Domain(d)) => {
             let d = d.trim_end_matches('.').to_ascii_lowercase();
             d == "localhost" || d.ends_with(".localhost")
         }
+        Some(url::Host::Ipv4(ip)) => pod_local_v4(ip),
+        Some(url::Host::Ipv6(ip)) => pod_local_v6(ip),
         None => false,
     }
 }
@@ -565,13 +573,15 @@ fn is_local_host(host: Option<url::Host<&str>>) -> bool {
 /// The URL policy (`30-interfaces.md` §2.5): trims ASCII whitespace, parses with the WHATWG
 /// parser (which lowercases the scheme, removes tabs and newlines and normalises IPv4 hosts),
 /// and allows `http`, `https` and exactly `about:blank`. `http` and `https` URLs to the pod
-/// itself ([`BLOCKED_LOOPBACK`]: `localhost`, loopback, unspecified, link-local) are blocked.
+/// itself ([`is_pod_local`]) are blocked with [`BLOCKED_LOOPBACK`]. The one implementation for
+/// the server and the CDP proxy (`Page.navigate`, `Target.createTarget`, `/json/new`, request
+/// rewrites).
 pub fn check_navigation_url(url: &str) -> UrlVerdict {
     let trimmed = url.trim_matches(|c: char| c.is_ascii_whitespace());
     match Url::parse(trimmed) {
         Ok(u) => {
             let scheme = u.scheme();
-            if (scheme == "http" || scheme == "https") && is_local_host(u.host()) {
+            if (scheme == "http" || scheme == "https") && is_pod_local(&u) {
                 UrlVerdict::Blocked {
                     scheme: BLOCKED_LOOPBACK.into(),
                 }
@@ -1153,6 +1163,15 @@ mod tests {
             ("http://[::]/", "loopback"),
             ("http://[::ffff:127.0.0.1]/", "loopback"),
             ("http://169.254.169.254/latest", "loopback"),
+            ("http://0/", "loopback"),
+            ("http://0.1.2.3:6000/", "loopback"),
+            ("http://0177.0.0.1/", "loopback"),
+            ("http://127.1.2.3:6000/json/version", "loopback"),
+            ("http://[::ffff:7f00:1]/", "loopback"),
+            ("http://[::ffff:0.0.0.1]/", "loopback"),
+            ("http://[::ffff:169.254.1.1]/", "loopback"),
+            ("http://169.254.20.10:53/", "loopback"),
+            ("https://a.b.localhost/", "loopback"),
             ("http://[fe80::1]/", "loopback"),
         ];
         for (url, scheme) in blocked {

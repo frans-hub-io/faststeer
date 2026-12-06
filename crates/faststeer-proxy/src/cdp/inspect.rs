@@ -12,14 +12,14 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr};
 
-use faststeer_core::policy::{UrlVerdict, check_navigation_url};
+pub use faststeer_core::policy::is_pod_local;
+use faststeer_core::policy::{BLOCKED_LOOPBACK, UrlVerdict, check_navigation_url};
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
-use url::{Host, Url};
+use url::Url;
 
 use super::CdpPolicy;
 
@@ -224,53 +224,24 @@ pub fn upload_path_allowed(path: &str) -> bool {
     path_under(path, "tmp", None)
 }
 
+/// Reason for a URL whose host is the browser's own pod ([`is_pod_local`]).
+pub const LOCAL_HOST_REASON: &str = "URLs of the browser's own pod (localhost, loopback, link-local and unspecified addresses) cannot be opened";
+
 fn url_reason(scheme: &str) -> String {
-    if scheme == "invalid" {
-        "the URL is not valid; only http, https and about:blank can be opened".into()
-    } else {
-        format!("{scheme} URLs cannot be opened; only http, https and about:blank are allowed")
-    }
-}
-
-/// Reason for a URL whose host is the browser's own pod.
-pub const LOCAL_HOST_REASON: &str =
-    "loopback, link-local and unspecified addresses (the browser's own pod) cannot be opened";
-
-fn local_v4(ip: Ipv4Addr) -> bool {
-    ip.is_loopback() || ip.is_link_local() || ip.octets()[0] == 0
-}
-
-fn local_v6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return local_v4(v4);
-    }
-    ip.is_loopback() || ip.is_unspecified() || (ip.segments()[0] & 0xffc0) == 0xfe80
-}
-
-/// Whether a URL points at the browser's own pod: a `localhost` name, a loopback (`127.0.0.0/8`,
-/// `::1`), "this network" (`0.0.0.0/8`, `::`) or link-local (`169.254.0.0/16`, `fe80::/10`)
-/// address, also in IPv4-mapped IPv6 form. Nothing a client needs runs there, so such URLs are
-/// refused (S1-03, in addition to the DevTools port being one Chrome refuses to load). The
-/// WHATWG parser has already turned every IPv4 spelling (`0x7f.1`, `2130706433`) into the dotted
-/// form.
-pub fn is_pod_local(url: &Url) -> bool {
-    match url.host() {
-        Some(Host::Domain(d)) => {
-            let d = d.trim_end_matches('.').to_ascii_lowercase();
-            d == "localhost" || d.ends_with(".localhost")
+    match scheme {
+        "invalid" => "the URL is not valid; only http, https and about:blank can be opened".into(),
+        BLOCKED_LOOPBACK => LOCAL_HOST_REASON.into(),
+        _ => {
+            format!("{scheme} URLs cannot be opened; only http, https and about:blank are allowed")
         }
-        Some(Host::Ipv4(ip)) => local_v4(ip),
-        Some(Host::Ipv6(ip)) => local_v6(ip),
-        None => false,
     }
 }
 
-/// The URL policy of the proxy: [`check_navigation_url`] (`http`, `https`, `about:blank`), and
-/// no host of the browser's own pod ([`is_pod_local`]). The error is the reason for the client,
+/// The URL policy of the proxy: [`check_navigation_url`] (`http`, `https`, `about:blank`, and no
+/// host of the browser's own pod, [`is_pod_local`]). The error is the reason for the client,
 /// which never contains the URL (at most its scheme).
 pub fn check_url(url: &str) -> Result<Url, String> {
     match check_navigation_url(url) {
-        UrlVerdict::Allowed(u) if is_pod_local(&u) => Err(LOCAL_HOST_REASON.to_string()),
         UrlVerdict::Allowed(u) => Ok(u),
         UrlVerdict::Blocked { scheme } => Err(url_reason(&scheme)),
     }

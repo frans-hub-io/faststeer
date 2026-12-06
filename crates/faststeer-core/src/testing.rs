@@ -64,6 +64,7 @@ struct State {
     live: BTreeMap<SessionId, Arc<SessionRecord>>,
     ended: VecDeque<Arc<SessionRecord>>,
     status: BackendStatus,
+    team_egress: BTreeMap<TeamName, EgressStatus>,
     created: u32,
     ended_by: BTreeMap<SessionId, Option<Owner>>,
 }
@@ -98,6 +99,7 @@ impl FakeBackend {
                     prepull: Vec::new(),
                     warm: Vec::new(),
                 },
+                team_egress: BTreeMap::new(),
                 created: 0,
                 ended_by: BTreeMap::new(),
             }),
@@ -114,9 +116,16 @@ impl FakeBackend {
         f(&mut self.lock().knobs);
     }
 
-    /// Replaces the reported status.
+    /// Replaces the reported status. Teams without their own egress status
+    /// ([`Self::set_team_egress`]) run under its `egress`.
     pub fn set_status(&self, status: BackendStatus) {
         self.lock().status = status;
+    }
+
+    /// Sets the egress status of one team ([`SessionBackend::egress_for_team`]), as a per-team
+    /// probe would.
+    pub fn set_team_egress(&self, team: &TeamName, egress: EgressStatus) {
+        self.lock().team_egress.insert(team.clone(), egress);
     }
 
     /// Ends a session as the cluster would (crash, OOM, eviction, node loss).
@@ -453,6 +462,14 @@ impl SessionBackend for FakeBackend {
     fn status(&self) -> BackendStatus {
         self.lock().status.clone()
     }
+
+    fn egress_for_team(&self, team: &TeamName) -> EgressStatus {
+        let st = self.lock();
+        st.team_egress
+            .get(team)
+            .cloned()
+            .unwrap_or_else(|| st.status.egress.clone())
+    }
 }
 
 /// Builders for test data.
@@ -540,7 +557,7 @@ mod tests {
             .unwrap();
         assert_eq!(ready.state, SessionState::Ready);
         let up = ready.upstream().unwrap();
-        assert_eq!(up.addr.port(), 9222);
+        assert_eq!(up.addr.port(), 6000);
         assert!(up.addr.to_string().starts_with("198.51.100."));
         b.attach(&spec.id).await.unwrap();
         b.attach(&spec.id).await.unwrap();

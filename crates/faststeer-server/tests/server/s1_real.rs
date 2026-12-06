@@ -189,9 +189,9 @@ async fn s1_03_real_loopback_devtools_endpoint_is_unreachable() {
     );
 }
 
-/// S1-07: `Input.dispatchDragEvent` with `data.files` must not hand a page an arbitrary file.
+/// S1-07: `Input.dispatchDragEvent` with `data.files` outside `/tmp/` is refused by the CDP
+/// filter, so it never hands a page an arbitrary file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "S1-07: needs the Input.dispatchDragEvent rule of faststeer-proxy (isolation branch)"]
 async fn s1_07_real_drag_event_cannot_read_files() {
     let Some(st) = setup("s1-drag").await else {
         return;
@@ -202,6 +202,7 @@ async fn s1_07_real_drag_event_cannot_read_files() {
     eprintln!("S1-07 result: {v}");
     st.stop.cancel();
     assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["sent"], json!(["blocked", "blocked", "blocked"]), "{v}");
     assert!(
         v["viaDrag"].is_null() || v["viaDrag"] == "nofile",
         "/etc/passwd read through Input.dispatchDragEvent: {v}"

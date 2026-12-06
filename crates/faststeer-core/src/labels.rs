@@ -111,21 +111,6 @@ pub fn is_label_value(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
-/// Name of a team's slot Lease: `fs-slot-<team>-<n>`.
-pub fn slot_lease_name(team: &TeamName, n: u32) -> String {
-    format!("fs-slot-{team}-{n}")
-}
-
-/// The team and slot number of a slot Lease name made by [`slot_lease_name`].
-pub fn parse_slot_lease_name(name: &str) -> Option<(TeamName, u32)> {
-    let rest = name.strip_prefix("fs-slot-")?;
-    let (team, n) = rest.rsplit_once('-')?;
-    if n.len() > 1 && n.starts_with('0') {
-        return None;
-    }
-    Some((TeamName::parse(team).ok()?, n.parse().ok()?))
-}
-
 /// Name of a replica Lease: `fs-replica-<broker pod name>`.
 pub fn replica_lease_name(pod_name: &str) -> String {
     format!("fs-replica-{pod_name}")
@@ -459,8 +444,8 @@ mod tests {
                 server_image: None,
                 version: "159".into(),
                 run_as_user: 65534,
-                port: 9222,
-                cdp_port: Some(9222),
+                port: crate::model::CDP_PORT,
+                cdp_port: Some(crate::model::CDP_PORT),
                 resources: Resources::default(),
                 channels: vec![],
             },
@@ -657,15 +642,6 @@ mod tests {
 
     #[test]
     fn names_and_selectors() {
-        let web = TeamName::parse("web-ui").unwrap();
-        assert_eq!(slot_lease_name(&web, 3), "fs-slot-web-ui-3");
-        assert_eq!(
-            parse_slot_lease_name("fs-slot-web-ui-3"),
-            Some((web.clone(), 3))
-        );
-        assert_eq!(parse_slot_lease_name("fs-slot-web-ui-03"), None);
-        assert_eq!(parse_slot_lease_name("fs-slot--3"), None);
-        assert_eq!(parse_slot_lease_name("fs-replica-x"), None);
         assert_eq!(
             replica_lease_name("faststeer-7d9f-x2"),
             "fs-replica-faststeer-7d9f-x2"

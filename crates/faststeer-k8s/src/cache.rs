@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use faststeer_core::backend::RECENTLY_ENDED_CAPACITY;
-use faststeer_core::labels::{self, label};
+use faststeer_core::labels::label;
 use faststeer_core::{EndReason, SessionEvent, SessionId, SessionRecord, SessionState, TeamName};
 use k8s_openapi::api::coordination::v1::Lease;
 use k8s_openapi::api::core::v1::Pod;
@@ -322,11 +322,20 @@ pub fn parse_slot_lease_name(instance: &str, name: &str) -> Option<(TeamName, u3
     if let Some(tail) = rest
         .strip_prefix(h.as_str())
         .and_then(|r| r.strip_prefix('-'))
-        && let Some(parsed) = labels::parse_slot_lease_name(&format!("fs-slot-{tail}"))
+        && let Some(parsed) = parse_team_slot(tail)
     {
         return Some(parsed);
     }
-    labels::parse_slot_lease_name(name)
+    parse_team_slot(rest)
+}
+
+/// `<team>-<n>`: the tail of a slot Lease name; `n` without leading zeros.
+fn parse_team_slot(tail: &str) -> Option<(TeamName, u32)> {
+    let (team, n) = tail.rsplit_once('-')?;
+    if n.len() > 1 && n.starts_with('0') {
+        return None;
+    }
+    Some((TeamName::parse(team).ok()?, n.parse().ok()?))
 }
 
 /// The name and parsed content of a slot Lease of `instance`.
@@ -350,6 +359,7 @@ mod tests {
     use super::*;
     use crate::pod::build_session_pod;
     use crate::test_support::{config, playwright_spec};
+    use faststeer_core::labels;
     use serde_json::json;
 
     fn pod(uid: &str) -> (SessionId, Pod) {
@@ -572,6 +582,15 @@ mod tests {
             parse_slot_lease_name("faststeer", "fs-slot-web-1"),
             Some((web.clone(), 1))
         );
+        for bad in [
+            "fs-slot-web-01",
+            "fs-slot--3",
+            "fs-slot-web",
+            "fs-replica-x",
+            "fs-slot-e3fa9d0e-web-03",
+        ] {
+            assert_eq!(parse_slot_lease_name("faststeer", bad), None, "{bad}");
+        }
         let mut c = Cache {
             instance: "faststeer".into(),
             ..Default::default()

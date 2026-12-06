@@ -75,7 +75,7 @@ fn valid_configuration_is_summarised() {
     assert_eq!(
         out,
         format!(
-            "{}: the configuration is valid\n  teams: web\n  Playwright versions: 1.65\n  static tokens: 5\n  platform store: memory\n  OIDC: off\n",
+            "{}: the configuration is valid\n  teams: web\n  Playwright versions: 1.65\n  static tokens: 5\n  platform store: memory\n  session seal key: off\n  OIDC: off\n",
             f.path("config.yaml")
         )
     );
@@ -86,7 +86,7 @@ fn kube_store_is_accepted_and_postgres_refused() {
     let f = with_config(&config_yaml().replace("store: memory", "store: kube"));
     let out = f.check().unwrap();
     assert!(
-        out.ends_with("platform store: kube\n  OIDC: off\n"),
+        out.ends_with("platform store: kube\n  session seal key: off\n  OIDC: off\n"),
         "{out}"
     );
     let f = with_config(&config_yaml().replace("store: memory", "store: postgres"));
@@ -117,6 +117,120 @@ fn oidc_settings_come_from_the_environment() {
     let out = check_config(|k| env.get(k).cloned()).unwrap();
     assert!(out.contains("  OIDC: on\n"), "{out}");
     assert!(!out.contains("s3cret"));
+}
+
+/// K-04: the session seal key comes from `FASTSTEER_SESSION_SEAL_KEY`, else from the file of
+/// `sessions.sealKeyFile` (`FASTSTEER_SESSION_SEAL_KEY_FILE` overrides the path); errors name the
+/// variable or the YAML path and never the key.
+#[test]
+fn session_seal_key_sources() {
+    let key = "k".repeat(48);
+    let f = Files::valid();
+    std::fs::write(f.dir.join("seal-key"), format!("{key}\n")).unwrap();
+    std::fs::write(f.dir.join("short-key"), "short").unwrap();
+    let with_file = |path: &str| {
+        config_yaml().replace(
+            "platform:\n",
+            &format!("sessions:\n  sealKeyFile: {path}\nplatform:\n"),
+        )
+    };
+    std::fs::write(f.dir.join("config.yaml"), with_file(&f.path("seal-key"))).unwrap();
+    assert!(f.check().unwrap().contains("  session seal key: on\n"));
+
+    std::fs::write(f.dir.join("config.yaml"), with_file(&f.path("missing"))).unwrap();
+    let e = f.check().unwrap_err();
+    assert!(
+        e.starts_with("sessions.sealKeyFile: cannot read the key file "),
+        "{e}"
+    );
+    let e = f
+        .check_with("FASTSTEER_SESSION_SEAL_KEY_FILE", &f.path("short-key"))
+        .unwrap_err();
+    assert_eq!(
+        e,
+        "FASTSTEER_SESSION_SEAL_KEY_FILE: the session seal key has 5 bytes; at least 32 are required"
+    );
+    let out = f
+        .check_with("FASTSTEER_SESSION_SEAL_KEY_FILE", &f.path("seal-key"))
+        .unwrap();
+    assert!(out.contains("  session seal key: on\n"), "{out}");
+    let out = f.check_with("FASTSTEER_SESSION_SEAL_KEY", &key).unwrap();
+    assert!(
+        out.contains("  session seal key: on\n") && !out.contains(&key),
+        "{out}"
+    );
+    let e = f
+        .check_with("FASTSTEER_SESSION_SEAL_KEY", "tiny")
+        .unwrap_err();
+    assert!(e.starts_with("FASTSTEER_SESSION_SEAL_KEY: "), "{e}");
+    assert!(!e.contains("tiny"), "{e}");
+
+    std::fs::write(f.dir.join("config.yaml"), with_file("seal-key")).unwrap();
+    assert_eq!(
+        f.check().unwrap_err(),
+        format!(
+            "{}: sessions.sealKeyFile: must be an absolute path, such as /etc/faststeer/seal/seal-key",
+            f.path("config.yaml")
+        )
+    );
+}
+
+/// S1-03: `cdp.args` must not move or open the DevTools listener; the error names the file and
+/// the YAML path.
+#[test]
+fn forbidden_cdp_switches_are_refused_at_load() {
+    for (arg, name) in [
+        (
+            "--explicitly-allowed-ports=6000",
+            "explicitly-allowed-ports",
+        ),
+        ("-Remote-Debugging-Port=9222", "remote-debugging-port"),
+        (
+            "--remote-debugging-address=0.0.0.0",
+            "remote-debugging-address",
+        ),
+        ("--REMOTE-DEBUGGING-PIPE", "remote-debugging-pipe"),
+        ("-remote-allow-origins=*", "remote-allow-origins"),
+    ] {
+        let f = with_config(&config_yaml().replace(
+            "cdp:\n",
+            &format!("cdp:\n  args: [\"--lang=en-US\", \"{arg}\"]\n"),
+        ));
+        let e = f.check().unwrap_err();
+        assert!(
+            e.starts_with(&format!(
+                "{}: cdp.args[1]: --{name} is not allowed",
+                f.path("config.yaml")
+            )),
+            "{arg}: {e}"
+        );
+    }
+}
+
+/// K-12: `egress.probeControl` and its variable.
+#[test]
+fn egress_probe_control_is_checked() {
+    let f = with_config(&config_yaml().replace(
+        "platform:\n",
+        "egress:\n  probeControl: [\"169.254.20.10:53\", \"no-port\"]\nplatform:\n",
+    ));
+    assert_eq!(
+        f.check().unwrap_err(),
+        format!(
+            "{}: egress.probeControl[1]: must be host:port, such as 169.254.20.10:53",
+            f.path("config.yaml")
+        )
+    );
+    let f = Files::valid();
+    assert!(
+        f.check_with("FASTSTEER_EGRESS_PROBE_CONTROL", "169.254.20.10:53")
+            .is_ok()
+    );
+    assert_eq!(
+        f.check_with("FASTSTEER_EGRESS_PROBE_CONTROL", "169.254.20.10")
+            .unwrap_err(),
+        "FASTSTEER_EGRESS_PROBE_CONTROL: entry 1 must be host:port, such as 169.254.20.10:53"
+    );
 }
 
 #[test]

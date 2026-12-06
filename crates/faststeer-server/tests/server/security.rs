@@ -543,3 +543,58 @@ async fn fs_r29_egress_not_enforced_refuses_new_sessions_on_every_route() {
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(app.backend.created_count(), 0);
 }
+
+/// K-01: egress refusal is per team. Another team's failing probe (the combined status is not
+/// enforced) does not refuse a team whose own probe passed; a team whose own probe failed is
+/// refused even while the combined status says enforced.
+#[tokio::test]
+async fn k_01_egress_refusal_checks_only_the_sessions_team() {
+    use faststeer_core::TeamName;
+    use faststeer_core::backend::{BackendStatus, EgressStatus};
+    let app = TestApp::basic();
+    let web = TeamName::parse("web").unwrap();
+    let now = chrono::Utc::now();
+    let not_enforced = EgressStatus::NotEnforced {
+        checked_at: now,
+        reachable: vec!["198.51.100.10:443 (team data)".into()],
+    };
+    let status = |egress: EgressStatus| BackendStatus {
+        cache_synced: true,
+        last_api_contact: Some(now),
+        egress,
+        prepull: vec![],
+        warm: vec![],
+    };
+    let create = || {
+        bearer(req("POST", "/api/v1/sessions"), CI_TOKEN)
+            .body(json_body(json!({"team": "web"})))
+            .unwrap()
+    };
+
+    app.backend.set_status(status(not_enforced.clone()));
+    app.backend
+        .set_team_egress(&web, EgressStatus::Enforced { checked_at: now });
+    let (s, _, body) = app.send(create()).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    assert_eq!(app.backend.created_count(), 1);
+
+    app.backend
+        .set_status(status(EgressStatus::Enforced { checked_at: now }));
+    app.backend.set_team_egress(&web, not_enforced);
+    let (s, _, body) = app.send(create()).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["code"], "egress_not_enforced");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("session pods of team web can reach"),
+        "{v}"
+    );
+    let (s, _, _) = app
+        .send(authed("/playwright", CI_TOKEN).body(Body::empty()).unwrap())
+        .await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(app.backend.created_count(), 1);
+}

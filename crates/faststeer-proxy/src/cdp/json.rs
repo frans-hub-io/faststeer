@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use axum::body::Body;
+use faststeer_core::audit::NavigationVia;
 use faststeer_core::ids::TargetId;
 use faststeer_core::limits;
 use http::header::{CONTENT_TYPE, HeaderValue};
@@ -200,10 +201,11 @@ fn json_response(status: StatusCode, body: Vec<u8>) -> Response<Body> {
 ///
 /// - `Version`, `List`, `New`: the answer is rewritten by [`rewrite_discovery`] with
 ///   `t.ws_base`.
-/// - `New`: the decoded URL must pass [`check_url`](super::check_url) (empty opens `about:blank`); a
-///   refusal is a `403` text, `on_blocked(c, "/json/new", reason)`, and the pod is not
-///   contacted. An allowed URL calls `on_navigation(c, url, "/json/new")` and is forwarded
-///   re-encoded, so the pod opens exactly the checked URL. More than 8 KiB of query is a `400`.
+/// - `New`: the decoded URL must pass [`check_url`](super::check_url) (empty opens
+///   `about:blank`); a refusal is a `403` text, `on_blocked(c, "/json/new", reason)`, and the pod
+///   is not contacted. An allowed URL calls `on_navigation(c, url, "json/new")` (the audit `via`
+///   of [`NavigationVia::JsonNew`]) and is forwarded re-encoded, so the pod opens exactly the
+///   checked URL. More than 8 KiB of query is a `400`.
 /// - `Protocol`, `Activate`, `Close`: passed through.
 ///
 /// The pod request has `Host: <pod address>` and no `Origin`; pod failures are `502`/`504`
@@ -229,7 +231,7 @@ pub async fn proxy_json(
                 Some(u) if u.is_empty() => "/json/new".to_string(),
                 Some(u) => match check_url(&u) {
                     Ok(url) => {
-                        hooks.on_navigation(c, &url, "/json/new");
+                        hooks.on_navigation(c, &url, NavigationVia::JsonNew.as_str());
                         format!("/json/new?{}", encode_component(url.as_str()))
                     }
                     Err(reason) => {

@@ -170,12 +170,13 @@ impl KubeBackend {
 
     /// The egress status that sessions of `team` run under (K-01): the result of the probe with
     /// the team's label and placement, or of the base probe for a team without configuration.
-    pub fn egress_for_team(&self, team: &TeamName) -> EgressStatus {
+    /// [`faststeer_core::SessionBackend::egress_for_team`] answers this.
+    pub(super) fn team_egress(&self, team: &TeamName) -> EgressStatus {
         self.egress_state().for_team(team)
     }
 
-    /// The egress status of each configured team (the base policy is [`Self::egress_for_team`]
-    /// of any other team).
+    /// The egress status of each configured team (the base policy is
+    /// [`faststeer_core::SessionBackend::egress_for_team`] of any other team).
     pub fn egress_per_team(&self) -> BTreeMap<TeamName, EgressStatus> {
         self.egress_state().teams.clone()
     }

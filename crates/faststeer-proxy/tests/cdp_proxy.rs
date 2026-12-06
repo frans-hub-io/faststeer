@@ -500,7 +500,7 @@ async fn json_endpoints_are_rewritten() {
     );
     assert_eq!(
         f.next_event().await,
-        Ev::Nav("https://example.com/a?b=c".into(), "/json/new")
+        Ev::Nav("https://example.com/a?b=c".into(), "json/new")
     );
 
     let (s, _) = http("PUT", &format!("{}/json/new", f.http())).await;

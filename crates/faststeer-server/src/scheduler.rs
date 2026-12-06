@@ -146,11 +146,13 @@ pub fn shutting_down() -> ErrorReply {
     .with_retry_after(1)
 }
 
-/// The refusal when the egress probe found reachable targets.
-pub fn egress_refusal() -> ErrorReply {
+/// The refusal when the egress probe of `team`'s policy found reachable targets.
+pub fn egress_refusal(team: &TeamName) -> ErrorReply {
     ErrorReply::new(
         ErrorCode::EgressNotEnforced,
-        "New sessions are refused because the egress check found that session pods can reach addresses they must not reach. Ask your FastSteer admin to check the network policies.",
+        format!(
+            "New sessions are refused because the egress check found that session pods of team {team} can reach addresses they must not reach. Ask your FastSteer admin to check the network policies."
+        ),
     )
 }
 
@@ -612,8 +614,8 @@ impl Scheduler {
                     Ok(o) => o,
                     Err(e) => {
                         self.end_queued(&mut t, EndReason::Unknown, queue_result::CANCELLED);
-                        if self.egress_refused() {
-                            return Err(egress_refusal());
+                        if self.egress_refused(&spec.team) {
+                            return Err(egress_refusal(&spec.team));
                         }
                         return Err(ErrorReply::from(e));
                     }
@@ -663,11 +665,12 @@ impl Scheduler {
         }
     }
 
-    /// `egress.verify: required` and the last probe found reachable targets.
-    fn egress_refused(&self) -> bool {
+    /// `egress.verify: required` and the last probe of `team`'s policy found reachable targets
+    /// (K-01: another team's failing probe does not refuse this team).
+    fn egress_refused(&self, team: &TeamName) -> bool {
         self.egress == EgressVerify::Required
             && matches!(
-                self.backend.status().egress,
+                self.backend.egress_for_team(team),
                 EgressStatus::NotEnforced { .. }
             )
     }
@@ -686,8 +689,8 @@ impl Scheduler {
         {
             return Err(rate_limited(&self.limits, secs));
         }
-        if self.egress_refused() {
-            return Err(egress_refusal());
+        if self.egress_refused(&spec.team) {
+            return Err(egress_refusal(&spec.team));
         }
         let per_user = a.team.max_sessions_per_user;
         if per_user > 0 {
