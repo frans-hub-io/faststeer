@@ -175,7 +175,7 @@ fn warm_pods_are_session_pods_without_a_session() {
     let req = request(&c);
     let own = build_session_pod(&req, &c, Utc::now()).unwrap();
     assert_eq!(shape_digest(&w), shape_digest(&own));
-    assert!(runs_as_built(&w, &own));
+    assert_eq!(runs_as_built(&w, &own), Ok(()));
     assert_eq!(
         w.spec
             .as_ref()
@@ -585,4 +585,250 @@ fn shape_ignores_only_the_deadline() {
     other.spec.as_mut().unwrap().containers[0].image = Some("x".into());
     assert_ne!(shape_digest(&w), shape_digest(&other));
     assert_eq!(shape_digest(&w).len(), 64);
+}
+
+/// The env of a session container as the API server writes it back: the empty
+/// `KUBERNETES_*` values are omitted (`omitempty`).
+fn k8s_env(extra: &[(&str, &str)]) -> Vec<Value> {
+    extra
+        .iter()
+        .map(|(n, v)| json!({"name": n, "value": v}))
+        .chain(
+            crate::KUBERNETES_SERVICE_ENV
+                .iter()
+                .map(|n| json!({"name": n})),
+        )
+        .collect()
+}
+
+/// A warm pod of `cfg()` as a Kubernetes 1.36 API server returns it on a watch, written out by
+/// hand: the broker's metadata (labels, shape, seal) with the spec and status the cluster
+/// stores, defaults included.
+fn real_1_36_warm_pod(c: &Config, created: DateTime<Utc>) -> Pod {
+    let name = warm_pod_name(&c.sessions.instance, "playwright-1.65", 0);
+    let built = stored_warm(c, 0, created);
+    let t = created.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let sc = json!({"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true,
+                    "capabilities": {"drop": ["ALL"]}, "procMount": "Default"});
+    let init_res = json!({"requests": {"cpu": "10m", "memory": "16Mi"},
+                          "limits": {"cpu": "200m", "memory": "64Mi"}});
+    let v = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": name,
+            "namespace": "faststeer-sessions",
+            "uid": "6f1c1d7e-2b59-4c1a-9a57-2f0e4f2d9b11",
+            "resourceVersion": "48213",
+            "creationTimestamp": t,
+            "labels": built.metadata.labels,
+            "annotations": built.metadata.annotations,
+            "managedFields": [{"manager": "faststeer", "operation": "Update", "apiVersion": "v1",
+                               "time": t, "fieldsType": "FieldsV1", "fieldsV1": {"f:metadata": {}}}]
+        },
+        "spec": {
+            "volumes": [
+                {"name": "tmp", "emptyDir": {"sizeLimit": "512Mi"}},
+                {"name": "shm", "emptyDir": {"medium": "Memory", "sizeLimit": "256Mi"}},
+                {"name": "faststeer", "emptyDir": {"sizeLimit": "64Mi"}}
+            ],
+            "initContainers": [
+                {
+                    "name": "playwright-server",
+                    "image": SERVER,
+                    "command": ["/bin/cp", "-a", "/opt/faststeer/.", "/faststeer/"],
+                    "env": k8s_env(&[]),
+                    "resources": init_res,
+                    "volumeMounts": [{"name": "faststeer", "mountPath": "/faststeer"}],
+                    "terminationMessagePath": "/dev/termination-log",
+                    "terminationMessagePolicy": "File",
+                    "imagePullPolicy": "IfNotPresent",
+                    "securityContext": sc
+                },
+                {
+                    "name": "browsers-path",
+                    "image": IMAGE,
+                    "command": ["sh", "/faststeer/bin/make-browsers-path.sh", "/ms-playwright", "/faststeer/browsers"],
+                    "env": k8s_env(&[]),
+                    "resources": init_res,
+                    "volumeMounts": [{"name": "faststeer", "mountPath": "/faststeer"}],
+                    "terminationMessagePath": "/dev/termination-log",
+                    "terminationMessagePolicy": "File",
+                    "imagePullPolicy": "IfNotPresent",
+                    "securityContext": sc
+                }
+            ],
+            "containers": [{
+                "name": "browser",
+                "image": IMAGE,
+                "command": ["node", "/faststeer/bin/run-server.cjs", "run-server", "--port", "3000",
+                            "--host", "0.0.0.0", "--path", "/", "--max-clients", "1"],
+                "ports": [
+                    {"name": "playwright", "containerPort": 3000, "protocol": "TCP"},
+                    {"name": "cdp", "containerPort": 6665, "protocol": "TCP"}
+                ],
+                "env": k8s_env(&[
+                    ("HOME", "/tmp"),
+                    ("PLAYWRIGHT_BROWSERS_PATH", "/faststeer/browsers"),
+                    ("FASTSTEER_DEVTOOLS_FORWARD", "1")
+                ]),
+                "resources": {"requests": {"cpu": "250m", "memory": "384Mi"},
+                              "limits": {"cpu": "2", "memory": "1Gi", "ephemeral-storage": "1Gi"}},
+                "volumeMounts": [
+                    {"name": "tmp", "mountPath": "/tmp"},
+                    {"name": "shm", "mountPath": "/dev/shm"},
+                    {"name": "faststeer", "readOnly": true, "mountPath": "/faststeer"}
+                ],
+                "livenessProbe": {"tcpSocket": {"port": 3000}, "timeoutSeconds": 1, "periodSeconds": 10,
+                                  "successThreshold": 1, "failureThreshold": 3},
+                "readinessProbe": {"tcpSocket": {"port": 3000}, "timeoutSeconds": 1, "periodSeconds": 1,
+                                   "successThreshold": 1, "failureThreshold": 60},
+                "startupProbe": {"tcpSocket": {"port": 3000}, "timeoutSeconds": 1, "periodSeconds": 1,
+                                 "successThreshold": 1, "failureThreshold": 60},
+                "terminationMessagePath": "/dev/termination-log",
+                "terminationMessagePolicy": "File",
+                "imagePullPolicy": "IfNotPresent",
+                "securityContext": sc
+            }],
+            "restartPolicy": "Never",
+            "terminationGracePeriodSeconds": 3,
+            "activeDeadlineSeconds": warm_deadline_seconds(c),
+            "dnsPolicy": "ClusterFirst",
+            "serviceAccountName": "faststeer-session",
+            "serviceAccount": "faststeer-session",
+            "automountServiceAccountToken": false,
+            "nodeName": "kind-worker",
+            "securityContext": {"runAsUser": 1001, "runAsGroup": 1001, "runAsNonRoot": true,
+                                "fsGroup": 1001, "seccompProfile": {"type": "RuntimeDefault"},
+                                "supplementalGroupsPolicy": "Merge"},
+            "schedulerName": "default-scheduler",
+            "tolerations": [
+                {"key": "node.kubernetes.io/not-ready", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 300},
+                {"key": "node.kubernetes.io/unreachable", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 300}
+            ],
+            "priority": 0,
+            "enableServiceLinks": false,
+            "preemptionPolicy": "PreemptLowerPriority"
+        },
+        "status": {
+            "phase": "Running",
+            "conditions": [
+                {"type": "PodReadyToStartContainers", "status": "True", "lastProbeTime": null, "lastTransitionTime": t},
+                {"type": "Initialized", "status": "True", "lastProbeTime": null, "lastTransitionTime": t},
+                {"type": "Ready", "status": "True", "lastProbeTime": null, "lastTransitionTime": t},
+                {"type": "ContainersReady", "status": "True", "lastProbeTime": null, "lastTransitionTime": t},
+                {"type": "PodScheduled", "status": "True", "lastProbeTime": null, "lastTransitionTime": t}
+            ],
+            "hostIP": "172.18.0.3",
+            "hostIPs": [{"ip": "172.18.0.3"}],
+            "podIP": "10.244.1.17",
+            "podIPs": [{"ip": "10.244.1.17"}],
+            "startTime": t,
+            "initContainerStatuses": [
+                {"name": "playwright-server", "state": {"terminated": {"exitCode": 0, "reason": "Completed",
+                  "startedAt": t, "finishedAt": t, "containerID": "containerd://a1"}},
+                 "lastState": {}, "ready": true, "restartCount": 0, "image": SERVER,
+                 "imageID": format!("{SERVER}@sha256:{}", "1".repeat(64)), "containerID": "containerd://a1", "started": false},
+                {"name": "browsers-path", "state": {"terminated": {"exitCode": 0, "reason": "Completed",
+                  "startedAt": t, "finishedAt": t, "containerID": "containerd://a2"}},
+                 "lastState": {}, "ready": true, "restartCount": 0, "image": IMAGE,
+                 "imageID": format!("mcr.microsoft.com/playwright@sha256:{}", "2".repeat(64)), "containerID": "containerd://a2", "started": false}
+            ],
+            "containerStatuses": [
+                {"name": "browser", "state": {"running": {"startedAt": t}}, "lastState": {}, "ready": true,
+                 "restartCount": 0, "image": IMAGE, "imageID": format!("mcr.microsoft.com/playwright@sha256:{}", "2".repeat(64)),
+                 "containerID": "containerd://a3", "started": true}
+            ],
+            "qosClass": "Burstable"
+        }
+    });
+    serde_json::from_value(v).unwrap()
+}
+
+/// Regression (kind, Kubernetes 1.36): the API server's defaults (`procMount: Default`,
+/// `supplementalGroupsPolicy: Merge`, empty env values omitted, probe timings, termination
+/// message, scheduling fields, tolerations) made every real warm pod look tampered with, so no
+/// request ever claimed one. They are folded in; what the pod runs is still checked.
+#[test]
+fn a_warm_pod_as_kubernetes_1_36_returns_it_is_claimable() {
+    let c = cfg();
+    let now = Utc::now();
+    let real = real_1_36_warm_pod(&c, now - chrono::Duration::seconds(40));
+    assert_eq!(accept_warm(&real, "faststeer", Some(&key())), Ok(()));
+    let want = build_session_pod(&request(&c), &c, now).unwrap();
+    let shape = shape_digest(&want);
+    assert_eq!(
+        claim_check(&real, "playwright-1.65", &shape, &want, now),
+        Ok(())
+    );
+
+    // The fake API applies the same defaults to what the broker builds.
+    let mut faked = serde_json::to_value(stored_warm(&c, 0, now)).unwrap();
+    crate::test_support::api_server_defaults(&mut faked);
+    let faked: Pod = serde_json::from_value(faked).unwrap();
+    assert_eq!(
+        claim_check(&faked, "playwright-1.65", &shape, &want, now),
+        Ok(())
+    );
+
+    // Still refused when it runs something else.
+    fn browser(p: &mut Pod) -> &mut Container {
+        &mut p.spec.as_mut().unwrap().containers[0]
+    }
+    let mut bad: Vec<(&str, Pod)> = Vec::new();
+    let mut p = real.clone();
+    browser(&mut p)
+        .security_context
+        .as_mut()
+        .unwrap()
+        .privileged = Some(true);
+    bad.push(("privileged", p));
+    let mut p = real.clone();
+    browser(&mut p)
+        .security_context
+        .as_mut()
+        .unwrap()
+        .proc_mount = Some("Unmasked".into());
+    bad.push(("procMount", p));
+    let mut p = real.clone();
+    browser(&mut p)
+        .security_context
+        .as_mut()
+        .unwrap()
+        .capabilities
+        .as_mut()
+        .unwrap()
+        .add = Some(vec!["NET_ADMIN".into()]);
+    bad.push(("capabilities", p));
+    let mut p = real.clone();
+    browser(&mut p).env.as_mut().unwrap()[3].value = Some("10.96.0.1".into());
+    bad.push(("env", p));
+    let mut p = real.clone();
+    browser(&mut p).ports.as_mut().unwrap()[0].host_port = Some(3000);
+    bad.push(("hostPort", p));
+    let mut p = real.clone();
+    browser(&mut p).volume_mounts.as_mut().unwrap()[2].read_only = None;
+    bad.push(("read-write mount", p));
+    let mut p = real.clone();
+    p.spec
+        .as_mut()
+        .unwrap()
+        .security_context
+        .as_mut()
+        .unwrap()
+        .supplemental_groups = Some(vec![0]);
+    bad.push(("supplementalGroups", p));
+    let mut p = real.clone();
+    p.spec.as_mut().unwrap().host_users = Some(true);
+    bad.push(("hostUsers", p));
+    let mut p = real.clone();
+    let extra = browser(&mut p).clone();
+    p.spec.as_mut().unwrap().containers.push(extra);
+    bad.push(("extra container", p));
+    for (what, p) in bad {
+        assert!(
+            claim_check(&p, "playwright-1.65", &shape, &want, now).is_err(),
+            "{what}"
+        );
+    }
 }

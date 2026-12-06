@@ -582,6 +582,13 @@ async fn warm_pool(client: Client, ns: String, instance: String) {
     let mut events = a.subscribe();
     let sa = warm_request(&cfg, "faststeer-wa");
     let sb = warm_request(&cfg, "faststeer-wb");
+    // The broker's own view of the candidates, printed when the claim does not happen.
+    let view = format!(
+        "replica faststeer-wa: {:?}\nreplica faststeer-wb: {:?}",
+        a.warm_candidates(&sa),
+        b.warm_candidates(&sb)
+    );
+    eprintln!("warm candidates before the claims:\n{view}");
     let started = std::time::Instant::now();
     let (ra, rb) = tokio::join!(a.create(&sa), b.create(&sb));
     let (CreateOutcome::Created(ra), CreateOutcome::Created(rb)) =
@@ -589,11 +596,20 @@ async fn warm_pool(client: Client, ns: String, instance: String) {
     else {
         panic!("a request found no slot (limit 2)");
     };
-    assert_eq!(
-        u8::from(ra.warm) + u8::from(rb.warm),
-        1,
-        "exactly one request claims the single warm pod"
-    );
+    if u8::from(ra.warm) + u8::from(rb.warm) != 1 {
+        let live = warm_pods().await;
+        let dump: Vec<String> = live
+            .iter()
+            .map(|p| serde_json::to_string(p).unwrap_or_default())
+            .collect();
+        panic!(
+            "exactly one request must claim the single warm pod, but {} did\nbefore:\n{view}\nafter:\nreplica faststeer-wa: {:?}\nreplica faststeer-wb: {:?}\nwarm pods in the cluster:\n{}",
+            u8::from(ra.warm) + u8::from(rb.warm),
+            a.warm_candidates(&sa),
+            b.warm_candidates(&sb),
+            dump.join("\n")
+        );
+    }
     let (claimer, claimed, cold) = if ra.warm {
         (a.clone(), sa.clone(), sb.clone())
     } else {

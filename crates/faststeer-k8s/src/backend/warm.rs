@@ -15,13 +15,13 @@ use rand::seq::SliceRandom;
 use tokio_util::sync::CancellationToken;
 
 use super::{CallError, KubeBackend};
-use crate::pod::{build_warm_pod_from, warm_template};
+use crate::pod::{build_session_pod, build_warm_pod_from, warm_template};
 use crate::reaper::{Liveness, STARTUP_SLACK};
 use crate::record::try_record_from_pod;
 use crate::seal::seal_pod;
 use crate::warm::{
-    MAX_CLAIM_ATTEMPTS, PlanInput, WARM_SHAPE_ANNOTATION, WarmDelete, WarmPod, claim_patch,
-    claimable, free_ordinal, plan, shape_digest, warm_pod_name,
+    MAX_CLAIM_ATTEMPTS, PlanInput, WARM_SHAPE_ANNOTATION, WarmDelete, WarmPod, claim_check,
+    claim_patch, free_ordinal, plan, shape_digest, warm_pod_name,
 };
 
 /// Interval of the replenish loop when nothing wakes it.
@@ -294,13 +294,19 @@ impl KubeBackend {
     ) -> Result<Option<SessionRecord>, BackendError> {
         let shape = shape_digest(want);
         let now = Utc::now();
-        let mut candidates: Vec<Arc<Pod>> = self
-            .lock()
-            .warm
-            .values()
-            .filter(|p| claimable(p, &spec.image.key, &shape, want, now))
-            .cloned()
-            .collect();
+        let all: Vec<Arc<Pod>> = self.lock().warm.values().cloned().collect();
+        let mut candidates = Vec::new();
+        for p in all {
+            match claim_check(&p, &spec.image.key, &shape, want, now) {
+                Ok(()) => candidates.push(p),
+                Err(reason) => tracing::debug!(
+                    pod = p.metadata.name.as_deref().unwrap_or_default(),
+                    session_id = %spec.id,
+                    reason = %reason,
+                    "warm candidate skipped"
+                ),
+            }
+        }
         if candidates.is_empty() {
             return Ok(None);
         }
@@ -382,6 +388,34 @@ impl KubeBackend {
         self.warm_wake.notify_one();
         tracing::info!(session_id = %spec.id, pod = %record.pod_name, "claimed a warm pod");
         Ok(record)
+    }
+
+    /// Every warm pod in this replica's cache with why it could or could not serve `spec` now
+    /// (`Ok` = claimable), as `create` would judge it. For diagnostics (cluster tests, debug
+    /// endpoints); it changes nothing.
+    pub fn warm_candidates(&self, spec: &SessionSpec) -> Vec<(String, Result<(), String>)> {
+        let gated = self.gate_image(spec);
+        let spec = gated.as_ref().unwrap_or(spec);
+        let mut want = match build_session_pod(spec, &self.cfg, Utc::now()) {
+            Ok(p) => p,
+            Err(e) => return vec![(String::new(), Err(format!("the request's pod: {e}")))],
+        };
+        want.metadata.namespace = Some(self.namespace.clone());
+        if let Some(hook) = &self.opts.pod_hook {
+            hook(&mut want);
+        }
+        let shape = shape_digest(&want);
+        let now = Utc::now();
+        self.lock()
+            .warm
+            .values()
+            .map(|p| {
+                (
+                    p.metadata.name.clone().unwrap_or_default(),
+                    claim_check(p, &spec.image.key, &shape, &want, now),
+                )
+            })
+            .collect()
     }
 
     /// Pool state per configured key, from the last round.

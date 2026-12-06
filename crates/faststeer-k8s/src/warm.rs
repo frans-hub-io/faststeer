@@ -140,56 +140,203 @@ fn image_matches(live: Option<&str>, want: Option<&str>) -> bool {
     }
 }
 
-fn same_container(live: &Container, want: &Container) -> bool {
-    let ports = |c: &Container| -> Vec<(Option<String>, i32)> {
-        c.ports
-            .iter()
-            .flatten()
-            .map(|p| (p.name.clone(), p.container_port))
-            .collect()
+/// The security-relevant view of a container security context, with the values the API server
+/// fills in (`procMount: Default`) or that mean the same as unset (`privileged: false`, empty
+/// capability lists) folded together. Fields the API server may add in later releases do not
+/// break the comparison; the fields that decide what the container may do are all here.
+fn container_security(c: &Container) -> Value {
+    let Some(sc) = c.security_context.as_ref() else {
+        return Value::Null;
     };
-    live.name == want.name
-        && image_matches(live.image.as_deref(), want.image.as_deref())
-        && live.command == want.command
-        && live.args == want.args
-        && live.env == want.env
-        && live.env_from == want.env_from
-        && live.volume_mounts == want.volume_mounts
-        && live.security_context == want.security_context
-        && ports(live) == ports(want)
+    let caps = |v: Option<&Vec<String>>| -> Vec<String> {
+        let mut v: Vec<String> = v.into_iter().flatten().cloned().collect();
+        v.sort();
+        v
+    };
+    json!({
+        "privileged": sc.privileged.unwrap_or(false),
+        "allowPrivilegeEscalation": sc.allow_privilege_escalation,
+        "readOnlyRootFilesystem": sc.read_only_root_filesystem.unwrap_or(false),
+        "capabilitiesAdd": caps(sc.capabilities.as_ref().and_then(|c| c.add.as_ref())),
+        "capabilitiesDrop": caps(sc.capabilities.as_ref().and_then(|c| c.drop.as_ref())),
+        "runAsUser": sc.run_as_user,
+        "runAsGroup": sc.run_as_group,
+        "runAsNonRoot": sc.run_as_non_root,
+        "seccompProfile": sc.seccomp_profile,
+        "appArmorProfile": sc.app_armor_profile,
+        "seLinuxOptions": sc.se_linux_options,
+        "procMount": sc.proc_mount.as_deref().unwrap_or("Default"),
+    })
 }
 
-fn same_containers(live: Option<&Vec<Container>>, want: Option<&Vec<Container>>) -> bool {
+/// The pod security context as [`container_security`] does it for containers (the API server
+/// adds `supplementalGroupsPolicy: Merge`).
+fn pod_security(p: &k8s_openapi::api::core::v1::PodSpec) -> Value {
+    let Some(sc) = p.security_context.as_ref() else {
+        return Value::Null;
+    };
+    let mut groups: Vec<i64> = sc.supplemental_groups.clone().unwrap_or_default();
+    groups.sort();
+    json!({
+        "runAsUser": sc.run_as_user,
+        "runAsGroup": sc.run_as_group,
+        "runAsNonRoot": sc.run_as_non_root,
+        "fsGroup": sc.fs_group,
+        "supplementalGroups": groups,
+        "supplementalGroupsPolicy": sc.supplemental_groups_policy.as_deref().unwrap_or("Merge"),
+        "sysctls": sc.sysctls.clone().unwrap_or_default(),
+        "seccompProfile": sc.seccomp_profile,
+        "appArmorProfile": sc.app_armor_profile,
+        "seLinuxOptions": sc.se_linux_options,
+    })
+}
+
+fn mounts(c: &Container) -> Vec<Value> {
+    c.volume_mounts
+        .iter()
+        .flatten()
+        .map(|m| {
+            json!([
+                m.name,
+                m.mount_path,
+                m.read_only.unwrap_or(false),
+                m.sub_path.as_deref().unwrap_or(""),
+                m.sub_path_expr.as_deref().unwrap_or(""),
+                m.mount_propagation.as_deref().unwrap_or("None"),
+            ])
+        })
+        .collect()
+}
+
+/// Env vars with an empty value as unset: the API server does not write empty strings back
+/// (`omitempty`), so the broker's `KUBERNETES_SERVICE_HOST=""` returns without a value.
+fn env(c: &Container) -> Vec<Value> {
+    c.env
+        .iter()
+        .flatten()
+        .map(|e| json!([e.name, e.value.as_deref().unwrap_or(""), e.value_from]))
+        .collect()
+}
+
+fn ports(c: &Container) -> Vec<Value> {
+    c.ports
+        .iter()
+        .flatten()
+        .map(|p| {
+            json!([
+                p.name,
+                p.container_port,
+                p.host_port.unwrap_or(0),
+                p.host_ip.as_deref().unwrap_or(""),
+                p.protocol.as_deref().unwrap_or("TCP"),
+            ])
+        })
+        .collect()
+}
+
+/// Why `live` does not run what `want` runs; `None` when it does. Fields the API server
+/// defaults (pull policy, termination message, probe timings, canonical quantities) are not
+/// compared; the shape annotation covers what the broker built.
+fn container_difference(live: &Container, want: &Container) -> Option<String> {
+    let n = &want.name;
+    if live.name != want.name {
+        return Some(format!("container {} where {n} was built", live.name));
+    }
+    if !image_matches(live.image.as_deref(), want.image.as_deref()) {
+        return Some(format!(
+            "container {n}: image {} where {} was built",
+            live.image.as_deref().unwrap_or_default(),
+            want.image.as_deref().unwrap_or_default()
+        ));
+    }
+    let checks: [(&str, bool); 7] = [
+        ("command", live.command == want.command),
+        ("args", live.args == want.args),
+        ("env", env(live) == env(want)),
+        (
+            "envFrom",
+            live.env_from.as_deref().unwrap_or_default()
+                == want.env_from.as_deref().unwrap_or_default(),
+        ),
+        ("volumeMounts", mounts(live) == mounts(want)),
+        ("ports", ports(live) == ports(want)),
+        (
+            "securityContext",
+            container_security(live) == container_security(want),
+        ),
+    ];
+    checks
+        .iter()
+        .find(|(_, same)| !same)
+        .map(|(what, _)| format!("container {n}: {what} differs from what was built"))
+}
+
+fn containers_difference(
+    kind: &str,
+    live: Option<&Vec<Container>>,
+    want: Option<&Vec<Container>>,
+) -> Option<String> {
     let (l, w) = (live.map_or(&[][..], |v| v), want.map_or(&[][..], |v| v));
-    l.len() == w.len() && l.iter().zip(w).all(|(a, b)| same_container(a, b))
+    if l.len() != w.len() {
+        return Some(format!("{} {kind} where {} were built", l.len(), w.len()));
+    }
+    l.iter()
+        .zip(w)
+        .find_map(|(a, b)| container_difference(a, b))
 }
 
-/// Whether the stored warm pod runs what `want` (the pod the request would get) runs: the same
-/// containers in order with the same images (a digest the cluster appended to a tag is
-/// accepted), commands, arguments, environment, mounts, ports and security contexts; the same
-/// pod security context and service account; only emptyDir volumes with the same names. The
+/// Why the stored warm pod does not run what `want` (the pod the request would get) runs, or
+/// `Ok`: the same containers in order with the same images (a digest the cluster appended to a
+/// tag is accepted), commands, arguments, environment, mounts, ports and security contexts; the
+/// same pod security context and service account; no host namespaces; only emptyDir volumes
+/// with the same names. API server defaults are folded in (see [`container_security`]). The
 /// shape annotation says what the pod was built from; this checks what it is, so a pod that
 /// was replaced by a look-alike after its seal was copied is not claimed.
-pub fn runs_as_built(live: &Pod, want: &Pod) -> bool {
+pub fn runs_as_built(live: &Pod, want: &Pod) -> Result<(), String> {
     let (Some(l), Some(w)) = (live.spec.as_ref(), want.spec.as_ref()) else {
-        return false;
+        return Err("no pod spec".into());
     };
+    if let Some(d) = containers_difference("containers", Some(&l.containers), Some(&w.containers))
+        .or_else(|| {
+            containers_difference(
+                "init containers",
+                l.init_containers.as_ref(),
+                w.init_containers.as_ref(),
+            )
+        })
+    {
+        return Err(d);
+    }
+    if pod_security(l) != pod_security(w) {
+        return Err("pod securityContext differs from what was built".into());
+    }
+    if l.service_account_name != w.service_account_name {
+        return Err("service account differs from what was built".into());
+    }
+    if l.automount_service_account_token != Some(false) {
+        return Err("the service account token is mounted".into());
+    }
+    if l.host_network == Some(true) || l.host_pid == Some(true) || l.host_ipc == Some(true) {
+        return Err("host namespaces".into());
+    }
+    if l.host_users.is_some() && l.host_users != w.host_users {
+        return Err("hostUsers differs from what was built".into());
+    }
     let volumes = |v: Option<&Vec<k8s_openapi::api::core::v1::Volume>>| -> BTreeSet<String> {
         v.into_iter().flatten().map(|v| v.name.clone()).collect()
     };
-    same_containers(Some(&l.containers), Some(&w.containers))
-        && same_containers(l.init_containers.as_ref(), w.init_containers.as_ref())
-        && l.security_context == w.security_context
-        && l.service_account_name == w.service_account_name
-        && l.automount_service_account_token == Some(false)
-        && l.host_network != Some(true)
-        && l.host_pid != Some(true)
-        && l.host_ipc != Some(true)
-        && l.volumes
-            .iter()
-            .flatten()
-            .all(|v| v.empty_dir.is_some() && v.host_path.is_none())
-        && volumes(l.volumes.as_ref()) == volumes(w.volumes.as_ref())
+    if !l
+        .volumes
+        .iter()
+        .flatten()
+        .all(|v| v.empty_dir.is_some() && v.host_path.is_none())
+    {
+        return Err("a volume that is not an emptyDir".into());
+    }
+    if volumes(l.volumes.as_ref()) != volumes(w.volumes.as_ref()) {
+        return Err("volumes differ from what was built".into());
+    }
+    Ok(())
 }
 
 /// Whether the pod's Ready condition is true and it has an address.
@@ -217,18 +364,49 @@ fn created(pod: &Pod) -> DateTime<Utc> {
         .unwrap_or(DateTime::UNIX_EPOCH)
 }
 
-/// Whether `pod` (from the cache, accepted by [`accept_warm`]) can serve a request for `key`
-/// whose pod would be `want` with shape `shape`: unclaimed, Ready, not failing or deleted,
-/// younger than [`WARM_MAX_AGE_SECONDS`], built with the same shape and running as built.
+/// Why `pod` (from the cache, accepted by [`accept_warm`]) cannot serve a request for `key`
+/// whose pod would be `want` with shape `shape`, or `Ok`: it must be unclaimed, of that image,
+/// built with the same shape (the annotation: what the broker built), not deleted, Ready, not
+/// failing, younger than [`WARM_MAX_AGE_SECONDS`], and running as built ([`runs_as_built`]).
+pub fn claim_check(
+    pod: &Pod,
+    key: &str,
+    shape: &str,
+    want: &Pod,
+    now: DateTime<Utc>,
+) -> Result<(), String> {
+    if !is_unclaimed(pod) {
+        return Err("claimed".into());
+    }
+    if image_key(pod) != Some(key) {
+        return Err(format!(
+            "image key {} where {key} is asked",
+            image_key(pod).unwrap_or_default()
+        ));
+    }
+    if get(pod.metadata.annotations.as_ref(), WARM_SHAPE_ANNOTATION) != Some(shape) {
+        return Err(
+            "built with another shape (configuration, placement, image fallback or browser)".into(),
+        );
+    }
+    if pod.metadata.deletion_timestamp.is_some() {
+        return Err("being deleted".into());
+    }
+    if !pod_ready(pod) {
+        return Err("not ready".into());
+    }
+    if failed(pod) {
+        return Err("failed".into());
+    }
+    if (now - created(pod)).num_seconds() >= WARM_MAX_AGE_SECONDS as i64 {
+        return Err("too old".into());
+    }
+    runs_as_built(pod, want)
+}
+
+/// [`claim_check`] as a yes or no.
 pub fn claimable(pod: &Pod, key: &str, shape: &str, want: &Pod, now: DateTime<Utc>) -> bool {
-    is_unclaimed(pod)
-        && image_key(pod) == Some(key)
-        && get(pod.metadata.annotations.as_ref(), WARM_SHAPE_ANNOTATION) == Some(shape)
-        && pod.metadata.deletion_timestamp.is_none()
-        && pod_ready(pod)
-        && !failed(pod)
-        && (now - created(pod)).num_seconds() < WARM_MAX_AGE_SECONDS as i64
-        && runs_as_built(pod, want)
+    claim_check(pod, key, shape, want, now).is_ok()
 }
 
 /// The claim of one warm pod.

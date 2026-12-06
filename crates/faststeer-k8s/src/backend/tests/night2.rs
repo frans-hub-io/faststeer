@@ -154,6 +154,7 @@ fn fake_responder(f: Fake) -> Responder {
                     let uid = format!("pod-uid-{}", st.uid);
                     let rv = st.bump();
                     let mut v = created(body, &uid).1;
+                    crate::test_support::api_server_defaults(&mut v);
                     v["metadata"]["resourceVersion"] = json!(rv);
                     v["metadata"]["creationTimestamp"] = json!(labels::format_time(Utc::now()));
                     st.pods
