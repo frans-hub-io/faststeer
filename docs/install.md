@@ -34,8 +34,7 @@ tokens:
 ## Sessions namespace
 
 Session pods run in the release namespace by default, so that `helm install` needs no extra rights. That layout is
-for trials. A compromised broker could then reach every Secret and workload of the release namespace, so run
-production with a separate namespace: set `sessions.namespace`, and `sessions.createNamespace` to let the chart create
+for trials, because browser pods then share a namespace with the broker. Run production with a separate namespace: set `sessions.namespace`, and `sessions.createNamespace` to let the chart create
 it with the Pod Security `restricted` labels (the installing user then needs the right to create namespaces), or create
 and label it yourself. The chart's `ci/separate-namespace-values.yaml` shows the layout, and
 `security.requireSeparateSessionsNamespace: true` refuses the default. See [Security model](security-model.md).
@@ -84,10 +83,30 @@ Set `image.digest` and give every Playwright `image`, `serverImage` and the CDP 
 `security.requireImageDigests: true` makes the chart refuse any image without one. Release builds use
 `values-release.yaml` from the chart, which switches that on.
 
-## Try it in kind
-
 ## Verify the installation
 
-## Upgrade
+```sh
+kubectl -n faststeer rollout status deploy/faststeer
+kubectl -n faststeer port-forward svc/faststeer 8080:8080
+curl -sS -H "Authorization: Bearer $FASTSTEER_TOKEN" https://faststeer.example.com/api/v1/info
+```
+
+`/api/v1/info` lists the supported Playwright versions and, for callers with `settings:read`, the egress status and the
+pre-pull readiness of every image. Egress must read `enforced`. The broker also serves `/healthz` and `/readyz` on its
+metrics port (9090).
+
+## Next steps
+
+- [Try it in kind](getting-started.md#try-it-in-kind)
+- [Upgrade](upgrade.md)
+- [Sizing](sizing.md)
 
 ## Uninstall
+
+```sh
+helm -n faststeer uninstall faststeer
+```
+
+Session pods are not part of the release. Uninstall the release when no sessions are running, or delete the sessions
+namespace afterwards if you no longer need it. The seal Secret and the namespace the chart created for sessions
+(`sessions.createNamespace`) follow the release's own rules: check what is left with `kubectl get all,secret -n`.

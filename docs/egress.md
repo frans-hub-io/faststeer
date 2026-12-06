@@ -1,4 +1,4 @@
-# Egress and pre-pull
+# Egress and CNIs
 
 Session pods run untrusted pages, so the chart renders the network boundary for you. Enforcement needs a CNI that
 implements NetworkPolicy. With `egress.verify: required` (the default) the broker refuses new sessions until its own
@@ -90,9 +90,9 @@ through the internet rule.
 IPv6 is off by default, which blocks all IPv6 egress. With `networkPolicy.sessions.ipv6: true` the chart renders a
 `::/0` rule and requires at least one IPv6 range each in `clusterCIDRs` and `serviceCIDRs`.
 
-The DevTools port of the browser container (6665) must be reachable from the broker only; `networkPolicy.sessions.cdpPort`
-opens it. Chrome binds its own DevTools listener to loopback (port 6000), and a forwarder in the browser container
-exposes it on 6665. Both are ports Chrome refuses to load, so pages in the session cannot reach either.
+The broker reaches each session pod on its browser ports only. `networkPolicy.sessions.ports` and
+`networkPolicy.sessions.cdpPort` name the ports the session policy opens to the broker; leave them at the defaults
+unless you change the images.
 
 ## FQDN rules with Cilium
 
@@ -164,3 +164,25 @@ contain nothing but the application binary.
 
 The pods use the restricted security context, no service account token, and request `1m` CPU and `8Mi` memory.
 Node selector, tolerations and priority class follow `config.sessions`.
+
+## Network plugins
+
+Session isolation rests on NetworkPolicy, so the CNI must enforce it. kind's default CNI and some cloud defaults do
+not; `egress.verify: required` then keeps sessions from starting.
+
+| CNI | NetworkPolicy | FQDN rules | Notes |
+|---|---|---|---|
+| Cilium | Yes | With `networkPolicy.cilium.enabled: true` | Needed for `fqdn` entries. For its ingress or Gateway API, set `networkPolicy.broker.fromEntities: [ingress]`. |
+| Calico | Yes | No | Use `cidr` and `namespace` rules. An `fqdn` entry fails the install. |
+| Other CNIs | Check | No | Run the egress verification; if it reports not enforced, the CNI does not enforce the policy. |
+
+Things that differ between CNIs and are worth checking in your cluster:
+
+- Pod, Service and node address ranges (`clusterCIDRs`, `serviceCIDRs`, `nodeCIDRs`). The chart cannot know them.
+- Where DNS runs. With NodeLocal DNSCache, see the note above.
+- How the CNI treats node-originated traffic. The chart does not rely on it.
+- Whether ingress or gateway controllers run in the cluster's overlay or in the host network, which decides what
+  `networkPolicy.broker.ingressFrom` and `fromEntities` must name.
+
+The repository's `tests/kind` directory contains the cluster definitions and checks that CI runs against Cilium and
+Calico.

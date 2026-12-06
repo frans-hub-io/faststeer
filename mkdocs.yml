@@ -75,9 +75,30 @@ validation:
     anchors: warn
     unrecognized_links: warn
 
+exclude_docs: |
+  tools/
+
 nav:
   - Home: index.md
-  - Install: install.md
-  - Egress and pre-pull: egress.md
-  - CDP clients: clients.md
+  - Getting started: getting-started.md
+  - Concepts: concepts.md
+  - Clients:
+      - Playwright: playwright.md
+      - CDP and agents: clients.md
+      - MCP: mcp.md
+  - Operate:
+      - Install: install.md
+      - Teams and quotas: teams.md
+      - Egress and CNIs: egress.md
+      - Live view: live-view.md
+      - Audit: audit.md
+      - Metrics and dashboard: metrics.md
+      - FastProof integration: fastproof.md
+      - Upgrade: upgrade.md
+      - Sizing: sizing.md
+      - Limits: limits.md
   - Security model: security-model.md
+  - Migration: migration.md
+  - Reference:
+      - API reference: api.md
+      - Error codes: errors.md
