@@ -95,6 +95,11 @@ pub mod annotation {
     pub const IMAGE_KEY: &str = "faststeer.franshub.io/image-key";
     /// `"true"` for implicit sessions.
     pub const IMPLICIT: &str = "faststeer.franshub.io/implicit";
+    /// RFC 3339 time a warm pod was claimed; present only on claimed warm pods, where it is
+    /// the session's creation time.
+    pub const CLAIMED_AT: &str = "faststeer.franshub.io/claimed-at";
+    /// SHA-256 of the pod spec a warm pod was built with (without `activeDeadlineSeconds`).
+    pub const WARM_SHAPE: &str = "faststeer.franshub.io/warm-shape";
 }
 
 /// Whether `s` is a valid Kubernetes label value (empty, or up to 63 characters of
@@ -330,8 +335,8 @@ pub struct DecodedSession {
     pub ended_by: Option<String>,
     /// Implicit session.
     pub implicit: bool,
-    /// Claimed from the warm pool (`warm` label was removed on claim; this is `false` unless the
-    /// `warm` label is still present).
+    /// Claimed from the warm pool: the [`annotation::CLAIMED_AT`] annotation is present (the
+    /// `warm` label is removed on claim).
     pub warm: bool,
 }
 
@@ -416,7 +421,8 @@ pub fn decode_session(
         end_message: a(annotation::END_MESSAGE).cloned(),
         ended_by: a(annotation::ENDED_BY).cloned(),
         implicit: a(annotation::IMPLICIT).is_some_and(|v| v == "true"),
-        warm: labels.get(label::WARM).is_some_and(|v| v == "true"),
+        warm: labels.get(label::WARM).is_some_and(|v| v == "true")
+            || a(annotation::CLAIMED_AT).is_some(),
     })
 }
 

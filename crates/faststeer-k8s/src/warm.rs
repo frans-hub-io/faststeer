@@ -29,14 +29,12 @@ use crate::seal::{SEAL_ANNOTATION, SealKey, seal_value, verify_pod};
 
 /// Name prefix of warm pods (and of the session pods claimed from them).
 pub const WARM_POD_PREFIX: &str = "fs-warm-";
-/// When the pod was claimed (RFC 3339). Present only on claimed warm pods; the session's
-/// creation time, and covered by the seal. FS-CORE-REQUEST: `annotation::CLAIMED_AT`.
-pub const CLAIMED_AT_ANNOTATION: &str = "faststeer.franshub.io/claimed-at";
+/// When the pod was claimed (RFC 3339), covered by the seal.
+pub const CLAIMED_AT_ANNOTATION: &str = faststeer_core::labels::annotation::CLAIMED_AT;
 /// SHA-256 of the pod spec a warm pod was built with (without `activeDeadlineSeconds`). A
 /// request claims only a warm pod whose shape equals the pod it would get, so team placement,
-/// resources, image fallbacks and live view always match. FS-CORE-REQUEST:
-/// `annotation::WARM_SHAPE`.
-pub const WARM_SHAPE_ANNOTATION: &str = "faststeer.franshub.io/warm-shape";
+/// resources, image fallbacks and live view always match.
+pub const WARM_SHAPE_ANNOTATION: &str = faststeer_core::labels::annotation::WARM_SHAPE;
 /// Warm pods tried by one claim before the request starts a pod of its own.
 pub const MAX_CLAIM_ATTEMPTS: usize = 4;
 
