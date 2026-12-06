@@ -58,9 +58,7 @@ need() {
 
 run() {
   if [ "$DRY_RUN" = "1" ]; then
-    printf 'dry-run:'
-    printf ' %q' "$@"
-    printf '\n'
+    { printf 'dry-run:'; printf ' %q' "$@"; printf '\n'; } 2>/dev/null || true
   else
     "$@"
   fi
