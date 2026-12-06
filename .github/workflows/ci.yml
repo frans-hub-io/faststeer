@@ -311,10 +311,9 @@ jobs:
         run: bash tests/kind/cluster.sh
 
   kind-e2e:
-    name: kind e2e, CDP clients and security suites (Cilium, needs the merged night 2 code, advisory)
+    name: kind e2e, CDP clients and security suites (Cilium)
     needs: [detect, rust, helm]
     if: needs.detect.outputs.workspace == 'true'
-    continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
