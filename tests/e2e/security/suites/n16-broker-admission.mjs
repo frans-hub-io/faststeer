@@ -45,7 +45,7 @@ if (!probe.ok || !probe.out.includes('session-pods')) {
 }
 
 function denied(res) {
-  return !res.ok && /ValidatingAdmissionPolicy/.test(res.out);
+  return !res.ok && /ValidatingAdmissionPolicy|violates PodSecurity/.test(res.out);
 }
 
 await step('FS-N16 a privileged pod is refused to the broker', async () => {

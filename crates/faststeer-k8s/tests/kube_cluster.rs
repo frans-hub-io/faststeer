@@ -370,10 +370,26 @@ async fn attach_idle_and_cdp(client: Client, ns: String, instance: String) {
     let CreateOutcome::Created(_) = b.create(&c).await.expect("create cdp") else {
         panic!("no slot for the CDP session");
     };
-    let ready = b
-        .wait_ready(&c.id, Duration::from_secs(240))
-        .await
-        .expect("the CDP session did not become ready");
+    let ready = match b.wait_ready(&c.id, Duration::from_secs(240)).await {
+        Ok(ready) => ready,
+        Err(e) => {
+            let mut logs = String::new();
+            for previous in [false, true] {
+                let params = kube::api::LogParams {
+                    container: Some("browser".into()),
+                    previous,
+                    tail_lines: Some(80),
+                    ..Default::default()
+                };
+                let text = pods
+                    .logs(&c.id.pod_name(), &params)
+                    .await
+                    .unwrap_or_else(|err| format!("<no logs: {err}>"));
+                logs.push_str(&format!("--- previous={previous}\n{text}\n"));
+            }
+            panic!("the CDP session did not become ready: {e:?}\n{logs}");
+        }
+    };
     assert_eq!(ready.spec.image.port, faststeer_k8s::DEVTOOLS_PORT);
     let live = pods.get(&c.id.pod_name()).await.expect("cdp pod");
     let browser = &live.spec.as_ref().expect("spec").containers[0];

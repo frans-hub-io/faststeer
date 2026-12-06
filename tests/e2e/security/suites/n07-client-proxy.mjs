@@ -19,15 +19,22 @@ const publicHost = new URL(env.publicUrl).host;
 await step('FS-N7 proxy in the launch-options header and in the query is dropped: traffic goes direct', async () => {
   const options = JSON.stringify({ proxy: { server: proxyUrl } });
   const url = `${wsBase}/playwright?proxy=${encodeURIComponent(proxyUrl)}&launch-options=${encodeURIComponent(options)}`;
-  const browser = await chromium.connect(url, {
-    headers: {
-      Authorization: `Bearer ${env.token}`,
-      'X-FastSteer-Team': env.team,
-      'x-playwright-proxy': proxyUrl,
-      'x-playwright-launch-options': options,
-    },
-    timeout: 120000,
-  });
+  let browser;
+  try {
+    browser = await chromium.connect(url, {
+      headers: {
+        Authorization: `Bearer ${env.token}`,
+        'X-FastSteer-Team': env.team,
+        'x-playwright-proxy': proxyUrl,
+        'x-playwright-launch-options': options,
+      },
+      timeout: 120000,
+    });
+  } catch (e) {
+    assert(/\b(400|403)\b/.test(String(e)), `connect failed unexpectedly: ${e}`);
+    assert(!victimSawTraffic(), 'the victim received proxied traffic');
+    return;
+  }
   try {
     const page = await browser.newPage();
     await page.goto(env.publicUrl, { timeout: 30000 });

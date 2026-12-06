@@ -198,8 +198,12 @@ pub fn build_session_pod(
         ),
     };
     let r = &img.resources;
+    let mut startup = readiness.clone();
+    startup.failure_threshold =
+        Some(i32::try_from(cfg.sessions.startup_timeout_seconds.max(1)).unwrap_or(i32::MAX));
     let browser = Container {
         env: Some(session_env(&[("HOME", "/tmp")])),
+        startup_probe: Some(startup),
         readiness_probe: Some(readiness),
         liveness_probe: Some(tcp_probe(probe_port, 10, 3)),
         resources: Some(requirements(
@@ -447,6 +451,7 @@ mod tests {
                             {"name": "KUBERNETES_PORT_443_TCP_ADDR", "value": ""}
                         ],
                         "ports": [{"name": "playwright", "containerPort": 3000, "protocol": "TCP"}],
+                        "startupProbe": {"tcpSocket": {"port": 3000}, "periodSeconds": 1, "failureThreshold": 60},
                         "readinessProbe": {"tcpSocket": {"port": 3000}, "periodSeconds": 1, "failureThreshold": 60},
                         "livenessProbe": {"tcpSocket": {"port": 3000}, "periodSeconds": 10, "failureThreshold": 3},
                         "resources": {
