@@ -6,7 +6,6 @@ use std::time::Duration;
 use axum::body::Body;
 use faststeer_core::ids::TargetId;
 use faststeer_core::limits;
-use faststeer_core::policy::{UrlVerdict, check_navigation_url};
 use http::header::{CONTENT_TYPE, HeaderValue};
 use http::{Method, Response, StatusCode};
 use serde_json::{Map, Value};
@@ -14,7 +13,7 @@ use tokio::time::Instant;
 use url::Url;
 
 use super::CdpTarget;
-use super::inspect::POLICY_PREFIX;
+use super::inspect::{POLICY_PREFIX, check_url};
 use crate::{CloseCause, ConnInfo, ConnStats, ProxyError, ProxyHooks, pod_http};
 
 /// Largest `/json/version`, `/json/list`, `/json/new` answer read from the pod.
@@ -201,7 +200,7 @@ fn json_response(status: StatusCode, body: Vec<u8>) -> Response<Body> {
 ///
 /// - `Version`, `List`, `New`: the answer is rewritten by [`rewrite_discovery`] with
 ///   `t.ws_base`.
-/// - `New`: the decoded URL must pass `check_navigation_url` (empty opens `about:blank`); a
+/// - `New`: the decoded URL must pass [`check_url`](super::check_url) (empty opens `about:blank`); a
 ///   refusal is a `403` text, `on_blocked(c, "/json/new", reason)`, and the pod is not
 ///   contacted. An allowed URL calls `on_navigation(c, url, "/json/new")` and is forwarded
 ///   re-encoded, so the pod opens exactly the checked URL. More than 8 KiB of query is a `400`.
@@ -228,20 +227,12 @@ pub async fn proxy_json(
             }
             let path = match decode_new_url(query) {
                 Some(u) if u.is_empty() => "/json/new".to_string(),
-                Some(u) => match check_navigation_url(&u) {
-                    UrlVerdict::Allowed(url) => {
+                Some(u) => match check_url(&u) {
+                    Ok(url) => {
                         hooks.on_navigation(c, &url, "/json/new");
                         format!("/json/new?{}", encode_component(url.as_str()))
                     }
-                    UrlVerdict::Blocked { scheme } => {
-                        let reason = if scheme == "invalid" {
-                            "the URL is not valid; only http, https and about:blank can be opened"
-                                .to_string()
-                        } else {
-                            format!(
-                                "{scheme} URLs cannot be opened; only http, https and about:blank are allowed"
-                            )
-                        };
+                    Err(reason) => {
                         hooks.on_blocked(c, "/json/new", &reason);
                         return text(StatusCode::FORBIDDEN, &format!("{POLICY_PREFIX}{reason}"));
                     }

@@ -1,6 +1,9 @@
 #![no_main]
 
-use faststeer_proxy::cdp::{CdpPolicy, ClientMessage, Verdict, check_client_message, inspect};
+use faststeer_proxy::cdp::{
+    CdpPolicy, ClientMessage, Verdict, check_client_message, inspect, is_pod_local,
+    upload_path_allowed,
+};
 use libfuzzer_sys::fuzz_target;
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -11,10 +14,36 @@ const DENIED: &[&str] = &[
     "Target.setRemoteLocations",
     "Browser.crash",
     "Browser.crashGpuProcess",
+    "Browser.executeBrowserCommand",
+    "Network.loadNetworkResource",
+    "Target.openDevTools",
 ];
 
+const DENIED_DOMAINS: &[&str] = &["tethering.", "systeminfo.", "extensions.", "pwa."];
+
 fn navigable(u: &url::Url) -> bool {
-    matches!(u.scheme(), "http" | "https") || u.as_str() == "about:blank"
+    (matches!(u.scheme(), "http" | "https") || u.as_str() == "about:blank") && !is_pod_local(u)
+}
+
+/// A forwarded request rewrite (`Fetch.continueRequest`) has no URL or a navigable one.
+fn rewrite_ok(p: &Value) -> bool {
+    match p.get("url") {
+        None => true,
+        Some(Value::String(u)) => {
+            let t = u.trim_matches(|c: char| c.is_ascii_whitespace());
+            url::Url::parse(t).is_ok_and(|u| navigable(&u))
+        }
+        Some(_) => false,
+    }
+}
+
+/// A forwarded drag carries no files outside `/tmp/`.
+fn drag_ok(p: &Value) -> bool {
+    match p.get("data").and_then(|d| d.get("files")) {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(f)) => f.iter().all(|f| f.as_str().is_some_and(upload_path_allowed)),
+        Some(_) => false,
+    }
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -42,7 +71,15 @@ fuzz_target!(|data: &[u8]| {
                 assert!(!m.eq_ignore_ascii_case(d), "forwarded {m}");
             }
             let lower = m.to_ascii_lowercase();
-            assert!(!lower.starts_with("tethering.") && !lower.starts_with("systeminfo."));
+            for d in DENIED_DOMAINS {
+                assert!(!lower.starts_with(d), "forwarded {m}");
+            }
+            if lower == "fetch.continuerequest" || lower == "network.continueinterceptedrequest" {
+                assert!(rewrite_ok(&v["params"]), "{m} forwarded with a rewritten URL");
+            }
+            if lower == "input.dispatchdragevent" {
+                assert!(drag_ok(&v["params"]), "{m} forwarded with files");
+            }
             if lower == "page.navigate" {
                 assert!(
                     navigation.is_some(),

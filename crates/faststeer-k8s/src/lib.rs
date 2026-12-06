@@ -14,20 +14,24 @@ mod pod;
 pub mod prepull;
 pub mod reaper;
 mod record;
+pub mod seal;
 mod store;
 
 pub use backend::{
     KubeBackend, MAX_SLOT_ATTEMPTS, PREPULL_INTERVAL, PodHook, REPLICA_LABEL,
     REPLICA_LEASE_SECONDS, REPLICA_RENEW, StartOptions, free_slots,
 };
+pub use cache::{parse_slot_lease_name, slot_lease_name};
 pub use cdp::json_version_answers;
 pub use egress::{build_probe_pod, probe_egress_main};
 pub use faststeer_core::SessionBackend;
 pub use pod::{
     ACTIVE_DEADLINE_SLACK_SECONDS, BROWSER_CONTAINER, CDP_PORT_NAME, CDP_VERSION_PATH,
-    PLAYWRIGHT_PORT_NAME, PodBuildError, SERVER_INIT_CONTAINER, build_session_pod,
+    DEVTOOLS_PORT, FORBIDDEN_CDP_SWITCHES, PLAYWRIGHT_PORT_NAME, PodBuildError,
+    SERVER_INIT_CONTAINER, build_session_pod, forbidden_cdp_switch,
 };
 pub use record::{pod_failure, record_from_pod, timeout_failure, try_record_from_pod};
+pub use seal::SealKey;
 pub use store::{DEFAULT_MAX_LOGINS, EXPIRES_AT, KubeSecretStore, MAX_RECORD_BYTES};
 
 #[cfg(test)]

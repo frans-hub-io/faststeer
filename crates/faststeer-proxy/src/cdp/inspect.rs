@@ -12,13 +12,14 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use faststeer_core::policy::{UrlVerdict, check_navigation_url};
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
-use url::Url;
+use url::{Host, Url};
 
 use super::CdpPolicy;
 
@@ -64,13 +65,23 @@ pub enum Verdict {
 #[derive(Clone, Copy)]
 enum Rule {
     Url(&'static str),
+    /// An optional `url` that rewrites an intercepted request: absent is fine, a string must pass
+    /// [`check_url`], anything else is blocked.
+    RequestUrl(&'static str),
     ContextProxy,
     Deny(&'static str, &'static str),
     Download(&'static str),
     FileInputs,
+    DragFiles,
 }
 
 const DENIED_DOMAINS: &[(&str, &str, &str)] = &[
+    (
+        "Extensions.",
+        "Extensions.*",
+        "the Extensions domain is not allowed",
+    ),
+    ("PWA.", "PWA.*", "the PWA domain is not allowed"),
     (
         "Tethering.",
         "Tethering.*",
@@ -129,6 +140,33 @@ fn rule(method: &str) -> Option<Rule> {
             Rule::Download("Page.setDownloadBehavior"),
         ),
         ("DOM.setFileInputFiles", Rule::FileInputs),
+        ("Input.dispatchDragEvent", Rule::DragFiles),
+        (
+            "Fetch.continueRequest",
+            Rule::RequestUrl("Fetch.continueRequest"),
+        ),
+        (
+            "Network.continueInterceptedRequest",
+            Rule::RequestUrl("Network.continueInterceptedRequest"),
+        ),
+        (
+            "Network.loadNetworkResource",
+            Rule::Deny(
+                "Network.loadNetworkResource",
+                "Network.loadNetworkResource is not allowed",
+            ),
+        ),
+        (
+            "Target.openDevTools",
+            Rule::Deny("Target.openDevTools", "Target.openDevTools is not allowed"),
+        ),
+        (
+            "Browser.executeBrowserCommand",
+            Rule::Deny(
+                "Browser.executeBrowserCommand",
+                "Browser.executeBrowserCommand is not allowed",
+            ),
+        ),
     ];
     if let Some((_, r)) = TABLE.iter().find(|(m, _)| m.eq_ignore_ascii_case(method)) {
         return Some(*r);
@@ -194,15 +232,68 @@ fn url_reason(scheme: &str) -> String {
     }
 }
 
+/// Reason for a URL whose host is the browser's own pod.
+pub const LOCAL_HOST_REASON: &str =
+    "loopback, link-local and unspecified addresses (the browser's own pod) cannot be opened";
+
+fn local_v4(ip: Ipv4Addr) -> bool {
+    ip.is_loopback() || ip.is_link_local() || ip.octets()[0] == 0
+}
+
+fn local_v6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return local_v4(v4);
+    }
+    ip.is_loopback() || ip.is_unspecified() || (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
+/// Whether a URL points at the browser's own pod: a `localhost` name, a loopback (`127.0.0.0/8`,
+/// `::1`), "this network" (`0.0.0.0/8`, `::`) or link-local (`169.254.0.0/16`, `fe80::/10`)
+/// address, also in IPv4-mapped IPv6 form. Nothing a client needs runs there, so such URLs are
+/// refused (S1-03, in addition to the DevTools port being one Chrome refuses to load). The
+/// WHATWG parser has already turned every IPv4 spelling (`0x7f.1`, `2130706433`) into the dotted
+/// form.
+pub fn is_pod_local(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(d)) => {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            d == "localhost" || d.ends_with(".localhost")
+        }
+        Some(Host::Ipv4(ip)) => local_v4(ip),
+        Some(Host::Ipv6(ip)) => local_v6(ip),
+        None => false,
+    }
+}
+
+/// The URL policy of the proxy: [`check_navigation_url`] (`http`, `https`, `about:blank`), and
+/// no host of the browser's own pod ([`is_pod_local`]). The error is the reason for the client,
+/// which never contains the URL (at most its scheme).
+pub fn check_url(url: &str) -> Result<Url, String> {
+    match check_navigation_url(url) {
+        UrlVerdict::Allowed(u) if is_pod_local(&u) => Err(LOCAL_HOST_REASON.to_string()),
+        UrlVerdict::Allowed(u) => Ok(u),
+        UrlVerdict::Blocked { scheme } => Err(url_reason(&scheme)),
+    }
+}
+
+/// Whether every entry of `files` is a string path under `/tmp/` ([`upload_path_allowed`]).
+fn files_allowed(files: &[Value]) -> bool {
+    files
+        .iter()
+        .all(|f| f.as_str().is_some_and(upload_path_allowed))
+}
+
 /// Applies the filter table to one command. Pure: no I/O, no logging.
 ///
 /// | Method | Rule |
 /// |---|---|
-/// | `Target.createTarget`, `Page.navigate` | `params.url` must pass `check_navigation_url` (`createTarget` also takes `""`, Chrome's `about:blank`) |
+/// | `Target.createTarget`, `Page.navigate` | `params.url` must pass [`check_url`] (`createTarget` also takes `""`, Chrome's `about:blank`) |
+/// | `Fetch.continueRequest`, `Network.continueInterceptedRequest` | `params.url` absent, or a string that passes [`check_url`] |
 /// | `Target.createBrowserContext` | blocked with `proxyServer` or `proxyBypassList` (any value) unless the team allows client proxies |
-/// | `Target.sendMessageToTarget`, `Target.exposeDevToolsProtocol`, `Target.setRemoteLocations`, `Browser.crash`, `Browser.crashGpuProcess`, `Tethering.*`, `SystemInfo.*` | blocked |
+/// | `Target.sendMessageToTarget`, `Target.exposeDevToolsProtocol`, `Target.setRemoteLocations`, `Target.openDevTools`, `Browser.crash`, `Browser.crashGpuProcess`, `Browser.executeBrowserCommand`, `Network.loadNetworkResource`, `Tethering.*`, `SystemInfo.*`, `Extensions.*`, `PWA.*` | blocked |
 /// | `Browser.setDownloadBehavior`, `Page.setDownloadBehavior` | `downloadPath` absent or under `/tmp/downloads/`; another string is replaced by `/tmp/downloads`; a non-string is blocked |
 /// | `DOM.setFileInputFiles` | every file under `/tmp/` |
+/// | `Input.dispatchDragEvent` | `params.data.files` absent, or every file under `/tmp/` |
 /// | everything else | forwarded |
 pub fn inspect(method: &str, params: Option<&RawValue>, policy: &CdpPolicy) -> Verdict {
     let Some(r) = rule(method) else {
@@ -212,9 +303,10 @@ pub fn inspect(method: &str, params: Option<&RawValue>, policy: &CdpPolicy) -> V
         return block(m, reason);
     }
     let canonical = match r {
-        Rule::Url(m) | Rule::Download(m) => m,
+        Rule::Url(m) | Rule::RequestUrl(m) | Rule::Download(m) => m,
         Rule::ContextProxy => "Target.createBrowserContext",
         Rule::FileInputs => "DOM.setFileInputFiles",
+        Rule::DragFiles => "Input.dispatchDragEvent",
         Rule::Deny(m, _) => m,
     };
     let Ok(mut p) = params_object(params) else {
@@ -225,11 +317,19 @@ pub fn inspect(method: &str, params: Option<&RawValue>, policy: &CdpPolicy) -> V
             Some(Value::String(u)) if u.is_empty() && m == "Target.createTarget" => {
                 Verdict::Forward
             }
-            Some(Value::String(u)) => match check_navigation_url(u) {
-                UrlVerdict::Allowed(url) => Verdict::Navigation { url, via: m },
-                UrlVerdict::Blocked { scheme } => block(m, url_reason(&scheme)),
+            Some(Value::String(u)) => match check_url(u) {
+                Ok(url) => Verdict::Navigation { url, via: m },
+                Err(reason) => block(m, reason),
             },
             _ => block(m, format!("{m} needs a string url")),
+        },
+        Rule::RequestUrl(m) => match p.get("url") {
+            None => Verdict::Forward,
+            Some(Value::String(u)) => match check_url(u) {
+                Ok(_) => Verdict::Forward,
+                Err(reason) => block(m, reason),
+            },
+            Some(_) => block(m, format!("{m} needs a string url")),
         },
         Rule::ContextProxy => {
             if !policy.allow_client_proxy
@@ -256,18 +356,31 @@ pub fn inspect(method: &str, params: Option<&RawValue>, policy: &CdpPolicy) -> V
             Some(_) => block(m, "downloadPath must be a string"),
         },
         Rule::FileInputs => match p.get("files") {
-            Some(Value::Array(files))
-                if files
-                    .iter()
-                    .all(|f| f.as_str().is_some_and(upload_path_allowed)) =>
-            {
-                Verdict::Forward
-            }
+            Some(Value::Array(files)) if files_allowed(files) => Verdict::Forward,
             _ => block(
                 canonical,
                 "DOM.setFileInputFiles accepts only files under /tmp/",
             ),
         },
+        Rule::DragFiles => {
+            let ok = match p.get("data") {
+                None | Some(Value::Null) => true,
+                Some(Value::Object(d)) => match d.get("files") {
+                    None | Some(Value::Null) => true,
+                    Some(Value::Array(files)) => files_allowed(files),
+                    Some(_) => false,
+                },
+                Some(_) => false,
+            };
+            if ok {
+                Verdict::Forward
+            } else {
+                block(
+                    canonical,
+                    "Input.dispatchDragEvent accepts only files under /tmp/",
+                )
+            }
+        }
         Rule::Deny(m, reason) => block(m, reason),
     }
 }

@@ -12,8 +12,10 @@ use faststeer_core::{EndReason, SessionEvent, SessionId, SessionRecord, SessionS
 use k8s_openapi::api::coordination::v1::Lease;
 use k8s_openapi::api::core::v1::Pod;
 use kube::runtime::watcher::Event;
+use sha2::{Digest, Sha256};
 
 use crate::record::{pod_failure, to_chrono, try_record_from_pod};
+use crate::seal::{SealKey, verify_pod};
 
 /// One live session pod.
 #[derive(Clone, Debug)]
@@ -36,6 +38,10 @@ pub(crate) struct Slot {
 
 #[derive(Default)]
 pub(crate) struct Cache {
+    /// `sessions.instance`: slot Lease names carry its hash (K-10).
+    pub instance: String,
+    /// When set, only pods with a valid seal are sessions (K-04).
+    pub seal: Option<SealKey>,
     pub live: BTreeMap<SessionId, Entry>,
     pub ended: VecDeque<Arc<SessionRecord>>,
     pub pods_synced: bool,
@@ -57,11 +63,44 @@ pub(crate) struct PodChange {
 }
 
 impl Cache {
+    /// An empty cache of the installation `instance`; with `seal`, only sealed pods count.
+    pub fn new(instance: String, seal: Option<SealKey>) -> Self {
+        Self {
+            instance,
+            seal,
+            ..Default::default()
+        }
+    }
+
     pub fn synced(&self) -> bool {
         self.pods_synced && self.slots_synced && self.pods_watch_ok && self.slots_watch_ok
     }
 
-    fn entry_from(pod: Pod) -> Option<(SessionId, Entry)> {
+    /// Whether `id` ended here with another pod: this installation never reuses a session id,
+    /// so a new pod with the id of an ended session is not a session (K-04).
+    fn ended_id(&self, id: &SessionId, uid: &str) -> bool {
+        self.ended
+            .iter()
+            .rev()
+            .any(|r| &r.spec.id == id && r.pod_uid != uid)
+    }
+
+    fn entry_from(&self, pod: Pod) -> Option<(SessionId, Entry)> {
+        if let Some(key) = &self.seal
+            && pod
+                .metadata
+                .labels
+                .as_ref()
+                .is_some_and(|l| l.contains_key(label::SESSION_ID))
+            && let Err(e) = verify_pod(key, &pod)
+        {
+            tracing::warn!(
+                pod = pod.metadata.name.as_deref().unwrap_or_default(),
+                error = %e,
+                "ignoring a pod with session labels that this installation did not create"
+            );
+            return None;
+        }
         match try_record_from_pod(&pod) {
             Ok(r) => Some((
                 r.spec.id.clone(),
@@ -95,7 +134,8 @@ impl Cache {
         match ev {
             Event::Init => self.pods_init = Some(BTreeMap::new()),
             Event::InitApply(pod) => {
-                if let (Some(buf), Some((id, e))) = (self.pods_init.as_mut(), Self::entry_from(pod))
+                if let Some((id, e)) = self.entry_from(pod)
+                    && let Some(buf) = self.pods_init.as_mut()
                 {
                     buf.insert(id, e);
                 }
@@ -124,8 +164,9 @@ impl Cache {
                 self.pods_synced = true;
             }
             Event::Apply(pod) => {
-                if let Some((id, e)) = Self::entry_from(pod)
+                if let Some((id, e)) = self.entry_from(pod)
                     && !self.ended_uid(&e.record.pod_uid)
+                    && !self.ended_id(&id, &e.record.pod_uid)
                 {
                     let changed = self.live.get(&id).is_none_or(|o| o.record != e.record);
                     let rec = e.record.clone();
@@ -136,7 +177,7 @@ impl Cache {
                 }
             }
             Event::Delete(pod) => {
-                if let Some((id, mut e)) = Self::entry_from(pod) {
+                if let Some((id, mut e)) = self.entry_from(pod) {
                     let same = self
                         .live
                         .get(&id)
@@ -184,7 +225,7 @@ impl Cache {
     /// Inserts a pod this replica just created unless the watch already knows it (or saw it
     /// deleted). Returns the record to announce, if any.
     pub fn insert_created(&mut self, pod: Pod) -> Option<Arc<SessionRecord>> {
-        let (id, mut e) = Self::entry_from(pod)?;
+        let (id, mut e) = self.entry_from(pod)?;
         if self.live.contains_key(&id) || self.ended_uid(&e.record.pod_uid) {
             return None;
         }
@@ -199,7 +240,9 @@ impl Cache {
         match ev {
             Event::Init => self.slots_init = Some(BTreeMap::new()),
             Event::InitApply(l) => {
-                if let (Some(buf), Some((name, s))) = (self.slots_init.as_mut(), slot_from(&l)) {
+                if let (Some(buf), Some((name, s))) =
+                    (self.slots_init.as_mut(), slot_from(&l, &self.instance))
+                {
                     buf.insert(name, s);
                 }
             }
@@ -208,12 +251,12 @@ impl Cache {
                 self.slots_synced = true;
             }
             Event::Apply(l) => {
-                if let Some((name, s)) = slot_from(&l) {
+                if let Some((name, s)) = slot_from(&l, &self.instance) {
                     self.slots.insert(name, s);
                 }
             }
             Event::Delete(l) => {
-                if let Some((name, s)) = slot_from(&l)
+                if let Some((name, s)) = slot_from(&l, &self.instance)
                     && self.slots.get(&name).is_some_and(|o| o.uid == s.uid)
                 {
                     self.slots.remove(&name);
@@ -251,10 +294,45 @@ impl Cache {
     }
 }
 
-/// The name and parsed content of a slot Lease.
-pub(crate) fn slot_from(l: &Lease) -> Option<(String, Slot)> {
+/// Hex characters of the instance hash in slot Lease names.
+const SLOT_INSTANCE_HEX: usize = 8;
+
+fn instance_hash(instance: &str) -> String {
+    let h = Sha256::digest(instance.as_bytes());
+    h.iter()
+        .take(SLOT_INSTANCE_HEX / 2)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Name of a team's slot Lease (K-10): `fs-slot-<8 hex of SHA-256(instance)>-<team>-<n>`, so
+/// installations with different `sessions.instance` values that share a sessions namespace never
+/// claim each other's slots. The hash keeps the name a valid DNS subdomain whatever the instance
+/// (a label value may hold upper case and `_`) and makes the parts unambiguous.
+pub fn slot_lease_name(instance: &str, team: &TeamName, n: u32) -> String {
+    format!("fs-slot-{}-{team}-{n}", instance_hash(instance))
+}
+
+/// The team and number of a slot Lease of `instance`: names from [`slot_lease_name`], and the
+/// `fs-slot-<team>-<n>` names of earlier releases (Leases of a rolling update; the watch only
+/// lists Leases labelled with this instance), so both count as taken.
+pub fn parse_slot_lease_name(instance: &str, name: &str) -> Option<(TeamName, u32)> {
+    let rest = name.strip_prefix("fs-slot-")?;
+    let h = instance_hash(instance);
+    if let Some(tail) = rest
+        .strip_prefix(h.as_str())
+        .and_then(|r| r.strip_prefix('-'))
+        && let Some(parsed) = labels::parse_slot_lease_name(&format!("fs-slot-{tail}"))
+    {
+        return Some(parsed);
+    }
+    labels::parse_slot_lease_name(name)
+}
+
+/// The name and parsed content of a slot Lease of `instance`.
+pub(crate) fn slot_from(l: &Lease, instance: &str) -> Option<(String, Slot)> {
     let name = l.metadata.name.clone()?;
-    let (team, n) = labels::parse_slot_lease_name(&name)?;
+    let (team, n) = parse_slot_lease_name(instance, &name)?;
     Some((
         name,
         Slot {
@@ -389,18 +467,124 @@ mod tests {
         let mut c = Cache::default();
         let web = TeamName::parse("web").unwrap();
         c.apply_lease_event(Event::Init);
-        c.apply_lease_event(Event::InitApply(lease("fs-slot-web-0", "a", "u0")));
+        c.apply_lease_event(Event::InitApply(lease(
+            &slot_lease_name("", &web, 0),
+            "a",
+            "u0",
+        )));
         c.apply_lease_event(Event::InitApply(lease("unrelated", "a", "u9")));
         c.apply_lease_event(Event::InitDone);
-        c.apply_lease_event(Event::Apply(lease("fs-slot-web-2", "b", "u2")));
+        c.apply_lease_event(Event::Apply(lease(
+            &slot_lease_name("", &web, 2),
+            "b",
+            "u2",
+        )));
         assert_eq!(c.taken_slots(&web), vec![0, 2]);
         assert_eq!(c.slots_per_team()[&web], 2);
         let id = SessionId::generate();
         assert!(c.slots_of(&id).is_empty());
         // A delete of an older Lease with the same name keeps the newer one.
-        c.apply_lease_event(Event::Delete(lease("fs-slot-web-2", "b", "old")));
+        c.apply_lease_event(Event::Delete(lease(
+            &slot_lease_name("", &web, 2),
+            "b",
+            "old",
+        )));
         assert_eq!(c.taken_slots(&web), vec![0, 2]);
-        c.apply_lease_event(Event::Delete(lease("fs-slot-web-2", "b", "u2")));
+        c.apply_lease_event(Event::Delete(lease(
+            &slot_lease_name("", &web, 2),
+            "b",
+            "u2",
+        )));
         assert_eq!(c.taken_slots(&web), vec![0]);
+    }
+
+    /// K-04: with a seal key, a pod with session labels but no valid seal (made by anyone who can
+    /// create pods in the sessions namespace) is not a session; a sealed pod is; and a new pod
+    /// with the id of a session that already ended here never brings it back.
+    #[test]
+    fn k_04_unsealed_or_resurrected_pods_are_not_sessions() {
+        use crate::seal::{SealKey, seal_pod};
+        let key = SealKey::new(&[7u8; 32]).unwrap();
+        let now = Utc::now();
+        let mut c = Cache::new("faststeer".into(), Some(key.clone()));
+        c.apply_pod_event(Event::Init, now);
+        c.apply_pod_event(Event::InitDone, now);
+
+        let (planted_id, mut planted) = pod("u-planted");
+        planted.metadata.annotations.as_mut().unwrap().insert(
+            crate::seal::SEAL_ANNOTATION.into(),
+            format!("v1.{}.{}", now.timestamp(), "0".repeat(64)),
+        );
+        let ch = c.apply_pod_event(Event::Apply(planted), now);
+        assert!(ch.events.is_empty() && !c.live.contains_key(&planted_id));
+        let (unsealed_id, unsealed) = pod("u-unsealed");
+        c.apply_pod_event(Event::Apply(unsealed.clone()), now);
+        assert!(!c.live.contains_key(&unsealed_id));
+        assert!(c.insert_created(unsealed).is_none());
+
+        let (id, mut p) = pod("u-real");
+        seal_pod(&key, &mut p, now);
+        let ch = c.apply_pod_event(Event::Apply(p.clone()), now);
+        assert_eq!(kinds(&ch), vec![("upserted", SessionState::Starting)]);
+        // A tampered owner on the real pod is ignored; the cached record stays.
+        let mut tampered = p.clone();
+        tampered.metadata.annotations.as_mut().unwrap().insert(
+            labels::annotation::OWNER.into(),
+            "mallory@example.com".into(),
+        );
+        c.apply_pod_event(Event::Apply(tampered), now);
+        assert_eq!(c.live[&id].record.spec.owner.name, "alice@example.com");
+        // The session ends; a copy of its sealed pod with a new uid is not taken back.
+        c.apply_pod_event(Event::Delete(p.clone()), now);
+        assert!(!c.live.contains_key(&id));
+        let mut copy = p;
+        copy.metadata.uid = Some("u-copy".into());
+        let ch = c.apply_pod_event(Event::Apply(copy), now);
+        assert!(ch.events.is_empty() && !c.live.contains_key(&id));
+    }
+
+    /// K-10: slot Lease names carry the instance, so two installations with the same team name
+    /// in one sessions namespace do not block each other's slots; Leases named by earlier
+    /// releases (no instance) still count as taken during a rolling update.
+    #[test]
+    fn k_10_slot_lease_names_include_the_instance() {
+        let web = TeamName::parse("web").unwrap();
+        let a = slot_lease_name("faststeer", &web, 0);
+        let b = slot_lease_name("faststeer-b", &web, 0);
+        assert_ne!(a, b);
+        assert_eq!(a, "fs-slot-e3fa9d0e-web-0");
+        for inst in ["faststeer", "Upper_Case.inst", ""] {
+            let name = slot_lease_name(inst, &web, 12);
+            assert!(
+                name.bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
+                "{name}"
+            );
+            assert_eq!(parse_slot_lease_name(inst, &name), Some((web.clone(), 12)));
+        }
+        let dash = TeamName::parse("team-a").unwrap();
+        assert_eq!(
+            parse_slot_lease_name("x", &slot_lease_name("x", &dash, 3)),
+            Some((dash, 3))
+        );
+        // Earlier releases' names.
+        assert_eq!(
+            parse_slot_lease_name("faststeer", "fs-slot-web-1"),
+            Some((web.clone(), 1))
+        );
+        let mut c = Cache {
+            instance: "faststeer".into(),
+            ..Default::default()
+        };
+        let lease = |name: &str| -> Lease {
+            serde_json::from_value(json!({"metadata": {"name": name, "uid": name},
+                "spec": {"holderIdentity": "h"}}))
+            .unwrap()
+        };
+        c.apply_lease_event(Event::Init);
+        c.apply_lease_event(Event::InitApply(lease(&a)));
+        c.apply_lease_event(Event::InitApply(lease("fs-slot-web-1")));
+        c.apply_lease_event(Event::InitDone);
+        assert_eq!(c.taken_slots(&web), vec![0, 1]);
     }
 }

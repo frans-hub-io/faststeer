@@ -7,7 +7,7 @@ use std::net::IpAddr;
 use chrono::{DateTime, Utc};
 use faststeer_core::labels::{self, MetadataError, encode_end_message};
 use faststeer_core::model::{
-    CDP_PORT, PLAYWRIGHT_PORT, Quantity as CoreQuantity, ResourceLimits, ResourceRequests,
+    PLAYWRIGHT_PORT, Quantity as CoreQuantity, ResourceLimits, ResourceRequests,
 };
 use faststeer_core::{
     EndReason, ResolvedImage, Resources, SessionKind, SessionRecord, SessionSpecView, SessionState,
@@ -16,7 +16,9 @@ use k8s_openapi::api::core::v1::{Container, ContainerStatus, Pod};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 
-use crate::pod::{BROWSER_CONTAINER, CDP_PORT_NAME, PLAYWRIGHT_PORT_NAME, SERVER_INIT_CONTAINER};
+use crate::pod::{
+    BROWSER_CONTAINER, CDP_PORT_NAME, DEVTOOLS_PORT, PLAYWRIGHT_PORT_NAME, SERVER_INIT_CONTAINER,
+};
 
 /// Container waiting reasons that mean the image cannot be pulled.
 const PULL_ERRORS: &[&str] = &[
@@ -45,6 +47,11 @@ pub fn try_record_from_pod(pod: &Pod) -> Result<SessionRecord, MetadataError> {
     let pod_labels = pod.metadata.labels.as_ref().unwrap_or(&empty);
     let pod_annotations = pod.metadata.annotations.as_ref().unwrap_or(&empty);
     let d = labels::decode_session(pod_labels, pod_annotations)?;
+    // K-04: a session's pod is `fs-<id>`; another pod with the labels of a live session (the
+    // name is unique, so it cannot also be `fs-<id>`) never shadows it.
+    if pod.metadata.name.as_deref() != Some(d.id.pod_name().as_str()) {
+        return Err(MetadataError::Invalid("metadata.name"));
+    }
     let spec = pod.spec.as_ref();
     let status = pod.status.as_ref();
     let browser = spec.and_then(|s| s.containers.iter().find(|c| c.name == BROWSER_CONTAINER));
@@ -61,7 +68,7 @@ pub fn try_record_from_pod(pod: &Pod) -> Result<SessionRecord, MetadataError> {
     let cdp_port = port_named(CDP_PORT_NAME);
     let port = match d.kind {
         SessionKind::Playwright => port_named(PLAYWRIGHT_PORT_NAME).unwrap_or(PLAYWRIGHT_PORT),
-        SessionKind::Cdp => cdp_port.unwrap_or(CDP_PORT),
+        SessionKind::Cdp => cdp_port.unwrap_or(DEVTOOLS_PORT),
     };
     let run_as_user = spec
         .and_then(|s| s.security_context.as_ref())
@@ -317,9 +324,12 @@ mod tests {
         let spec = faststeer_core::testing::fixtures::cdp_spec("web", "alice@example.com");
         let pod = build_session_pod(&spec, &config(), Utc::now()).unwrap();
         let r = record_from_pod(&pod).unwrap();
-        assert_eq!(r.spec, SessionSpecView::from(&spec));
+        let mut want = SessionSpecView::from(&spec);
+        want.image.port = DEVTOOLS_PORT;
+        want.image.cdp_port = Some(DEVTOOLS_PORT);
+        assert_eq!(r.spec, want);
         assert_eq!(r.token_sha256, spec.token_sha256);
-        assert_eq!(r.spec.image.cdp_port, Some(9222));
+        assert_eq!(r.spec.image.cdp_port, Some(6000));
     }
 
     #[test]
@@ -342,6 +352,27 @@ mod tests {
 
         let p = with_status(pod, json!({"phase": "Failed"}));
         assert_eq!(record_from_pod(&p).unwrap().state, SessionState::Ending);
+    }
+
+    /// K-04 (review PoC `foreign_pod_name_is_accepted_as_the_session`, inverted): a pod that is
+    /// not named `fs-<session id>` is not read as that session, whatever labels it carries.
+    #[test]
+    fn k_04_foreign_pod_name_is_not_a_session() {
+        let spec = faststeer_core::testing::fixtures::cdp_spec("web", "alice@example.com");
+        let mut pod = build_session_pod(&spec, &config(), Utc::now()).unwrap();
+        assert!(record_from_pod(&pod).is_some());
+        pod.metadata.name = Some("not-a-session-pod".into());
+        let a = pod.metadata.annotations.as_mut().unwrap();
+        a.insert(
+            faststeer_core::labels::annotation::OWNER.into(),
+            "mallory@example.com".into(),
+        );
+        assert_eq!(
+            try_record_from_pod(&pod).unwrap_err(),
+            MetadataError::Invalid("metadata.name")
+        );
+        pod.metadata.name = None;
+        assert!(record_from_pod(&pod).is_none());
     }
 
     #[test]

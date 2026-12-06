@@ -1,27 +1,100 @@
 //! Background checks that feed [`faststeer_core::BackendStatus`]: the egress probe (FS-R29) and
 //! the pre-pull status (FS-R12).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use faststeer_core::config::EgressVerify;
 use faststeer_core::labels::label;
 use faststeer_core::metrics as m;
-use faststeer_core::{EgressStatus, SessionSpec};
+use faststeer_core::{EgressStatus, SessionSpec, TeamName, TeamPolicy};
+use futures::StreamExt;
 use k8s_openapi::api::core::v1::Pod;
 use kube::api::{DeleteParams, ListParams, PostParams, Preconditions};
 use tokio_util::sync::CancellationToken;
 
 use super::{CallError, KubeBackend};
 use crate::egress::{
-    PROBE_CONTAINER, PROBE_ENFORCED, PROBE_NOT_ENFORCED, build_probe_pod, probe_pod_name,
-    reachable_targets,
+    PROBE_CONTAINER, PROBE_ENFORCED, PROBE_NOT_ENFORCED, build_team_probe_pod, probe_pod_name,
+    reachable_targets, team_probe_pod_name,
 };
 use crate::prepull::{PREPULL_LABEL, PrepullView, pod_selector, prepull_view};
 
 /// Retry interval after an inconclusive probe.
 const PROBE_RETRY: Duration = Duration::from_secs(60);
+/// Probe pods of one round that run at the same time.
+const PROBE_CONCURRENCY: usize = 4;
+/// Reachable targets kept in the combined status.
+const MAX_REACHABLE: usize = 16;
+
+/// Egress status per policy (K-01): the base policy (no team label: teams without a team
+/// NetworkPolicy, warm pods) and each configured team.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EgressState {
+    pub base: EgressStatus,
+    pub teams: BTreeMap<TeamName, EgressStatus>,
+}
+
+impl EgressState {
+    pub fn new(s: EgressStatus) -> Self {
+        Self {
+            base: s,
+            teams: BTreeMap::new(),
+        }
+    }
+
+    /// The status sessions of `team` run under: the team's probe when the team has one, else the
+    /// base probe.
+    pub fn for_team(&self, team: &TeamName) -> EgressStatus {
+        self.teams.get(team).unwrap_or(&self.base).clone()
+    }
+
+    /// One status for `/api/v1/info`, the gauge and callers without a team: not enforced when any
+    /// policy is not (targets suffixed with the team), unknown when any is unknown, enforced
+    /// (at the oldest check) when all are.
+    pub fn combined(&self) -> EgressStatus {
+        let all =
+            std::iter::once((None, &self.base)).chain(self.teams.iter().map(|(t, s)| (Some(t), s)));
+        let mut reachable = Vec::new();
+        let mut not_at: Option<DateTime<Utc>> = None;
+        let mut enforced_at: Option<DateTime<Utc>> = None;
+        let (mut unknown, mut skipped, mut n) = (false, 0usize, 0usize);
+        for (team, st) in all {
+            n += 1;
+            match st {
+                EgressStatus::NotEnforced {
+                    checked_at,
+                    reachable: r,
+                } => {
+                    not_at = Some(not_at.map_or(*checked_at, |t| t.max(*checked_at)));
+                    let tag = team.map_or("no team".to_string(), |t| format!("team {t}"));
+                    reachable.extend(r.iter().map(|x| format!("{x} ({tag})")));
+                }
+                EgressStatus::Enforced { checked_at } => {
+                    enforced_at = Some(enforced_at.map_or(*checked_at, |t| t.min(*checked_at)));
+                }
+                EgressStatus::Unknown => unknown = true,
+                EgressStatus::Skipped => skipped += 1,
+            }
+        }
+        if let Some(checked_at) = not_at {
+            reachable.truncate(MAX_REACHABLE);
+            return EgressStatus::NotEnforced {
+                checked_at,
+                reachable,
+            };
+        }
+        if skipped == n {
+            return EgressStatus::Skipped;
+        }
+        match (unknown, enforced_at) {
+            (false, Some(checked_at)) => EgressStatus::Enforced { checked_at },
+            _ => EgressStatus::Unknown,
+        }
+    }
+}
 /// Interval of the pre-pull status poll.
 pub const PREPULL_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -61,16 +134,58 @@ pub(crate) fn next_egress_status(
 }
 
 impl KubeBackend {
-    pub(super) fn set_egress(&self, s: EgressStatus) {
-        metrics::gauge!(m::EGRESS_ENFORCED).set(s.gauge());
-        *self.egress.lock().unwrap_or_else(|e| e.into_inner()) = s;
+    fn egress_state(&self) -> std::sync::MutexGuard<'_, EgressState> {
+        self.egress.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Sets the base status and that of every configured team.
+    pub(super) fn set_egress(&self, s: EgressStatus) {
+        let mut st = self.egress_state();
+        st.teams = self
+            .cfg
+            .team_names()
+            .into_iter()
+            .map(|t| (t, s.clone()))
+            .collect();
+        st.base = s;
+        metrics::gauge!(m::EGRESS_ENFORCED).set(st.combined().gauge());
+    }
+
+    /// Sets the status of one policy (`None`: the base policy).
+    pub(super) fn set_policy_egress(&self, team: Option<&TeamName>, s: EgressStatus) {
+        let mut st = self.egress_state();
+        match team {
+            Some(t) => {
+                st.teams.insert(t.clone(), s);
+            }
+            None => st.base = s,
+        }
+        metrics::gauge!(m::EGRESS_ENFORCED).set(st.combined().gauge());
+    }
+
+    /// The combined status of every policy ([`EgressState::combined`]).
     pub(super) fn egress_status(&self) -> EgressStatus {
-        self.egress
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.egress_state().combined()
+    }
+
+    /// The egress status that sessions of `team` run under (K-01): the result of the probe with
+    /// the team's label and placement, or of the base probe for a team without configuration.
+    pub fn egress_for_team(&self, team: &TeamName) -> EgressStatus {
+        self.egress_state().for_team(team)
+    }
+
+    /// The egress status of each configured team (the base policy is [`Self::egress_for_team`]
+    /// of any other team).
+    pub fn egress_per_team(&self) -> BTreeMap<TeamName, EgressStatus> {
+        self.egress_state().teams.clone()
+    }
+
+    fn policy_status(&self, team: Option<&TeamName>) -> EgressStatus {
+        let st = self.egress_state();
+        match team {
+            Some(t) => st.teams.get(t).cloned().unwrap_or(EgressStatus::Unknown),
+            None => st.base.clone(),
+        }
     }
 
     pub(super) async fn egress_loop(self: Arc<Self>, shutdown: CancellationToken) {
@@ -80,26 +195,11 @@ impl KubeBackend {
         }
         let interval = Duration::from_secs(self.cfg.egress.probe_interval_seconds.max(60));
         loop {
-            let outcome = tokio::select! {
+            let inconclusive = tokio::select! {
                 _ = shutdown.cancelled() => return,
-                o = self.run_egress_probe() => o,
+                i = self.egress_round() => i,
             };
-            let next = next_egress_status(&self.egress_status(), &outcome, Utc::now());
-            match &outcome {
-                ProbeOutcome::Enforced => {
-                    tracing::info!("egress probe: the session network policy is enforced")
-                }
-                ProbeOutcome::NotEnforced(r) => tracing::error!(
-                    reachable = ?r,
-                    verify = ?self.cfg.egress.verify,
-                    "egress probe: session pods reached targets that must be blocked; the CNI does not enforce the session NetworkPolicy"
-                ),
-                ProbeOutcome::Inconclusive(why) => {
-                    tracing::warn!(reason = %why, "egress probe was inconclusive; retrying in 60 seconds")
-                }
-            }
-            self.set_egress(next);
-            let wait = if matches!(outcome, ProbeOutcome::Inconclusive(_)) {
+            let wait = if inconclusive {
                 PROBE_RETRY.min(interval)
             } else {
                 interval
@@ -150,14 +250,70 @@ impl KubeBackend {
         }
     }
 
-    /// Creates the probe pod, waits for it to finish, reads the result and deletes it.
+    /// One probe round (K-01): the base probe and one per configured team, at most
+    /// [`PROBE_CONCURRENCY`] at a time; each result updates its policy's status. `true` when a
+    /// probe was inconclusive.
+    pub(crate) async fn egress_round(&self) -> bool {
+        let mut jobs: Vec<Option<TeamPolicy>> = vec![None];
+        jobs.extend(self.cfg.team_policies().into_iter().map(Some));
+        let outcomes: Vec<(Option<TeamName>, ProbeOutcome)> = futures::stream::iter(jobs)
+            .map(|team| async move {
+                let o = self.run_egress_probe_for(team.as_ref()).await;
+                (team.map(|t| t.name), o)
+            })
+            .buffer_unordered(PROBE_CONCURRENCY)
+            .collect()
+            .await;
+        let mut inconclusive = false;
+        for (team, outcome) in outcomes {
+            let policy = team
+                .as_ref()
+                .map_or("no team".to_string(), |t| format!("team {t}"));
+            match &outcome {
+                ProbeOutcome::Enforced => {
+                    tracing::info!(policy = %policy, "egress probe: the session network policy is enforced")
+                }
+                ProbeOutcome::NotEnforced(r) => tracing::error!(
+                    policy = %policy,
+                    reachable = ?r,
+                    verify = ?self.cfg.egress.verify,
+                    "egress probe: session pods reached targets that must be blocked; the CNI does not enforce the session NetworkPolicy, or the team's rules open them"
+                ),
+                ProbeOutcome::Inconclusive(why) => {
+                    inconclusive = true;
+                    tracing::warn!(policy = %policy, reason = %why, "egress probe was inconclusive; retrying in 60 seconds")
+                }
+            }
+            let next = next_egress_status(&self.policy_status(team.as_ref()), &outcome, Utc::now());
+            self.set_policy_egress(team.as_ref(), next);
+        }
+        inconclusive
+    }
+
+    /// The base probe ([`Self::run_egress_probe_for`] without a team).
+    #[cfg(test)]
     pub(crate) async fn run_egress_probe(&self) -> ProbeOutcome {
+        self.run_egress_probe_for(None).await
+    }
+
+    /// Creates the probe pod of the base policy or of `team`, waits for it to finish, reads the
+    /// result and deletes it.
+    pub(crate) async fn run_egress_probe_for(&self, team: Option<&TeamPolicy>) -> ProbeOutcome {
         let image = match self.broker_image().await {
             Ok(i) => i,
             Err(e) => return ProbeOutcome::Inconclusive(e),
         };
-        let name = probe_pod_name(&self.replica);
-        let mut pod = build_probe_pod(&self.replica, &self.cfg, &image);
+        let name = match team {
+            Some(t) => team_probe_pod_name(&self.replica, &t.name),
+            None => probe_pod_name(&self.replica),
+        };
+        let mut pod = build_team_probe_pod(
+            &self.replica,
+            &self.cfg,
+            &image,
+            team,
+            &self.opts.probe_control,
+        );
         pod.metadata.namespace = Some(self.namespace.clone());
         self.delete_probe(&name, None).await;
         let deadline = tokio::time::Instant::now() + self.opts.probe_timeout;

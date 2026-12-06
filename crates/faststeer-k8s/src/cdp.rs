@@ -76,7 +76,7 @@ pub(crate) mod tests {
         addr
     }
 
-    pub(crate) const VERSION: &str = r#"{"Browser":"HeadlessChrome/159.0.8154.59","Protocol-Version":"1.3","webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/browser/x"}"#;
+    pub(crate) const VERSION: &str = r#"{"Browser":"HeadlessChrome/159.0.8154.59","Protocol-Version":"1.3","webSocketDebuggerUrl":"ws://127.0.0.1:6000/devtools/browser/x"}"#;
 
     #[tokio::test]
     async fn answers() {

@@ -1,14 +1,23 @@
-//! Egress enforcement check (FS-R29, `30-interfaces.md` §6.5): the probe pod built here runs
+//! Egress enforcement check (FS-R29, `30-interfaces.md` §6.5): the probe pods built here run
 //! `faststeer probe-egress` under the session labels; [`probe_egress_main`] is that command.
-//! The backend creates the pod, reads its exit code and termination message, and exposes the
+//! The backend creates the pods, reads their exit code and termination message, and exposes the
 //! result as [`faststeer_core::EgressStatus`].
+//!
+//! K-01: one probe runs under the base policy (no team label: warm pods and teams without a
+//! team NetworkPolicy) and one per configured team, with that team's label and placement, so
+//! each team's own rules (its `internet` rule with the `except` list, its `allow` rules) are
+//! exercised. Every probe must fail to reach the API Service, the metadata address and
+//! `egress.probeTargets`; a team without `egress.internet` (and the base policy) must also fail
+//! to reach [`INTERNET_PROBE_TARGET`].
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
+use std::str::FromStr;
 use std::time::Duration;
 
 use faststeer_core::labels::{self, label};
-use faststeer_core::{Config, ReplicaId};
+use faststeer_core::{Config, ReplicaId, TeamName, TeamPolicy};
+use ipnet::IpNet;
 use k8s_openapi::api::core::v1::{Container, Pod, PodSecurityContext, PodSpec, SeccompProfile};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use sha2::{Digest, Sha256};
@@ -31,19 +40,38 @@ pub const API_SERVICE_TARGET: &str = "$(KUBERNETES_SERVICE_HOST):$(KUBERNETES_SE
 pub const METADATA_TARGET: &str = "169.254.169.254:80";
 /// Seconds each connection attempt of the probe may take.
 pub const PROBE_CONNECT_TIMEOUT_SECONDS: u64 = 3;
+/// A public address that the base policy and teams without `egress.internet` must not reach
+/// (K-01). Only a TCP connection is attempted.
+pub const INTERNET_PROBE_TARGET: &str = "1.1.1.1:443";
+/// Environment variable of the broker with `host:port` control targets (comma-separated) that
+/// replace the DNS control check (K-12), for clusters where the resolver in the probe pod's
+/// `/etc/resolv.conf` is not what sessions may reach.
+pub const PROBE_CONTROL_ENV: &str = "FASTSTEER_EGRESS_PROBE_CONTROL";
 /// Broker image user.
 const PROBE_UID: i64 = 65532;
 const TERMINATION_LOG: &str = "/dev/termination-log";
 
-/// Name of the probe pod of a replica: `fs-egress-probe-<10 hex of SHA-256(pod name)>`.
+/// Name of the base probe pod of a replica: `fs-egress-probe-<10 hex of SHA-256(pod name)>`.
 pub fn probe_pod_name(replica: &ReplicaId) -> String {
-    let h = Sha256::digest(replica.pod_name.as_bytes());
+    hashed_probe_name(replica.pod_name.as_bytes())
+}
+
+/// Name of a team's probe pod: `fs-egress-probe-<10 hex of SHA-256(pod name, team)>`.
+pub fn team_probe_pod_name(replica: &ReplicaId, team: &TeamName) -> String {
+    let mut b = replica.pod_name.as_bytes().to_vec();
+    b.push(b'\n');
+    b.extend_from_slice(team.as_str().as_bytes());
+    hashed_probe_name(&b)
+}
+
+fn hashed_probe_name(b: &[u8]) -> String {
+    let h = Sha256::digest(b);
     let hex: String = h.iter().take(5).map(|b| format!("{b:02x}")).collect();
     format!("fs-egress-probe-{hex}")
 }
 
-/// Labels of the probe pod: the session labels the NetworkPolicy selects on, plus `probe`, but
-/// no team and no session id.
+/// Labels of the base probe pod: the session labels the NetworkPolicy selects on, plus `probe`,
+/// but no team and no session id.
 pub fn probe_pod_labels(instance: &str) -> BTreeMap<String, String> {
     [
         (labels::APP_NAME, labels::APP_NAME_SESSION),
@@ -58,33 +86,123 @@ pub fn probe_pod_labels(instance: &str) -> BTreeMap<String, String> {
     .collect()
 }
 
-/// The `probe-egress` arguments: the API Service, the metadata address and
-/// `egress.probeTargets` must be unreachable; the cluster DNS must be reachable.
+/// Labels of a team's probe pod: [`probe_pod_labels`] plus the team label, so the team's
+/// NetworkPolicy selects it like the team's sessions (K-01). Still no session id.
+pub fn team_probe_pod_labels(instance: &str, team: &TeamName) -> BTreeMap<String, String> {
+    let mut l = probe_pod_labels(instance);
+    l.insert(label::TEAM.into(), team.to_string());
+    l
+}
+
+/// Whether one of the team's explicit CIDR allow rules covers `target` (`ip:port`); names are
+/// never covered.
+fn allowed_by_rule(team: &TeamPolicy, target: &str) -> bool {
+    let Some((host, port)) = target.rsplit_once(':') else {
+        return false;
+    };
+    let (Ok(ip), Ok(port)) = (
+        IpAddr::from_str(host.trim_start_matches('[').trim_end_matches(']')),
+        port.parse::<u16>(),
+    ) else {
+        return false;
+    };
+    team.egress.allow.iter().any(|r| {
+        r.cidr
+            .as_deref()
+            .and_then(|c| IpNet::from_str(c).ok())
+            .is_some_and(|n| n.contains(&ip))
+            && (r.ports.is_empty() || r.ports.contains(&port))
+    })
+}
+
+/// The `probe-egress` arguments of the base probe ([`probe_args_for`] without a team).
 pub fn probe_args(cfg: &Config) -> Vec<String> {
+    probe_args_for(cfg, None, &[])
+}
+
+/// The `probe-egress` arguments under the base policy (`team` `None`) or a team's policy:
+/// - unreachable: the API Service and the metadata address (always: no team rule may open them),
+///   `egress.probeTargets` and, without `egress.internet`, [`INTERNET_PROBE_TARGET`] (both
+///   unless one of the team's explicit CIDR allow rules covers them);
+/// - reachable (the control that shows the pod has a network): `control` when given, otherwise
+///   the resolver of the pod's `/etc/resolv.conf` (`--allow-dns`).
+pub fn probe_args_for(cfg: &Config, team: Option<&TeamPolicy>, control: &[String]) -> Vec<String> {
     let mut a = vec!["probe-egress".to_string()];
-    for t in [API_SERVICE_TARGET, METADATA_TARGET]
-        .into_iter()
-        .chain(cfg.egress.probe_targets.iter().map(String::as_str))
-    {
+    let mut targets: Vec<&str> = vec![API_SERVICE_TARGET, METADATA_TARGET];
+    let mut optional: Vec<&str> = cfg
+        .egress
+        .probe_targets
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if team.is_none_or(|t| !t.egress.internet) {
+        optional.push(INTERNET_PROBE_TARGET);
+    }
+    targets.extend(
+        optional
+            .into_iter()
+            .filter(|t| team.is_none_or(|p| !allowed_by_rule(p, t))),
+    );
+    for t in targets {
         a.push("--target".into());
         a.push(t.to_string());
     }
-    a.push("--allow-dns".into());
+    if control.is_empty() {
+        a.push("--allow-dns".into());
+    } else {
+        for c in control {
+            a.push("--allow".into());
+            a.push(c.clone());
+        }
+    }
     a.push("--timeout".into());
     a.push(PROBE_CONNECT_TIMEOUT_SECONDS.to_string());
     a
 }
 
-/// The egress probe pod of a replica (pure). It runs the broker image's entrypoint with
-/// [`probe_args`] in the sessions namespace, placed like sessions of the `defaults` policy.
+/// Control targets from [`PROBE_CONTROL_ENV`] (comma-separated `host:port`; empty when unset).
+pub fn probe_control_from_env() -> Vec<String> {
+    std::env::var(PROBE_CONTROL_ENV)
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// The base egress probe pod of a replica ([`build_team_probe_pod`] without a team).
 pub fn build_probe_pod(replica: &ReplicaId, cfg: &Config, broker_image: &str) -> Pod {
+    build_team_probe_pod(replica, cfg, broker_image, None, &[])
+}
+
+/// The egress probe pod of a replica (pure), under the base policy or `team`'s. It runs the
+/// broker image's entrypoint with [`probe_args_for`] in the sessions namespace, placed like the
+/// team's sessions (the `defaults` policy for the base probe).
+pub fn build_team_probe_pod(
+    replica: &ReplicaId,
+    cfg: &Config,
+    broker_image: &str,
+    team: Option<&TeamPolicy>,
+    control: &[String],
+) -> Pod {
     let namespace = (!cfg.sessions.namespace.is_empty()).then(|| cfg.sessions.namespace.clone());
-    let policy = cfg.defaults_policy();
+    let policy = team.cloned().unwrap_or_else(|| cfg.defaults_policy());
+    let (name, labels) = match team {
+        Some(t) => (
+            team_probe_pod_name(replica, &t.name),
+            team_probe_pod_labels(&cfg.sessions.instance, &t.name),
+        ),
+        None => (
+            probe_pod_name(replica),
+            probe_pod_labels(&cfg.sessions.instance),
+        ),
+    };
     Pod {
         metadata: ObjectMeta {
-            name: Some(probe_pod_name(replica)),
+            name: Some(name),
             namespace,
-            labels: Some(probe_pod_labels(&cfg.sessions.instance)),
+            labels: Some(labels),
             ..Default::default()
         },
         spec: Some(PodSpec {
@@ -108,7 +226,7 @@ pub fn build_probe_pod(replica: &ReplicaId, cfg: &Config, broker_image: &str) ->
                 name: PROBE_CONTAINER.into(),
                 image: Some(broker_image.to_string()),
                 image_pull_policy: Some("IfNotPresent".into()),
-                args: Some(probe_args(cfg)),
+                args: Some(probe_args_for(cfg, team, control)),
                 termination_message_policy: Some("FallbackToLogsOnError".into()),
                 resources: Some(requirements(
                     &[("cpu", "10m"), ("memory", "16Mi")],
@@ -168,14 +286,78 @@ fn parse_args(args: &[String]) -> Result<ProbeArgs, String> {
     Ok(p)
 }
 
-/// The first `nameserver` of a resolv.conf.
-fn nameserver(resolv: &str) -> Option<IpAddr> {
-    resolv.lines().find_map(|l| {
-        let mut w = l.split_whitespace();
-        (w.next() == Some("nameserver"))
-            .then(|| w.next()?.parse().ok())
-            .flatten()
-    })
+/// The `nameserver` addresses of a resolv.conf, in order (the resolver uses at most three).
+fn nameservers(resolv: &str) -> Vec<IpAddr> {
+    resolv
+        .lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            (w.next() == Some("nameserver"))
+                .then(|| w.next()?.split('%').next()?.parse().ok())
+                .flatten()
+        })
+        .take(3)
+        .collect()
+}
+
+/// Whether `ns` answers a DNS query on port 53 within `timeout`: a UDP query for the root `NS`
+/// records (any answer with the query's id counts, even an error), then a TCP connection.
+/// This is how the resolver of the pod is used, so NodeLocal DNSCache (`169.254.20.10`, served
+/// by the node) passes exactly when sessions can resolve names (K-12).
+async fn dns_answers(ns: IpAddr, timeout: Duration) -> bool {
+    dns_answers_at(SocketAddr::new(ns, 53), timeout).await
+}
+
+async fn dns_answers_at(server: SocketAddr, timeout: Duration) -> bool {
+    let bind: SocketAddr = if server.is_ipv4() {
+        (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
+    } else {
+        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    if let Ok(sock) = tokio::net::UdpSocket::bind(bind).await
+        && sock.connect(server).await.is_ok()
+    {
+        let id: u16 = rand::random();
+        let [hi, lo] = id.to_be_bytes();
+        // Header (id, RD, one question), root name, QTYPE NS, QCLASS IN.
+        let query = [hi, lo, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1];
+        let mut buf = [0u8; 512];
+        for _ in 0..2 {
+            if sock.send(&query).await.is_err() {
+                break;
+            }
+            if let Ok(Ok(n)) = tokio::time::timeout(timeout / 2, sock.recv(&mut buf)).await
+                && n >= 12
+                && buf[..2] == [hi, lo]
+                && buf[2] & 0x80 != 0
+            {
+                return true;
+            }
+        }
+    }
+    reachable(&server.to_string(), timeout).await
+}
+
+/// The reason of an inconclusive DNS control check.
+fn dns_failure(servers: &[IpAddr]) -> String {
+    let list = servers
+        .iter()
+        .map(IpAddr::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let local = servers.iter().any(|ip| match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+    });
+    if local {
+        format!(
+            "the resolver of the probe pod ({list}, a node-local DNS cache) did not answer on port 53; sessions cannot resolve names either. Allow it in the session NetworkPolicy, or set {PROBE_CONTROL_ENV} to a target sessions may reach"
+        )
+    } else {
+        format!(
+            "the resolver of the probe pod ({list}) did not answer on port 53; sessions cannot resolve names either. Check the DNS rule of the session NetworkPolicy, or set {PROBE_CONTROL_ENV} to a target sessions may reach"
+        )
+    }
 }
 
 /// Whether a TCP connection to `target` (`host:port`, IPv6 hosts bare or in brackets) opens
@@ -226,24 +408,34 @@ pub async fn run_probe(args: &[String], resolv: &str) -> ProbeReport {
             };
         }
     };
-    let mut allow = p.allow.clone();
-    if p.allow_dns {
-        match nameserver(resolv) {
-            Some(ip) => allow.push(SocketAddr::new(ip, 53).to_string()),
-            None => {
-                return ProbeReport {
-                    code: PROBE_INCONCLUSIVE,
-                    message: "no nameserver in /etc/resolv.conf".into(),
-                };
-            }
+    let allow = p.allow.clone();
+    let servers = if p.allow_dns {
+        let s = nameservers(resolv);
+        if s.is_empty() {
+            return ProbeReport {
+                code: PROBE_INCONCLUSIVE,
+                message: "no nameserver in /etc/resolv.conf".into(),
+            };
         }
-    }
+        s
+    } else {
+        Vec::new()
+    };
     let checks = p
         .targets
         .iter()
         .chain(allow.iter())
         .map(|t| reachable(t, p.timeout));
-    let results = futures::future::join_all(checks).await;
+    let dns = async {
+        if servers.is_empty() {
+            return true;
+        }
+        futures::future::join_all(servers.iter().map(|ns| dns_answers(*ns, p.timeout)))
+            .await
+            .into_iter()
+            .any(|ok| ok)
+    };
+    let (results, dns_ok) = tokio::join!(futures::future::join_all(checks), dns);
     let (denied, allowed) = results.split_at(p.targets.len());
     let open: Vec<&str> = p
         .targets
@@ -268,6 +460,12 @@ pub async fn run_probe(args: &[String], resolv: &str) -> ProbeReport {
         return ProbeReport {
             code: PROBE_INCONCLUSIVE,
             message: format!("allowed targets unreachable: {}", closed.join(", ")),
+        };
+    }
+    if !dns_ok {
+        return ProbeReport {
+            code: PROBE_INCONCLUSIVE,
+            message: dns_failure(&servers),
         };
     }
     ProbeReport {
@@ -353,6 +551,8 @@ mod tests {
                 "169.254.169.254:80",
                 "--target",
                 "10.0.0.10:5432",
+                "--target",
+                INTERNET_PROBE_TARGET,
                 "--allow-dns",
                 "--timeout",
                 "3"
@@ -387,10 +587,13 @@ mod tests {
         assert!(parse_args(&s(&["--target", "a:1", "--timeout", "0"])).is_err());
         assert!(parse_args(&s(&["--bogus"])).is_err());
         assert_eq!(
-            nameserver("search x\nnameserver 10.96.0.10\nnameserver 8.8.8.8"),
-            Some("10.96.0.10".parse().unwrap())
+            nameservers("search x\nnameserver 10.96.0.10\nnameserver 8.8.8.8"),
+            vec![
+                "10.96.0.10".parse::<IpAddr>().unwrap(),
+                "8.8.8.8".parse().unwrap()
+            ]
         );
-        assert_eq!(nameserver("options ndots:5"), None);
+        assert!(nameservers("options ndots:5").is_empty());
     }
 
     #[tokio::test]
@@ -445,5 +648,163 @@ mod tests {
         assert_eq!(r.code, PROBE_ENFORCED);
         assert_eq!(run_probe(&s(&[]), "").await.code, PROBE_USAGE);
         drop(open);
+    }
+
+    /// K-01 (review PoC `probe_pod_is_not_selected_by_team_policies`, inverted): each configured
+    /// team gets its own probe pod with the team label (so the team's NetworkPolicy selects it),
+    /// the team's placement, and the team's expectations: a team without `internet` must not
+    /// reach the internet target, no team rule may open the API Service or the metadata address,
+    /// and probe targets a team explicitly allows are not held against it.
+    #[test]
+    fn k_01_probe_runs_under_each_team_policy() {
+        use faststeer_core::config::{EgressConfig, EgressRule, TeamSettings};
+        let mut cfg = config();
+        cfg.egress.probe_targets = vec!["10.0.0.10:5432".into(), "db.example.com:5432".into()];
+        cfg.teams = vec![
+            TeamSettings {
+                name: Some("web".into()),
+                egress: Some(EgressConfig {
+                    internet: true,
+                    allow: vec![EgressRule {
+                        cidr: Some("10.0.0.0/8".into()),
+                        ports: vec![5432],
+                        ..Default::default()
+                    }],
+                }),
+                runtime_class_name: Some("gvisor".into()),
+                ..Default::default()
+            },
+            TeamSettings {
+                name: Some("offline".into()),
+                egress: Some(EgressConfig {
+                    internet: false,
+                    allow: vec![],
+                }),
+                ..Default::default()
+            },
+        ];
+        let r = ReplicaId {
+            pod_name: "faststeer-7c9f-abcde".into(),
+            pod_uid: "u".into(),
+        };
+        let teams = cfg.team_policies();
+        let (web, offline) = (&teams[0], &teams[1]);
+        let pod = build_team_probe_pod(&r, &cfg, "img", Some(web), &[]);
+        let l = pod.metadata.labels.as_ref().unwrap();
+        assert_eq!(l[label::TEAM], "web");
+        assert_eq!(l[label::PROBE], "true");
+        assert_eq!(l[label::SESSION], "true");
+        assert!(l.get(label::SESSION_ID).is_none());
+        let name = pod.metadata.name.clone().unwrap();
+        assert!(
+            name.starts_with("fs-egress-probe-") && name.len() == "fs-egress-probe-".len() + 10
+        );
+        assert_ne!(name, probe_pod_name(&r));
+        assert_ne!(name, team_probe_pod_name(&r, &offline.name));
+        let spec = pod.spec.as_ref().unwrap();
+        assert_eq!(spec.runtime_class_name.as_deref(), Some("gvisor"));
+        let args = spec.containers[0].args.clone().unwrap();
+        let targets = |a: &[String]| -> Vec<String> {
+            a.windows(2)
+                .filter(|w| w[0] == "--target")
+                .map(|w| w[1].clone())
+                .collect()
+        };
+        // web: internet allowed, 10.0.0.0/8:5432 allowed (its DB is not held against it); the API
+        // Service and metadata stay denied whatever its rules say.
+        assert_eq!(
+            targets(&args),
+            vec![API_SERVICE_TARGET, METADATA_TARGET, "db.example.com:5432"]
+        );
+        let args = probe_args_for(&cfg, Some(offline), &[]);
+        assert_eq!(
+            targets(&args),
+            vec![
+                API_SERVICE_TARGET,
+                METADATA_TARGET,
+                "10.0.0.10:5432",
+                "db.example.com:5432",
+                INTERNET_PROBE_TARGET
+            ]
+        );
+        // The base probe (no team policy selects it) must not reach the internet either.
+        assert!(targets(&probe_args(&cfg)).contains(&INTERNET_PROBE_TARGET.to_string()));
+        assert!(
+            !build_probe_pod(&r, &cfg, "img")
+                .metadata
+                .labels
+                .unwrap()
+                .contains_key(label::TEAM)
+        );
+        // A configured control target replaces the DNS check (K-12).
+        let args = probe_args_for(&cfg, Some(offline), &["10.96.0.10:53".into()]);
+        assert!(!args.contains(&"--allow-dns".to_string()));
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--allow" && w[1] == "10.96.0.10:53")
+        );
+    }
+
+    /// K-12: the DNS control check uses the resolvers of `/etc/resolv.conf` the way the pod does
+    /// (a DNS query; any of up to three servers), so NodeLocal DNSCache passes when sessions can
+    /// resolve; when no resolver answers the result is inconclusive with a reason that names
+    /// the node-local cache and the control setting.
+    #[tokio::test]
+    async fn k_12_dns_control_uses_the_configured_resolver() {
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns = udp.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut b = [0u8; 512];
+            while let Ok((n, from)) = udp.recv_from(&mut b).await {
+                let mut r = b[..n].to_vec();
+                r[2] |= 0x80;
+                let _ = udp.send_to(&r, from).await;
+            }
+        });
+        assert!(dns_answers_at(dns, Duration::from_secs(1)).await);
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        assert!(!dns_answers_at(silent.local_addr().unwrap(), Duration::from_millis(400)).await);
+        assert_eq!(
+            nameservers(
+                "nameserver 169.254.20.10\nnameserver fe80::1%eth0\nnameserver 10.96.0.10\nnameserver 10.0.0.1"
+            ),
+            vec![
+                "169.254.20.10".parse::<IpAddr>().unwrap(),
+                "fe80::1".parse().unwrap(),
+                "10.96.0.10".parse().unwrap()
+            ]
+        );
+        let closed = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().to_string()
+        };
+        let msg = dns_failure(&["169.254.20.10".parse().unwrap()]);
+        assert!(
+            msg.contains("node-local DNS cache") && msg.contains(PROBE_CONTROL_ENV),
+            "{msg}"
+        );
+        // A resolver that does not answer: inconclusive, never "enforced".
+        let r = run_probe(
+            &s(&["--target", &closed, "--allow-dns", "--timeout", "1"]),
+            "nameserver 192.0.2.53\n",
+        )
+        .await;
+        assert_eq!(r.code, PROBE_INCONCLUSIVE);
+        assert!(r.message.contains("192.0.2.53"), "{}", r.message);
+        // A configured control target instead of DNS.
+        let open = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let r = run_probe(
+            &s(&[
+                "--target",
+                &closed,
+                "--allow",
+                &open.local_addr().unwrap().to_string(),
+                "--timeout",
+                "1",
+            ]),
+            "nameserver 169.254.20.10\n",
+        )
+        .await;
+        assert_eq!(r.code, PROBE_ENFORCED);
     }
 }

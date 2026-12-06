@@ -29,10 +29,11 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
 
-use crate::cache::{Cache, Slot, slot_from};
+use crate::cache::{Cache, Slot, slot_from, slot_lease_name};
 use crate::cdp::json_version_answers;
 use crate::pod::{CDP_VERSION_PATH, build_session_pod};
 use crate::record::{pod_failure, timeout_failure, try_record_from_pod};
+use crate::seal::{SEAL_ANNOTATION, SealKey, issued_at, seal_pod, seal_value};
 
 mod attach;
 mod checks;
@@ -40,7 +41,7 @@ mod reap;
 mod replica;
 
 pub use checks::PREPULL_INTERVAL;
-use checks::PrepullState;
+use checks::{EgressState, PrepullState};
 use reap::ReaperState;
 use replica::ReplicaView;
 pub use replica::{REPLICA_LABEL, REPLICA_LEASE_SECONDS, REPLICA_RENEW};
@@ -79,6 +80,14 @@ pub struct StartOptions {
     pub probe_poll: Duration,
     /// Interval of the pre-pull status poll.
     pub prepull_interval: Duration,
+    /// Key of the session pod seals (K-04): pods are sealed at create, and only pods with a valid
+    /// seal are sessions. `None` in [`KubeBackend::start_with`] = the key from
+    /// [`crate::seal::SEAL_KEY_ENV`] or [`crate::seal::SEAL_KEY_FILE_ENV`]; without one, pods are
+    /// recognised by name and labels only.
+    pub seal_key: Option<SealKey>,
+    /// `host:port` control targets of the egress probe that replace the DNS check (K-12);
+    /// empty in [`KubeBackend::start_with`] = [`crate::egress::PROBE_CONTROL_ENV`].
+    pub probe_control: Vec<String>,
 }
 
 impl Default for StartOptions {
@@ -93,6 +102,8 @@ impl Default for StartOptions {
             probe_timeout: Duration::from_secs(180),
             probe_poll: Duration::from_secs(1),
             prepull_interval: PREPULL_INTERVAL,
+            seal_key: None,
+            probe_control: Vec::new(),
         }
     }
 }
@@ -107,6 +118,7 @@ impl std::fmt::Debug for StartOptions {
             .field("verify_cdp", &self.verify_cdp)
             .field("reaper_interval", &self.reaper_interval)
             .field("probe_timeout", &self.probe_timeout)
+            .field("seal_key", &self.seal_key.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -162,7 +174,7 @@ pub struct KubeBackend {
     cache: Mutex<Cache>,
     replicas: Mutex<ReplicaView>,
     reaper: Mutex<ReaperState>,
-    egress: Mutex<EgressStatus>,
+    egress: Mutex<EgressState>,
     prepull: Mutex<PrepullState>,
     changed: Notify,
     events: broadcast::Sender<SessionEvent>,
@@ -199,10 +211,22 @@ impl KubeBackend {
         cfg: Arc<Config>,
         replica: ReplicaId,
         shutdown: CancellationToken,
-        opts: StartOptions,
+        mut opts: StartOptions,
     ) -> anyhow::Result<Arc<Self>> {
         if replica.pod_name.is_empty() {
             anyhow::bail!("the replica pod name is empty (set POD_NAME through the downward API)");
+        }
+        if opts.seal_key.is_none() {
+            opts.seal_key = SealKey::from_env().map_err(|e| anyhow::anyhow!(e))?;
+        }
+        if opts.probe_control.is_empty() {
+            opts.probe_control = crate::egress::probe_control_from_env();
+        }
+        if opts.seal_key.is_none() {
+            tracing::warn!(
+                "no session seal key ({}): session pods are recognised by name and labels only; set a key to seal them",
+                crate::seal::SEAL_KEY_ENV
+            );
         }
         let b = Arc::new(Self::new(client, cfg, replica, opts));
         if let Err(e) = b.renew_replica_lease(None).await {
@@ -230,6 +254,7 @@ impl KubeBackend {
             .clone()
             .unwrap_or_else(|| client.default_namespace().to_string());
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let instance = cfg.sessions.instance.clone();
         let egress = if cfg.egress.verify == EgressVerify::Off {
             EgressStatus::Skipped
         } else {
@@ -246,10 +271,10 @@ impl KubeBackend {
             replica,
             namespace,
             broker_namespace,
-            cache: Mutex::new(Cache::default()),
+            cache: Mutex::new(Cache::new(instance, opts.seal_key.clone())),
             replicas: Mutex::new(ReplicaView::default()),
             reaper: Mutex::new(ReaperState::default()),
-            egress: Mutex::new(egress),
+            egress: Mutex::new(EgressState::new(egress)),
             prepull: Mutex::new(PrepullState::default()),
             changed: Notify::new(),
             events,
@@ -454,7 +479,7 @@ impl KubeBackend {
         .collect();
         Lease {
             metadata: ObjectMeta {
-                name: Some(labels::slot_lease_name(&spec.team, n)),
+                name: Some(slot_lease_name(&self.cfg.sessions.instance, &spec.team, n)),
                 namespace: Some(self.namespace.clone()),
                 labels: Some(labels),
                 ..Default::default()
@@ -485,7 +510,8 @@ impl KubeBackend {
                 .await
             {
                 Ok(created) => {
-                    let Some((name, slot)) = slot_from(&created) else {
+                    let Some((name, slot)) = slot_from(&created, &self.cfg.sessions.instance)
+                    else {
                         return Err(BackendError::Unavailable(
                             "the created slot lease could not be read back".into(),
                         ));
@@ -901,17 +927,18 @@ impl SessionBackend for KubeBackend {
             .team_policy(&spec.team)
             .ok_or_else(|| BackendError::Invalid(format!("unknown team {}", spec.team)))?;
         if self.cfg.egress.verify == EgressVerify::Required {
-            match self.egress_status() {
+            match self.egress_for_team(&spec.team) {
                 EgressStatus::Enforced { .. } | EgressStatus::Skipped => {}
                 EgressStatus::Unknown => {
-                    return Err(BackendError::Unavailable(
-                        "egress enforcement has not been verified yet (egress.verify: required)"
-                            .into(),
-                    ));
+                    return Err(BackendError::Unavailable(format!(
+                        "egress enforcement for team {} has not been verified yet (egress.verify: required)",
+                        spec.team
+                    )));
                 }
                 EgressStatus::NotEnforced { reachable, .. } => {
                     return Err(BackendError::Unavailable(format!(
-                        "the cluster does not enforce the session egress policy (reachable: {}); sessions are refused while egress.verify is required",
+                        "the cluster does not enforce the egress policy of team {} (reachable: {}); its sessions are refused while egress.verify is required",
+                        spec.team,
                         reachable.join(", ")
                     )));
                 }
@@ -924,6 +951,9 @@ impl SessionBackend for KubeBackend {
         pod.metadata.namespace = Some(self.namespace.clone());
         if let Some(hook) = &self.opts.pod_hook {
             hook(&mut pod);
+        }
+        if let Some(key) = &self.opts.seal_key {
+            seal_pod(key, &mut pod, Utc::now());
         }
         let max_total = self.cfg.sessions.max_total;
         if max_total > 0 && self.lock().live.len() >= max_total as usize {
@@ -1061,10 +1091,21 @@ impl SessionBackend for KubeBackend {
                 "the token hash must be 64 lowercase hexadecimal characters".into(),
             ));
         }
-        if !self.lock().live.contains_key(id) {
+        let Some(cached) = self.lock().live.get(id).map(|e| e.pod.clone()) else {
             return Err(BackendError::NotFound);
+        };
+        let mut a = Map::new();
+        a.insert(annotation::TOKEN_SHA256.into(), sha256_hex.into());
+        if let Some(key) = &self.opts.seal_key {
+            let mut p = (*cached).clone();
+            p.metadata
+                .annotations
+                .get_or_insert_with(Default::default)
+                .insert(annotation::TOKEN_SHA256.into(), sha256_hex.into());
+            let issued = issued_at(&p).unwrap_or_else(|| Utc::now().timestamp());
+            a.insert(SEAL_ANNOTATION.into(), seal_value(key, &p, issued).into());
         }
-        let patch = json!({"metadata": {"annotations": {annotation::TOKEN_SHA256: sha256_hex}}});
+        let patch = json!({"metadata": {"annotations": a}});
         match self
             .call(
                 "patch",
