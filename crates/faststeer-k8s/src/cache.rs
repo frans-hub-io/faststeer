@@ -2,7 +2,7 @@
 //! of this installation. Fed by watch events; every change that a client can observe becomes a
 //! [`SessionEvent`].
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -44,6 +44,10 @@ pub(crate) struct Cache {
     /// When set, only pods with a valid seal are sessions (K-04).
     pub seal: Option<SealKey>,
     pub live: BTreeMap<SessionId, Entry>,
+    /// Live sessions whose pod this cache saw Ready at least once (any watch event, relist,
+    /// own write or create answer), so a session that is Ready and fails between two reaper
+    /// passes still counts as started.
+    pub ever_ready: BTreeSet<SessionId>,
     /// Unclaimed warm pods of this installation by name (accepted by [`accept_warm`]).
     pub warm: BTreeMap<String, Arc<Pod>>,
     warm_init: Option<BTreeMap<String, Arc<Pod>>>,
@@ -220,6 +224,13 @@ impl Cache {
                     }
                 }
                 self.live = next;
+                let live = &self.live;
+                self.ever_ready.retain(|id| live.contains_key(id));
+                for (id, e) in &self.live {
+                    if e.record.state == SessionState::Ready {
+                        self.ever_ready.insert(id.clone());
+                    }
+                }
                 self.pods_synced = true;
             }
             Event::Apply(pod) => {
@@ -252,6 +263,7 @@ impl Cache {
                     }
                     let changed = self.live.get(&id).is_none_or(|o| o.record != e.record);
                     let rec = e.record.clone();
+                    self.note_ready(&rec);
                     self.live.insert(id, e);
                     if changed {
                         ch.events.push(SessionEvent::Upserted(rec));
@@ -287,8 +299,16 @@ impl Cache {
         !uid.is_empty() && self.ended.iter().rev().any(|r| r.pod_uid == uid)
     }
 
+    /// Remembers that a live session was Ready.
+    pub fn note_ready(&mut self, r: &SessionRecord) {
+        if r.state == SessionState::Ready {
+            self.ever_ready.insert(r.spec.id.clone());
+        }
+    }
+
     /// Moves a session to the ended ring and returns its final record.
     pub fn push_ended(&mut self, e: &Entry, now: DateTime<Utc>) -> Arc<SessionRecord> {
+        self.ever_ready.remove(&e.record.spec.id);
         let mut r = (*e.record).clone();
         if r.end_reason.is_none() {
             let (reason, message) =
@@ -318,6 +338,7 @@ impl Cache {
         }
         e.local = true;
         let r = e.record.clone();
+        self.note_ready(&r);
         self.live.insert(id, e);
         Some(r)
     }
@@ -334,6 +355,7 @@ impl Cache {
         }
         e.local = true;
         let r = e.record.clone();
+        self.note_ready(&r);
         self.live.insert(id, e);
         Some(r)
     }

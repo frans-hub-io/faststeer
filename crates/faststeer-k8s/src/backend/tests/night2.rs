@@ -1189,4 +1189,165 @@ async fn cdp_sessions_are_ready_once_json_version_answers() {
     assert!(b.wait_ready(&spec.id, Duration::from_secs(2)).await.is_ok());
 }
 
+/// Sets the status of a session's pod in the fake (created `created_ago` seconds ago) and
+/// delivers it as a watch event.
+fn pod_status(b: &Arc<KubeBackend>, fake: &Fake, id: &SessionId, created_ago: i64, status: Value) {
+    let pod = {
+        let mut st = fake.lock().unwrap();
+        let rv = st.bump();
+        let p = st.pods.get_mut(&id.pod_name()).unwrap();
+        let created = labels::format_time(Utc::now() - chrono::Duration::seconds(created_ago));
+        p["metadata"]["creationTimestamp"] = json!(created);
+        p["metadata"]["annotations"][annotation::IDLE_SINCE] = json!(created);
+        p["spec"]["nodeName"] = json!("node-a");
+        p["status"] = status;
+        p["metadata"]["resourceVersion"] = json!(rv);
+        p.clone()
+    };
+    b.on_pod_event(Event::Apply(serde_json::from_value(pod).unwrap()));
+}
+
+fn ready_now() -> Value {
+    let t = labels::format_time(Utc::now() - chrono::Duration::seconds(8));
+    json!({"phase": "Running", "podIP": "198.51.100.41",
+           "conditions": [{"type": "Ready", "status": "True", "lastTransitionTime": t}]})
+}
+
+/// The browser was killed (`kill -TERM 1`): the pod is Failed with exit code 143.
+fn killed() -> Value {
+    let t = labels::format_time(Utc::now());
+    json!({"phase": "Failed", "podIP": "198.51.100.41",
+           "conditions": [{"type": "Ready", "status": "False", "lastTransitionTime": t}],
+           "containerStatuses": [{"name": "browser", "image": "x", "imageID": "", "ready": false,
+               "restartCount": 0, "state": {"terminated": {"exitCode": 143, "reason": "Error"}}}]})
+}
+
+async fn until_gone(fake: &Fake, id: &SessionId) {
+    for _ in 0..200 {
+        if !fake.lock().unwrap().pods.contains_key(&id.pod_name()) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the pod was not deleted");
+}
+
+/// FS-R43: a session that was Ready and whose browser dies before any reaper pass saw it Ready
+/// ends at once as `crashed` on the creating replica (watch event), and within one reaper pass
+/// on any other replica: readiness counts from every watch event, not from reaper samples.
+#[tokio::test]
+async fn ready_then_crash_between_passes_ends_as_crashed() {
+    // The creating replica: ends on the watch event, no reaper pass needed.
+    let (b, calls, fake) = fake_backend(config(), StartOptions::default()).await;
+    let spec = explicit_spec();
+    assert!(matches!(
+        b.create(&spec).await.unwrap(),
+        CreateOutcome::Created(_)
+    ));
+    pod_status(&b, &fake, &spec.id, 10, ready_now());
+    let mut events = b.subscribe();
+    pod_status(&b, &fake, &spec.id, 10, killed());
+    until_gone(&fake, &spec.id).await;
+    let patch = body_of(&calls, "PATCH");
+    assert_eq!(
+        patch["metadata"]["annotations"][annotation::END_REASON],
+        "crashed"
+    );
+    let ended = loop {
+        match events.recv().await.unwrap() {
+            SessionEvent::Upserted(r) if r.end_reason.is_some() => break r,
+            _ => {}
+        }
+    };
+    assert_eq!(ended.end_reason, Some(EndReason::Crashed));
+    assert!(
+        calls_of(&calls)
+            .iter()
+            .any(|c| c.starts_with(&format!("DELETE {LEASES}/")))
+    );
+
+    // Another replica (the creator is alive elsewhere): one reaper pass.
+    let (b, calls, fake) = fake_backend(config(), StartOptions::default()).await;
+    fake.lock().unwrap().replica_leases.insert(
+        "fs-replica-faststeer-1".into(),
+        replica_lease("faststeer-1", Utc::now(), 30),
+    );
+    let mut spec = explicit_spec();
+    spec.holder.pod_name = "faststeer-1".into();
+    assert!(matches!(
+        b.create(&spec).await.unwrap(),
+        CreateOutcome::Created(_)
+    ));
+    pod_status(&b, &fake, &spec.id, 10, ready_now());
+    pod_status(&b, &fake, &spec.id, 10, killed());
+    tokio::task::yield_now().await;
+    assert!(
+        !calls_of(&calls).iter().any(|c| c.starts_with("PATCH")),
+        "only the creator ends on the event"
+    );
+    assert_eq!(
+        b.reap_once(Utc::now()).await,
+        vec![reap::Action::End(spec.id.clone(), EndReason::Crashed)]
+    );
+    assert!(!fake.lock().unwrap().pods.contains_key(&spec.id.pod_name()));
+
+    // A replica that started after the pod failed sees it attached once: still `crashed`.
+    let (b2, _, fake2) = fake_backend(config(), StartOptions::default()).await;
+    fake2.lock().unwrap().replica_leases.insert(
+        "fs-replica-faststeer-1".into(),
+        replica_lease("faststeer-1", Utc::now(), 30),
+    );
+    assert!(matches!(
+        b2.create(&spec).await.unwrap(),
+        CreateOutcome::Created(_)
+    ));
+    let mut st = killed();
+    st["phase"] = json!("Failed");
+    pod_status(&b2, &fake2, &spec.id, 10, st);
+    {
+        let mut f = fake2.lock().unwrap();
+        let p = f.pods.get_mut(&spec.id.pod_name()).unwrap();
+        p["metadata"]["annotations"][annotation::IDLE_SINCE] = json!(labels::format_time(
+            Utc::now() - chrono::Duration::seconds(1)
+        ));
+    }
+    sync_pod(&b2, &fake2, &spec.id);
+    assert!(!b2.lock().ever_ready.contains(&spec.id));
+    assert_eq!(
+        b2.reap_once(Utc::now()).await,
+        vec![reap::Action::End(spec.id.clone(), EndReason::Crashed)]
+    );
+}
+
+/// A pod that fails before it was ever Ready stays with the creator's `wait_ready`, which
+/// ends it as a start failure; neither the watch event nor the reaper end it first.
+#[tokio::test]
+async fn never_ready_crash_goes_to_wait_ready() {
+    let (b, calls, fake) = fake_backend(config(), StartOptions::default()).await;
+    let spec = explicit_spec();
+    assert!(matches!(
+        b.create(&spec).await.unwrap(),
+        CreateOutcome::Created(_)
+    ));
+    let mut st = killed();
+    st["conditions"][0]["lastTransitionTime"] = json!(labels::format_time(
+        Utc::now() - chrono::Duration::seconds(5)
+    ));
+    pod_status(&b, &fake, &spec.id, 5, st);
+    tokio::task::yield_now().await;
+    calls.lock().unwrap().clear();
+    assert!(b.reap_once(Utc::now()).await.is_empty());
+    assert!(!calls_of(&calls).iter().any(|c| c.starts_with("PATCH")));
+    let f = b
+        .wait_ready(&spec.id, Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert_eq!(f.reason, EndReason::StartupFailed);
+    let patch = body_of(&calls, "PATCH");
+    assert_eq!(
+        patch["metadata"]["annotations"][annotation::END_REASON],
+        "startup_failed"
+    );
+}
+
 mod warm;
