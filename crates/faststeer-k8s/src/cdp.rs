@@ -1,60 +1,54 @@
 //! CDP readiness: a session pod of kind `cdp` is ready for clients once `GET /json/version`
 //! answers through the pod address (the path the proxy uses), not just when the kubelet's probe
 //! passes. The check authenticates to the pod's DevTools forwarder like the proxy does
-//! (`faststeer_proxy::devtools::connect_pod`): the preamble with the pod's key comes first, and
-//! the DevTools port is never dialled without a key (S2-02).
+//! (`faststeer_proxy::devtools::connect_pod`, protocol FSDT2 of [`faststeer_core::devtools`]):
+//! it answers the forwarder's challenge with the installation's signer and the pod's UID before
+//! the request, and the DevTools port is never dialled without them (S2-02, S2-11).
 
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use faststeer_core::model::{CDP_PORT, DEVTOOLS_KEY_HEX_LEN, DEVTOOLS_PREAMBLE_PREFIX};
+use faststeer_core::devtools::{CHALLENGE_LEN, DevtoolsSigner};
+use faststeer_core::model::CDP_PORT;
 
 use crate::pod::CDP_VERSION_PATH;
 
 /// Largest `/json/version` answer read.
 const MAX_ANSWER_BYTES: usize = 64 * 1024;
 
-/// The bytes a connection to the forwarder starts with: `FSDT1 <key>\n`. `None` for a key that
-/// is not [`DEVTOOLS_KEY_HEX_LEN`] lowercase hex characters.
-pub fn devtools_preamble(key: &str) -> Option<Vec<u8>> {
-    if key.len() != DEVTOOLS_KEY_HEX_LEN
-        || !key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return None;
-    }
-    let mut p = DEVTOOLS_PREAMBLE_PREFIX.to_vec();
-    p.extend_from_slice(key.as_bytes());
-    p.push(b'\n');
-    Some(p)
-}
-
 /// Whether the DevTools endpoint at `addr` answers `GET /json/version` with 200 and a browser
 /// WebSocket URL within `timeout`. The `Host` header is the address itself: Chrome refuses
-/// names other than IP addresses and `localhost`. With `key` the preamble goes first; the
-/// DevTools port ([`CDP_PORT`]) is not dialled without a well-formed key.
-pub async fn json_version_answers(addr: SocketAddr, key: Option<&str>, timeout: Duration) -> bool {
-    let preamble = match key.map(devtools_preamble) {
-        Some(Some(p)) => Some(p),
-        Some(None) => return false,
-        None if addr.port() == CDP_PORT => return false,
-        None => None,
-    };
-    tokio::time::timeout(timeout, fetch(addr, preamble))
+/// names other than IP addresses and `localhost`. With `auth` (the signer and the pod's UID) the
+/// forwarder's challenge is answered first; the DevTools port ([`CDP_PORT`]) is not dialled
+/// without it.
+pub async fn json_version_answers(
+    addr: SocketAddr,
+    auth: Option<(&DevtoolsSigner, &str)>,
+    timeout: Duration,
+) -> bool {
+    if auth.is_none() && addr.port() == CDP_PORT {
+        return false;
+    }
+    tokio::time::timeout(timeout, fetch(addr, auth))
         .await
         .ok()
         .flatten()
         .is_some_and(|(status, body)| status == 200 && body.contains("\"webSocketDebuggerUrl\""))
 }
 
-async fn fetch(addr: SocketAddr, preamble: Option<Vec<u8>>) -> Option<(u16, String)> {
+async fn fetch(addr: SocketAddr, auth: Option<(&DevtoolsSigner, &str)>) -> Option<(u16, String)> {
     let mut s = tokio::net::TcpStream::connect(addr).await.ok()?;
-    let mut req = preamble.unwrap_or_default();
-    req.extend_from_slice(format!(
+    if let Some((signer, uid)) = auth {
+        let mut challenge = [0u8; CHALLENGE_LEN];
+        s.read_exact(&mut challenge).await.ok()?;
+        s.write_all(&signer.answer(uid, &challenge)?).await.ok()?;
+    }
+    let req = format!(
         "GET {CDP_VERSION_PATH} HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
-    ).as_bytes());
-    s.write_all(&req).await.ok()?;
+    );
+    s.write_all(req.as_bytes()).await.ok()?;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut expected: Option<usize> = None;
@@ -105,24 +99,45 @@ fn content_length(head: &str) -> Option<usize> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use faststeer_core::devtools::{DevtoolsPublicKey, Nonce, RESPONSE_LEN};
     use tokio::net::TcpListener;
 
-    /// A one-endpoint DevTools stand-in answering every connection with `status` and `body`. A
-    /// forwarder preamble before the request is skipped.
+    /// A one-endpoint DevTools stand-in answering every connection with `status` and `body`.
     pub(crate) async fn fake_devtools(status: u16, body: &'static str) -> SocketAddr {
+        fake_forwarder(status, body, None).await
+    }
+
+    /// The pod UID a [`fake_forwarder`] verifies with; it may be set after the forwarder started.
+    pub(crate) type UidCell = std::sync::Arc<std::sync::Mutex<String>>;
+
+    /// [`fake_devtools`] behind a forwarder stand-in: with `auth` (the public key and the pod's
+    /// UID) every connection gets a challenge first and is closed without an answer unless the
+    /// signature verifies.
+    pub(crate) async fn fake_forwarder(
+        status: u16,
+        body: &'static str,
+        auth: Option<(DevtoolsPublicKey, UidCell)>,
+    ) -> SocketAddr {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         tokio::spawn(async move {
             while let Ok((mut s, _)) = l.accept().await {
+                let auth = auth.clone();
                 tokio::spawn(async move {
+                    if let Some((key, uid)) = auth {
+                        let nonce = Nonce::generate().unwrap();
+                        let _ = s.write_all(&nonce.challenge()).await;
+                        let mut answer = [0u8; RESPONSE_LEN];
+                        let uid = uid.lock().unwrap().clone();
+                        if s.read_exact(&mut answer).await.is_err()
+                            || !key.verify(&uid, &nonce, &answer)
+                        {
+                            return;
+                        }
+                    }
                     let mut buf = [0u8; 1024];
                     let n = s.read(&mut buf).await.unwrap_or(0);
-                    let mut req = String::from_utf8_lossy(&buf[..n]).to_string();
-                    if req.starts_with("FSDT1 ")
-                        && let Some((_, rest)) = req.split_once('\n')
-                    {
-                        req = rest.to_string();
-                    }
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
                     let ok = req.starts_with("GET /json/version HTTP/1.1\r\n")
                         && req.contains(&format!("Host: {addr}\r\n"));
                     let status = if ok { status } else { 400 };
@@ -164,38 +179,32 @@ pub(crate) mod tests {
         );
     }
 
-    const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    const UID: &str = "5f0e8c1a-3b2d-4e6f-8a9b-0c1d2e3f4a5b";
 
-    /// S2-02: the check sends the preamble before the request, and never dials the DevTools
-    /// port without a well-formed key.
+    /// S2-02, S2-11: the check answers the challenge for the pod's UID before the request, gets
+    /// nothing with another key or UID, and never dials the DevTools port without a signer.
     #[tokio::test]
-    async fn the_preamble_goes_first() {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut s, _) = l.accept().await.unwrap();
-            let mut buf = vec![0u8; 71];
-            s.read_exact(&mut buf).await.unwrap();
-            assert_eq!(buf, format!("FSDT1 {KEY}\n").into_bytes());
-            let mut req = [0u8; 24];
-            s.read_exact(&mut req).await.unwrap();
-            assert_eq!(&req, b"GET /json/version HTTP/1");
-            let body = VERSION;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            s.write_all(resp.as_bytes()).await.unwrap();
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        });
-        assert!(json_version_answers(addr, Some(KEY), Duration::from_secs(2)).await);
-        server.abort();
+    async fn the_challenge_is_answered_first() {
+        let signer = DevtoolsSigner::from_seed(&[3u8; 32]);
+        let addr = fake_forwarder(
+            200,
+            VERSION,
+            Some((
+                signer.public_key().clone(),
+                UidCell::new(UID.to_string().into()),
+            )),
+        )
+        .await;
+        let t = Duration::from_secs(2);
+        assert!(json_version_answers(addr, Some((&signer, UID)), t).await);
+        let other = DevtoolsSigner::from_seed(&[4u8; 32]);
+        assert!(!json_version_answers(addr, Some((&other, UID)), t).await);
+        let other_uid = "5f0e8c1a-3b2d-4e6f-8a9b-0c1d2e3f4a5c";
+        assert!(!json_version_answers(addr, Some((&signer, other_uid)), t).await);
+        assert!(!json_version_answers(addr, None, t).await);
+        assert!(!json_version_answers(addr, Some((&signer, "not a uid")), t).await);
 
         let devtools: SocketAddr = format!("127.0.0.1:{CDP_PORT}").parse().unwrap();
-        let t = Duration::from_millis(200);
-        assert!(!json_version_answers(devtools, None, t).await);
-        assert!(!json_version_answers(addr, Some(&KEY[1..]), t).await);
-        assert!(!json_version_answers(addr, Some(&KEY.to_uppercase()), t).await);
-        assert_eq!(devtools_preamble(&KEY[1..]), None);
+        assert!(!json_version_answers(devtools, None, Duration::from_millis(200)).await);
     }
 }

@@ -67,14 +67,14 @@ pub fn warm_ordinal(instance: &str, key: &str, name: &str) -> Option<u32> {
     rest.parse().ok()
 }
 
-/// The shape of a pod: SHA-256 hex of its spec without `activeDeadlineSeconds` and with the
-/// per-pod DevTools key masked.
+/// The shape of a pod: SHA-256 hex of its spec without `activeDeadlineSeconds`. The DevTools
+/// wiring is the same for every pod of an installation (its public key and the pod's UID through
+/// the downward API, S2-11), so it is part of the shape like everything else.
 pub fn shape_digest(pod: &Pod) -> String {
     let mut v = serde_json::to_value(&pod.spec).unwrap_or(Value::Null);
     if let Some(m) = v.as_object_mut() {
         m.remove("activeDeadlineSeconds");
     }
-    mask_devtools_key(&mut v);
     Sha256::digest(v.to_string().as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -129,53 +129,12 @@ pub fn accept_warm(pod: &Pod, instance: &str, seal: Option<&SealKey>) -> Result<
     Ok(())
 }
 
-/// Placeholder for the per-pod DevTools key in the comparison and the shape: every pod gets its
-/// own random key, which is the one value of a pod's spec that differs by design.
-const DEVTOOLS_KEY_MASK: &str = "<devtools-key>";
-
-fn is_devtools_key(v: &str) -> bool {
-    v.len() == faststeer_core::model::DEVTOOLS_KEY_HEX_LEN
-        && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// Replaces the literal value of every [`faststeer_core::model::DEVTOOLS_KEY_ENV`] env var that
-/// is a well-formed key by a placeholder (in all containers of the spec value `spec`). Any other
-/// form (a `valueFrom`, a malformed value) is left as it is, so it still has to match.
-fn mask_devtools_key(spec: &mut Value) {
-    for list in ["initContainers", "containers"] {
-        let cs = spec.get_mut(list).and_then(Value::as_array_mut);
-        for c in cs.into_iter().flatten() {
-            let env = c.get_mut("env").and_then(Value::as_array_mut);
-            for e in env.into_iter().flatten() {
-                if e["name"] == faststeer_core::model::DEVTOOLS_KEY_ENV
-                    && e["value"].as_str().is_some_and(is_devtools_key)
-                {
-                    e["value"] = json!(DEVTOOLS_KEY_MASK);
-                }
-            }
-        }
-    }
-}
-
-/// The spec of `pod` as JSON for diagnostics, with every DevTools key value replaced (well
-/// formed or not), so a log line never carries one.
+/// The spec of `pod` as JSON for diagnostics. Session pod specs hold no secret (S2-11: the
+/// DevTools wiring is a public key and a downward-API field), so it is the spec as it is.
 pub fn spec_for_log(pod: &Pod) -> String {
-    let mut v = serde_json::to_value(&pod.spec).unwrap_or(Value::Null);
-    for list in ["initContainers", "containers"] {
-        let cs = v.get_mut(list).and_then(Value::as_array_mut);
-        for c in cs.into_iter().flatten() {
-            let env = c.get_mut("env").and_then(Value::as_array_mut);
-            for e in env.into_iter().flatten() {
-                if e["name"] == faststeer_core::model::DEVTOOLS_KEY_ENV
-                    && let Some(m) = e.as_object_mut()
-                {
-                    m.insert("value".into(), json!(DEVTOOLS_KEY_MASK));
-                    m.remove("valueFrom");
-                }
-            }
-        }
-    }
-    v.to_string()
+    serde_json::to_value(&pod.spec)
+        .unwrap_or(Value::Null)
+        .to_string()
 }
 
 /// A Kubernetes quantity as an exact number of milli-units (rounded up below that), so `1000m`,
@@ -370,8 +329,8 @@ fn container_defaults(c: &mut Value) {
 /// The spec value of `spec` as the comparison sees it: the API server's defaults applied (see
 /// [`container_defaults`]), fields it derives from others removed (`serviceAccount`, `priority`
 /// and `preemptionPolicy`, which admission takes from the priority class), the
-/// `DefaultTolerationSeconds` tolerations, the deadline (the claim lowers it), quantities exact,
-/// DevTools keys masked and empty values dropped.
+/// `DefaultTolerationSeconds` tolerations, the deadline (the claim lowers it), quantities exact
+/// and empty values dropped.
 fn comparable(spec: &k8s_openapi::api::core::v1::PodSpec) -> Value {
     let mut v = serde_json::to_value(spec).unwrap_or(Value::Null);
     drop_empty_spec(&mut v);
@@ -409,7 +368,6 @@ fn comparable(spec: &k8s_openapi::api::core::v1::PodSpec) -> Value {
             canonical_quantity(q);
         }
     }
-    mask_devtools_key(&mut v);
     drop_empty_spec(&mut v);
     v
 }
@@ -560,8 +518,9 @@ fn forbidden(live: &Pod) -> Option<String> {
 /// than emptyDir), the whole spec of `live` (containers, init containers, volumes and every
 /// pod-level field) must equal `want`'s once both are made [`comparable`]. Only what the cluster
 /// legitimately adds may differ: the API server's defaults, a digest appended to a built tag,
-/// the overhead the RuntimeClass admission adds for the built runtime class, the per-pod DevTools
-/// key, the deadline, and `nodeName` once the pod was scheduled (a `PodScheduled` condition).
+/// the overhead the RuntimeClass admission adds for the built runtime class, the deadline, and
+/// `nodeName` once the pod was scheduled (a `PodScheduled` condition). The DevTools wiring (the
+/// installation's public key and the downward-API pod UID, S2-11) must match exactly.
 ///
 /// A `nodeName` set at create cannot be told from a scheduled one by the stored pod alone; the
 /// broker checks the object its own create returned with [`runs_as_created`] before it binds the

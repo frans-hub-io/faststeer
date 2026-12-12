@@ -128,7 +128,7 @@ function fakeForwarder() {
       '#!/bin/sh',
       'out=$(dirname "$0")',
       'printf "%s\\n" "$@" > "$out/args"',
-      'printf "%s" "$FASTSTEER_DEVTOOLS_KEY" > "$out/key"',
+      'printf "%s %s" "$FASTSTEER_DEVTOOLS_PUBKEY" "$FASTSTEER_POD_UID" > "$out/auth"',
       "trap 'echo term > \"$out/term\"; exit 0' TERM",
       'echo $$ > "$out/pid"',
       'while :; do sleep 0.05; done',
@@ -162,7 +162,7 @@ test('the launcher has no DevTools forwarder of its own', () => {
 
 test('without FASTSTEER_DEVTOOLS_FORWARD the forwarder binary is not started', async () => {
   const fwd = fakeForwarder();
-  const run = start(fakeInstall(), { FASTSTEER_DEVTOOLS_FORWARDER: fwd.bin, FASTSTEER_DEVTOOLS_KEY: 'k' });
+  const run = start(fakeInstall(), { FASTSTEER_DEVTOOLS_FORWARDER: fwd.bin, FASTSTEER_DEVTOOLS_PUBKEY: 'k' });
   await run.ready;
   await new Promise((r) => setTimeout(r, 200));
   assert.ok(!fs.existsSync(path.join(fwd.dir, 'pid')));
@@ -170,18 +170,20 @@ test('without FASTSTEER_DEVTOOLS_FORWARD the forwarder binary is not started', a
   await run.exited;
 });
 
-test('with FASTSTEER_DEVTOOLS_FORWARD=1 the launcher runs the forwarder binary with the key in its environment and stops it on SIGTERM', async () => {
+test('with FASTSTEER_DEVTOOLS_FORWARD=1 the launcher runs the forwarder binary with the public key and the pod UID in its environment and stops it on SIGTERM', async () => {
   const fwd = fakeForwarder();
   const key = 'ab'.repeat(32);
+  const uid = '0b7f3c2e-1d4a-4e5b-9c6d-7e8f9a0b1c2d';
   const run = start(fakeInstall(), {
     FASTSTEER_DEVTOOLS_FORWARD: '1',
     FASTSTEER_DEVTOOLS_FORWARDER: fwd.bin,
-    FASTSTEER_DEVTOOLS_KEY: key,
+    FASTSTEER_DEVTOOLS_PUBKEY: key,
+    FASTSTEER_POD_UID: uid,
   });
   await run.ready;
   assert.ok(await waitFor(path.join(fwd.dir, 'pid')), 'the forwarder did not start');
   assert.deepEqual(fs.readFileSync(path.join(fwd.dir, 'args'), 'utf8').trim().split('\n'), forwarderArgs());
-  assert.equal(fs.readFileSync(path.join(fwd.dir, 'key'), 'utf8'), key);
+  assert.equal(fs.readFileSync(path.join(fwd.dir, 'auth'), 'utf8'), `${key} ${uid}`);
   run.child.kill('SIGTERM');
   const { code } = await run.exited;
   assert.equal(code, 0);

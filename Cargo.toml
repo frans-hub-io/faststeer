@@ -43,6 +43,7 @@ metrics = "0.24.6"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 rand = "0.9"
 regex = "1.13.2"
+ring = "0.17.14"
 rmcp = { version = "=3.9.0", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
 rust-embed = { version = "=8.13.0", features = ["debug-embed"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }

@@ -90,7 +90,8 @@ pub struct StartOptions {
     /// seal are sessions. `faststeer serve` passes the key of `sessions.sealKeyFile` or
     /// [`crate::seal::SEAL_KEY_ENV`]; `None` in [`KubeBackend::start_with`] = the key from
     /// [`crate::seal::SEAL_KEY_ENV`] or [`crate::seal::SEAL_KEY_FILE_ENV`]; without one, pods are
-    /// recognised by name and labels only.
+    /// recognised by name and labels only. The installation's DevTools signing key is derived
+    /// from it (S2-11); without one it is random per process.
     pub seal_key: Option<SealKey>,
     /// `host:port` control targets of the egress probe that replace the DNS check (K-12):
     /// `egress.probeControl` in `faststeer serve`; empty in [`KubeBackend::start_with`] =
@@ -203,6 +204,8 @@ pub struct KubeBackend {
     opts: StartOptions,
     /// The broker image read from this replica's pod, for the DevTools forwarder.
     forwarder_image: std::sync::OnceLock<String>,
+    /// The installation's DevTools signer (S2-11): from the seal key, else this process's own.
+    devtools_signer: Arc<faststeer_core::devtools::DevtoolsSigner>,
 }
 
 enum Check {
@@ -253,6 +256,9 @@ impl KubeBackend {
                 "no session seal key ({}): session pods are recognised by name and labels only; set a key to seal them",
                 crate::seal::SEAL_KEY_ENV
             );
+            tracing::warn!(
+                "no session seal key: the DevTools signing key is random for this process, so only this replica can reach the DevTools port of the session pods it creates; CDP and live view with more than one replica need the seal key"
+            );
         }
         let b = Arc::new(Self::new(client, cfg, replica, opts));
         if let Err(e) = b.resolve_forwarder_image().await {
@@ -285,6 +291,12 @@ impl KubeBackend {
             .unwrap_or_else(|| client.default_namespace().to_string());
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let instance = cfg.sessions.instance.clone();
+        let devtools_signer = opts
+            .seal_key
+            .as_ref()
+            .map_or_else(crate::pod::process_devtools_signer, |k| {
+                Arc::new(k.devtools_signer())
+            });
         let egress = if cfg.egress.verify == EgressVerify::Off {
             EgressStatus::Skipped
         } else {
@@ -313,6 +325,7 @@ impl KubeBackend {
             events,
             opts,
             forwarder_image: std::sync::OnceLock::new(),
+            devtools_signer,
         }
     }
 
@@ -1024,8 +1037,9 @@ impl KubeBackend {
         };
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         let addr = std::net::SocketAddr::new(ip, r.spec.image.port);
-        let key = self.session_devtools_key(&r.spec.id);
-        json_version_answers(addr, key.as_deref(), CDP_CHECK_TIMEOUT.min(left)).await
+        let uid = self.session_pod_uid(&r.spec.id);
+        let auth = uid.as_deref().map(|u| (&*self.devtools_signer, u));
+        json_version_answers(addr, auth, CDP_CHECK_TIMEOUT.min(left)).await
     }
 
     async fn fail_start(&self, id: &SessionId, reason: EndReason, message: String) -> StartFailure {
@@ -1132,8 +1146,13 @@ impl SessionBackend for KubeBackend {
         let gated = self.gate_image(spec);
         let spec = gated.as_ref().unwrap_or(spec);
         let forwarder = self.forwarder_image_for(spec).await?;
-        let mut pod = build_session_pod_with(spec, &self.cfg, Utc::now(), forwarder.as_deref())
-            .map_err(|e| BackendError::Invalid(e.to_string()))?;
+        let mut pod = build_session_pod_with(
+            spec,
+            &self.cfg,
+            Utc::now(),
+            self.forwarder_spec(forwarder.as_deref()),
+        )
+        .map_err(|e| BackendError::Invalid(e.to_string()))?;
         pod.metadata.namespace = Some(self.namespace.clone());
         if let Some(hook) = &self.opts.pod_hook {
             hook(&mut pod);

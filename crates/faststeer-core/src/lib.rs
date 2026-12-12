@@ -4,7 +4,8 @@
 //! model and its state machine, the configuration model, the client-facing policies (TTL, labels,
 //! Playwright launch options, navigation URLs, team choice), Playwright version routing, the error
 //! codes, the names of pod labels and annotations, audit actions and metrics, the permission
-//! catalog, the input limits, the [`backend::SessionBackend`] trait that `faststeer-k8s`
+//! catalog, the input limits, the DevTools forwarder handshake ([`devtools`], pure), the
+//! [`backend::SessionBackend`] trait that `faststeer-k8s`
 //! implements and the [`hooks::ProxyHooks`] trait that `faststeer-proxy` calls.
 //!
 //! With the `testing` feature, [`testing::FakeBackend`] is an in-memory backend for tests that run
@@ -14,6 +15,7 @@ pub mod access;
 pub mod audit;
 pub mod backend;
 pub mod config;
+pub mod devtools;
 pub mod error;
 pub mod hooks;
 pub mod ids;

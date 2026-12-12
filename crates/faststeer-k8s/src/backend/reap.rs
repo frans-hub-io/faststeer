@@ -269,30 +269,17 @@ impl KubeBackend {
             }
         }
         actions.extend(self.reap_slots(now).await);
-        actions.extend(self.reap_unbound(now, listed).await);
+        actions.extend(self.reap_unbound(now).await);
         actions
     }
 
-    /// Deletes the pods whose seal verifies but is not accepted once [`unbound_expired`] says so
-    /// (UID precondition; a pod re-sealed meanwhile has left the set).
-    async fn reap_unbound(&self, now: DateTime<Utc>, listed: bool) -> Vec<Action> {
+    /// Deletes the pods whose seal is still pending once [`unbound_expired`] says so (UID
+    /// precondition; a pod re-sealed meanwhile has left the set).
+    async fn reap_unbound(&self, now: DateTime<Utc>) -> Vec<Action> {
         let pods: Vec<Arc<Pod>> = self.lock().unbound.values().cloned().collect();
         let mut out = Vec::new();
         for p in pods {
-            let creator = p
-                .metadata
-                .annotations
-                .as_ref()
-                .and_then(|a| a.get(annotation::CREATED_BY))
-                .map(|c| {
-                    if listed {
-                        self.replicas()
-                            .liveness(c, self.replica.pod_name.as_str(), now)
-                    } else {
-                        Liveness::Alive
-                    }
-                });
-            if !unbound_expired(&p, crate::seal::is_pending(&p), creator, now) {
+            if !unbound_expired(&p, now) {
                 continue;
             }
             let name = p.metadata.name.clone().unwrap_or_default();

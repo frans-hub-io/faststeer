@@ -14,6 +14,7 @@ use k8s_openapi::api::core::v1::Pod;
 use kube::runtime::watcher::Event;
 use sha2::{Digest, Sha256};
 
+use crate::pod::has_ephemeral_containers;
 use crate::record::{pod_failure, to_chrono, try_record_from_pod};
 use crate::seal::{SealError, SealKey, SealState, inspect};
 use crate::warm::{accept_warm, is_unclaimed};
@@ -43,13 +44,8 @@ pub(crate) struct Cache {
     pub instance: String,
     /// When set, only pods with a valid seal are sessions (K-04).
     pub seal: Option<SealKey>,
-    /// Pods with a valid seal of an earlier release (`v1`, not bound to the UID) count only when
-    /// they were created before this time: the replica's start. A rolling update keeps the
-    /// sessions and warm pods that exist, and a copy of such a pod made later is refused (S2-03).
-    pub legacy_before: Option<DateTime<Utc>>,
-    /// Pods of this installation by name whose seal verifies but is not accepted: pending
-    /// (created, not yet bound to the UID) or of an earlier release created after
-    /// `legacy_before`. They are never sessions or warm pods; the reaper deletes them when they
+    /// Pods of this installation by name whose seal verifies but is pending (created, not yet
+    /// bound to the UID). They are never sessions or warm pods; the reaper deletes them when they
     /// were left behind.
     pub unbound: BTreeMap<String, Arc<Pod>>,
     unbound_init: Option<BTreeMap<String, Arc<Pod>>>,
@@ -88,7 +84,6 @@ impl Cache {
         Self {
             instance,
             seal,
-            legacy_before: Some(Utc::now()),
             ..Default::default()
         }
     }
@@ -106,34 +101,22 @@ impl Cache {
             .any(|r| &r.spec.id == id && r.pod_uid != uid)
     }
 
-    /// Whether the pod's seal makes it this installation's: bound to its UID, or of an earlier
-    /// release and created before [`Cache::legacy_before`]. `Ok` without a key.
+    /// Whether the pod's seal makes it this installation's: a `v2` seal bound to its UID (I-05:
+    /// no other format is accepted). `Ok` without a key.
     fn seal_ok(&self, pod: &Pod) -> Result<(), SealError> {
         let Some(key) = &self.seal else {
             return Ok(());
         };
         match inspect(key, pod)? {
             SealState::Bound => Ok(()),
-            SealState::Legacy
-                if pod
-                    .metadata
-                    .creation_timestamp
-                    .as_ref()
-                    .zip(self.legacy_before)
-                    .is_some_and(|(c, before)| to_chrono(c) < before) =>
-            {
-                Ok(())
-            }
-            SealState::Legacy => Err(SealError::Legacy),
             SealState::Pending => Err(SealError::Pending),
         }
     }
 
-    /// The pod, if its seal verifies but is not accepted (pending or a late earlier-release
-    /// seal).
+    /// The pod, if its seal verifies but is still pending.
     fn unbound_from(&self, pod: &Pod) -> Option<Arc<Pod>> {
         match self.seal_ok(pod) {
-            Err(e @ (SealError::Pending | SealError::Legacy)) => {
+            Err(e @ SealError::Pending) => {
                 tracing::debug!(
                     pod = pod.metadata.name.as_deref().unwrap_or_default(),
                     seal = %e,
@@ -345,6 +328,20 @@ impl Cache {
                         return ch;
                     }
                     let changed = self.live.get(&id).is_none_or(|o| o.record != e.record);
+                    if has_ephemeral_containers(&e.pod)
+                        && self
+                            .live
+                            .get(&id)
+                            .is_none_or(|o| !has_ephemeral_containers(&o.pod))
+                    {
+                        // S2-12: the DevTools address of this pod gets no UID any more, and the
+                        // reaper ends the session.
+                        tracing::warn!(
+                            session_id = %id,
+                            pod = %e.record.pod_name,
+                            "the pod of a live session gained ephemeral containers: it is no longer trusted and the session will be ended"
+                        );
+                    }
                     let rec = e.record.clone();
                     self.note_ready(&rec);
                     self.live.insert(id, e);
@@ -883,16 +880,14 @@ mod tests {
     }
 
     /// S2-03: a pod with a pending seal (created, not yet bound to its UID) is never a session
-    /// or a warm pod; it is kept aside for the reaper until its bound seal arrives. A seal of
-    /// an earlier release counts only for pods created before the replica started (a rolling
-    /// update), never for one created later.
+    /// or a warm pod; it is kept aside for the reaper until its bound seal arrives. I-05: a pod
+    /// with a `v1` seal (no UID) is neither a session nor kept aside, whenever it was created.
     #[test]
-    fn s2_03_pending_and_late_legacy_seals_are_kept_aside() {
-        use crate::seal::{SealKey, legacy_seal, seal_pod};
+    fn s2_03_pending_seals_are_kept_aside_and_v1_seals_are_refused() {
+        use crate::seal::{SealKey, seal_pod};
         let key = SealKey::new(&[7u8; 32]).unwrap();
         let now = Utc::now();
         let mut c = Cache::new("faststeer".into(), Some(key.clone()));
-        c.legacy_before = Some(now);
         c.apply_pod_event(Event::Init, now);
         c.apply_pod_event(Event::InitDone, now);
 
@@ -913,22 +908,26 @@ mod tests {
         assert_eq!(kinds(&ch), vec![("upserted", SessionState::Starting)]);
         assert!(c.unbound.is_empty());
 
-        // Earlier release: accepted when created before the start, aside when created after.
-        let (old_id, mut old) = pod("u-old");
-        old.metadata.creation_timestamp = Some(kt(now - chrono::Duration::minutes(5)));
-        legacy_seal(&key, &mut old, now - chrono::Duration::minutes(5));
-        c.apply_pod_event(Event::Apply(old), now);
-        assert!(c.live.contains_key(&old_id));
-        let (late_id, mut late) = pod("u-late");
-        late.metadata.creation_timestamp = Some(kt(now + chrono::Duration::seconds(5)));
-        legacy_seal(&key, &mut late, now + chrono::Duration::seconds(5));
-        c.apply_pod_event(Event::Apply(late.clone()), now);
-        assert!(!c.live.contains_key(&late_id));
-        assert!(c.unbound.contains_key(&late_id.pod_name()));
-        // Deleted: gone from the side set too.
-        c.apply_pod_event(Event::Delete(late), now);
-        assert!(!c.unbound.contains_key(&late_id.pod_name()));
-        // A relist rebuilds the set.
+        // A `v1` seal of a pre-release build: ignored, created before or after the start.
+        for (uid, created) in [
+            ("u-old", now - chrono::Duration::minutes(5)),
+            ("u-late", now + chrono::Duration::seconds(5)),
+        ] {
+            let (id, mut p) = pod(uid);
+            p.metadata.creation_timestamp = Some(kt(created));
+            seal_pod(&key, &mut p, created);
+            let a = p.metadata.annotations.as_mut().unwrap();
+            let v1 = a[crate::seal::SEAL_ANNOTATION].replacen("v2.", "v1.", 1);
+            a.insert(crate::seal::SEAL_ANNOTATION.into(), v1);
+            let ch = c.apply_pod_event(Event::Apply(p.clone()), now);
+            assert!(ch.events.is_empty() && !c.live.contains_key(&id), "{uid}");
+            assert!(!c.unbound.contains_key(&id.pod_name()), "{uid}");
+            assert!(c.insert_created(p).is_none(), "{uid}");
+        }
+        // Deleted: gone from the side set too; a relist rebuilds the set.
+        c.apply_pod_event(Event::Apply(pending.clone()), now);
+        c.apply_pod_event(Event::Delete(pending.clone()), now);
+        assert!(!c.unbound.contains_key(&spec.id.pod_name()));
         c.apply_pod_event(Event::Init, now);
         c.apply_pod_event(Event::InitApply(pending), now);
         c.apply_pod_event(Event::InitDone, now);

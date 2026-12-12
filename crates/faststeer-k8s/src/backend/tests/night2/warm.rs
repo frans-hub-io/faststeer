@@ -761,39 +761,33 @@ fn fake_responder_once(st: &mut FakeState, _call: &str, body: &Value) -> (u16, V
     (201, v)
 }
 
-/// S2-03, rolling update: a warm pod sealed by an earlier release is never claimed by a replica
-/// with a key; it counts as stale, so the plan deletes it once its creator is gone.
+/// I-05: a warm pod with a `v1` seal (pre-release builds, no UID) is not a warm pod for a
+/// replica with a key: neither claimable nor kept aside, and a request starts its own pod.
 #[tokio::test]
-async fn s2_03_warm_pods_of_an_earlier_release_are_not_claimed() {
+async fn i_05_warm_pods_with_a_v1_seal_are_ignored() {
     let fake: Fake = Arc::default();
     let _leases = with_lease_store(&fake);
     let cfg = warm_config(2, 1);
-    let (old, _) = backend_on(&fake, cfg.clone(), "faststeer-old", StartOptions::default()).await;
+    let (old, _) = backend_on(&fake, cfg.clone(), "faststeer-old", sealed()).await;
     let name = warm_pod_name("faststeer", KEY, 0);
     old.warm_round(Utc::now()).await;
     {
-        // What the earlier release wrote: a `v1` seal, issued at the creation.
+        // A `v1` seal in place of the bound one.
         let mut st = fake.lock().unwrap();
         let p = st.pods.get_mut(&name).unwrap();
-        let mut pod: Pod = serde_json::from_value(p.clone()).unwrap();
-        let created = crate::record::to_chrono(pod.metadata.creation_timestamp.as_ref().unwrap());
-        crate::seal::legacy_seal(&seal_key(), &mut pod, created);
-        *p = serde_json::to_value(&pod).unwrap();
+        let seal = p["metadata"]["annotations"][SEAL_ANNOTATION]
+            .as_str()
+            .unwrap()
+            .replacen("v2.", "v1.", 1);
+        p["metadata"]["annotations"][SEAL_ANNOTATION] = json!(seal);
     }
     make_warm_ready(&fake);
     let (b, calls) = backend_on(&fake, cfg.clone(), "faststeer-0", sealed()).await;
-    b.lock().legacy_before = Some(Utc::now() + chrono::Duration::seconds(5));
     relist(&b, &fake);
-    assert_eq!(
-        b.lock().warm.len(),
-        1,
-        "accepted: it existed before the start"
-    );
+    assert!(b.lock().warm.is_empty());
+    assert!(b.lock().unbound.is_empty());
     let spec = request(&cfg, "faststeer-0");
-    assert_eq!(
-        b.warm_candidates(&spec),
-        vec![(name.clone(), Err("sealed by an earlier release".into()))]
-    );
+    assert!(b.warm_candidates(&spec).is_empty());
     calls.lock().unwrap().clear();
     let CreateOutcome::Created(rec) = b.create(&spec).await.unwrap() else {
         panic!("not created");
@@ -803,18 +797,6 @@ async fn s2_03_warm_pods_of_an_earlier_release_are_not_claimed() {
         calls_of(&calls)
             .iter()
             .all(|c| !c.starts_with(&format!("PATCH {PODS}/{name}")))
-    );
-    // While its creator may be alive it is kept and not counted: a bound one is created.
-    assert_eq!(
-        b.warm_round(Utc::now()).await,
-        vec![WarmAction::Created(warm_pod_name("faststeer", KEY, 1))]
-    );
-    // Its creator is not a live replica: deleted as stale.
-    assert!(b.refresh_replicas().await);
-    let actions = b.warm_round(Utc::now()).await;
-    assert!(
-        actions.contains(&WarmAction::Deleted(name.clone(), WarmDelete::Stale)),
-        "{actions:?}"
     );
 }
 

@@ -712,6 +712,7 @@ dependencies = [
  "ipnet",
  "rand 0.9.5",
  "regex",
+ "ring",
  "serde",
  "serde_json",
  "serde_yaml_ng",

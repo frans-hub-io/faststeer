@@ -566,18 +566,22 @@ pub const CDP_PORT: u16 = 6665;
 /// a forwarder instead.
 pub const CHROME_DEVTOOLS_PORT: u16 = 6000;
 
-/// Environment variable of the browser container that holds the pod's DevTools key: 64
-/// lowercase hex characters (32 random bytes) chosen by the broker when it builds the pod.
-/// The forwarder on [`CDP_PORT`] relays a connection only after it reads
-/// [`DEVTOOLS_PREAMBLE_PREFIX`], the key and `\n` within [`DEVTOOLS_PREAMBLE_TIMEOUT_SECONDS`];
-/// anything else is closed without a byte reaching Chrome (S2-02).
-pub const DEVTOOLS_KEY_ENV: &str = "FASTSTEER_DEVTOOLS_KEY";
-/// First bytes of every broker connection to [`CDP_PORT`], followed by the key and `\n`.
-pub const DEVTOOLS_PREAMBLE_PREFIX: &[u8] = b"FSDT1 ";
-/// Hex characters of a DevTools key.
-pub const DEVTOOLS_KEY_HEX_LEN: usize = 64;
-/// Seconds the forwarder waits for the preamble.
-pub const DEVTOOLS_PREAMBLE_TIMEOUT_SECONDS: u64 = 5;
+/// Environment variable of the browser container with the installation's DevTools public key:
+/// 64 lowercase hex characters (the 32-byte Ed25519 public key of the broker's signer, see
+/// [`crate::devtools`]). The same value for every pod of an installation and public: the pod
+/// spec carries no DevTools secret (S2-11).
+pub const DEVTOOLS_PUBKEY_ENV: &str = "FASTSTEER_DEVTOOLS_PUBKEY";
+/// Environment variable of the browser container with the pod's own UID, from the downward API
+/// (`valueFrom.fieldRef.fieldPath: metadata.uid`). The broker signs the forwarder's challenge
+/// together with this UID, so a signature for one pod is worthless for another (S2-11).
+pub const DEVTOOLS_POD_UID_ENV: &str = "FASTSTEER_POD_UID";
+/// First bytes of the forwarder's challenge on every connection to [`CDP_PORT`]: the prefix,
+/// 64 lowercase hex characters of a fresh nonce and `\n` (protocol FSDT2, S2-11).
+pub const DEVTOOLS_CHALLENGE_PREFIX: &[u8] = b"FSDT2 ";
+/// Seconds the forwarder gives a connection, from its accept, to answer the challenge; the
+/// broker waits as long for the challenge. Short, so unauthenticated connections hold a
+/// pending slot only briefly (S2-13).
+pub const DEVTOOLS_HANDSHAKE_TIMEOUT_SECONDS: u64 = 2;
 
 /// Chrome switches `cdp.args` must not set: they would move the DevTools listener off
 /// [`CDP_PORT`], allow restricted ports again, or allow page origins on the DevTools socket.
