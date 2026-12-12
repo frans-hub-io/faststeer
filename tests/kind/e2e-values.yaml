@@ -75,3 +75,20 @@ tokens:
 
 fastproof:
   existingSecret: faststeer-e2e-fastproof
+
+security:
+  admissionPolicy:
+    lookalikePods:
+      brokerDeployers:
+        users:
+          - kubernetes-admin
+        groups:
+          - kubeadm:cluster-admins
+          - system:masters
+    sessionAccess:
+      breakGlass:
+        users:
+          - kubernetes-admin
+        groups:
+          - kubeadm:cluster-admins
+          - system:masters

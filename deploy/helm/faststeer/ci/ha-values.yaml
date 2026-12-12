@@ -34,3 +34,6 @@ tokens:
   existingSecret: faststeer-tokens
 rbac:
   nodeRead: true
+
+security:
+  requireSeparateSessionsNamespace: false

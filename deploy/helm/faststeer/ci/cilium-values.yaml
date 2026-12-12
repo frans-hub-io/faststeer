@@ -42,3 +42,6 @@ teams:
 
 tokens:
   existingSecret: faststeer-tokens
+
+security:
+  requireSeparateSessionsNamespace: false

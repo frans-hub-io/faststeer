@@ -150,13 +150,23 @@ tests:
       - hasDocuments:
           count: 0
 
-  - it: can require a separate sessions namespace
+  - it: refuses the shared layout unless it is acknowledged
     template: templates/validate.yaml
     set:
+      sessions.namespace: ""
       security.requireSeparateSessionsNamespace: true
     asserts:
       - failedTemplate:
-          errorPattern: needs sessions.namespace different from the release namespace
+          errorPattern: session pods run in the release namespace
+
+  - it: accepts the shared layout only when acknowledged
+    template: templates/validate.yaml
+    set:
+      sessions.namespace: ""
+      security.requireSeparateSessionsNamespace: false
+    asserts:
+      - hasDocuments:
+          count: 0
 
   - it: accepts the required separate sessions namespace
     template: templates/validate.yaml

@@ -14,7 +14,7 @@ tests:
   - it: is rendered when the API is served
     asserts:
       - hasDocuments:
-          count: 6
+          count: 8
       - isKind:
           of: ValidatingAdmissionPolicy
         documentIndex: 0
@@ -29,7 +29,7 @@ tests:
       security.admissionPolicy.enabled: true
     asserts:
       - hasDocuments:
-          count: 6
+          count: 8
 
   - it: is absent when switched off
     set:
@@ -149,14 +149,14 @@ tests:
       config.platform.store: memory
     asserts:
       - hasDocuments:
-          count: 4
+          count: 6
 
   - it: skips the Secret policy when switched off
     set:
       security.admissionPolicy.secrets: false
     asserts:
       - hasDocuments:
-          count: 4
+          count: 6
 
   - it: admits the seal annotation by requiring no annotation and comparing them only on a warm re-seal
     documentIndex: 0
@@ -319,7 +319,7 @@ tests:
       security.admissionPolicy.lookalikePods.enabled: false
     asserts:
       - hasDocuments:
-          count: 4
+          count: 6
       - notMatchRegex:
           path: metadata.name
           pattern: lookalike
@@ -354,3 +354,117 @@ tests:
       - matchRegex:
           path: spec.validations[1].expression
           pattern: "\\(request.operation == 'CREATE' && 'faststeer.franshub.io/warm' in object.metadata.labels"
+
+  - it: lets only the broker's own pods run as its service account
+    documentIndex: 2
+    asserts:
+      - equal:
+          path: spec.variables[3].name
+          value: brokerAccount
+      - equal:
+          path: spec.variables[3].expression
+          value: "[has(object.spec.serviceAccountName) ? object.spec.serviceAccountName : '', has(object.spec.serviceAccount) ? object.spec.serviceAccount : ''].exists(n, n == 'fs-faststeer')"
+      - equal:
+          path: spec.validations[2].expression
+          value: 'request.namespace != ''qa'' || request.operation != ''CREATE'' || !variables.brokerAccount || (variables.brokerLike && request.userInfo.username in ["system:serviceaccount:kube-system:replicaset-controller"])'
+
+  - it: guards broker workloads only when their deployers are listed
+    set:
+      security.admissionPolicy.lookalikePods.brokerDeployers.users: [kubernetes-admin]
+      security.admissionPolicy.lookalikePods.brokerDeployers.groups: ["system:masters"]
+    asserts:
+      - hasDocuments:
+          count: 10
+      - equal:
+          path: metadata.name
+          value: fs-faststeer-qa-broker-workloads
+        documentIndex: 4
+      - equal:
+          path: spec.matchConstraints.resourceRules[0]
+          value:
+            apiGroups: [apps]
+            apiVersions: [v1]
+            operations: [CREATE, UPDATE]
+            resources: [deployments, replicasets]
+        documentIndex: 4
+      - matchRegex:
+          path: spec.variables[0].expression
+          pattern: "'app.kubernetes.io/component' in t.metadata.labels && t.metadata.labels\\['app.kubernetes.io/component'\\] == 'broker'.*n == 'fs-faststeer'"
+        documentIndex: 4
+      - equal:
+          path: spec.variables[1].expression
+          value: request.operation == 'CREATE' || object.spec.template != oldObject.spec.template
+        documentIndex: 4
+      - equal:
+          path: spec.variables[2].expression
+          value: 'request.userInfo.username in ["kubernetes-admin"] || (has(request.userInfo.groups) && request.userInfo.groups.exists(g, g in ["system:masters"]))'
+        documentIndex: 4
+      - equal:
+          path: spec.validations[0].expression
+          value: '!variables.brokerTemplate || !variables.templateChanged || variables.deployer || (request.kind.kind == ''ReplicaSet'' && request.userInfo.username in ["system:serviceaccount:kube-system:deployment-controller"])'
+        documentIndex: 4
+      - equal:
+          path: spec.matchResources.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]
+          value: qa
+        documentIndex: 5
+
+  - it: renders no workload guard without deployers
+    asserts:
+      - notMatchRegex:
+          path: metadata.name
+          pattern: broker-workloads
+        documentIndex: 4
+
+  - it: refuses exec, attach, port-forward, proxy and ephemeral containers on session pods
+    documentIndex: 6
+    asserts:
+      - equal:
+          path: metadata.name
+          value: fs-faststeer-qa-session-access
+      - equal:
+          path: spec.matchConstraints.resourceRules
+          value:
+            - apiGroups: [""]
+              apiVersions: [v1]
+              operations: [CONNECT]
+              resources: [pods/exec, pods/attach, pods/portforward, pods/proxy]
+            - apiGroups: [""]
+              apiVersions: [v1]
+              operations: [UPDATE]
+              resources: [pods/ephemeralcontainers]
+      - equal:
+          path: spec.variables[0].expression
+          value: request.name.matches('^fs-([a-z2-7]{26}|warm-.+|egress-probe-.+)$')
+      - equal:
+          path: spec.variables[1].expression
+          value: request.userInfo.username in [] || (has(request.userInfo.groups) && request.userInfo.groups.exists(g, g in []))
+      - equal:
+          path: spec.validations[0].expression
+          value: "!variables.sessionPod || variables.breakGlass"
+
+  - it: binds the session access policy to the sessions namespace
+    documentIndex: 7
+    asserts:
+      - equal:
+          path: spec.matchResources.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]
+          value: faststeer-sessions
+      - equal:
+          path: spec.validationActions
+          value: [Deny]
+
+  - it: takes break-glass identities from the values
+    documentIndex: 6
+    set:
+      security.admissionPolicy.sessionAccess.breakGlass.users: [oncall@example.com]
+      security.admissionPolicy.sessionAccess.breakGlass.groups: [sre]
+    asserts:
+      - equal:
+          path: spec.variables[1].expression
+          value: 'request.userInfo.username in ["oncall@example.com"] || (has(request.userInfo.groups) && request.userInfo.groups.exists(g, g in ["sre"]))'
+
+  - it: drops the session access policy when switched off
+    set:
+      security.admissionPolicy.sessionAccess.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 6

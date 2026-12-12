@@ -104,11 +104,15 @@ spec:
       expression: {{ printf "has(object.metadata.labels) && [object].all(o, %s)" (join " && " $brokerLike) | quote }}
     - name: wasBrokerLike
       expression: {{ printf "request.operation == 'UPDATE' && has(oldObject.metadata.labels) && [oldObject].all(o, %s)" (join " && " $brokerLike) | quote }}
+    - name: brokerAccount
+      expression: {{ printf "[has(object.spec.serviceAccountName) ? object.spec.serviceAccountName : '', has(object.spec.serviceAccount) ? object.spec.serviceAccount : ''].exists(n, n == %s)" ($sa | squote) | quote }}
   validations:
     - expression: {{ printf "request.namespace != %s || request.userInfo.username == %s || !variables.sessionLike" ($sessionsNs | squote) ($brokerUser | squote) | quote }}
       message: only the FastSteer broker creates or changes session, warm and probe pods in this namespace
     - expression: {{ printf "request.namespace != %s || request.userInfo.username in %s || !variables.brokerLike || variables.wasBrokerLike" (.Release.Namespace | squote) ($ap.lookalikePods.brokerPodCreators | toJson) | quote }}
       message: only the ReplicaSet controller creates pods with the FastSteer broker's labels in this namespace
+    - expression: {{ printf "request.namespace != %s || request.operation != 'CREATE' || !variables.brokerAccount || (variables.brokerLike && request.userInfo.username in %s)" (.Release.Namespace | squote) ($ap.lookalikePods.brokerPodCreators | toJson) | quote }}
+      message: only the FastSteer broker's own pods may run as its service account
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -127,6 +131,54 @@ spec:
           operator: In
           values:
             {{- toYaml (uniq (list $sessionsNs .Release.Namespace)) | nindent 12 }}
+{{- $deployers := $ap.lookalikePods.brokerDeployers -}}
+{{- if or $deployers.users $deployers.groups }}
+{{- $workloads := printf "%s-%s-broker-workloads" $fullname .Release.Namespace -}}
+{{- $templateLike := list -}}
+{{- range $k := keys $selector | sortAlpha -}}
+{{- $templateLike = append $templateLike (printf "%s in t.metadata.labels && t.metadata.labels[%s] == %s" ($k | squote) ($k | squote) (get $selector $k | squote)) -}}
+{{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $workloads }}
+  labels:
+    {{- include "faststeer.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments", "replicasets"]
+  variables:
+    - name: brokerTemplate
+      expression: {{ printf "[object.spec.template].exists(t, (has(t.metadata) && has(t.metadata.labels) && %s) || (has(t.spec) && [has(t.spec.serviceAccountName) ? t.spec.serviceAccountName : '', has(t.spec.serviceAccount) ? t.spec.serviceAccount : ''].exists(n, n == %s)))" (join " && " $templateLike) ($sa | squote) | quote }}
+    - name: templateChanged
+      expression: {{ "request.operation == 'CREATE' || object.spec.template != oldObject.spec.template" | quote }}
+    - name: deployer
+      expression: {{ printf "request.userInfo.username in %s || (has(request.userInfo.groups) && request.userInfo.groups.exists(g, g in %s))" (default list $deployers.users | toJson) (default list $deployers.groups | toJson) | quote }}
+  validations:
+    - expression: {{ printf "!variables.brokerTemplate || !variables.templateChanged || variables.deployer || (request.kind.kind == 'ReplicaSet' && request.userInfo.username in %s)" ($ap.lookalikePods.deploymentControllers | toJson) | quote }}
+      message: only the FastSteer deployers create or change workloads whose pods carry the broker's labels or run as its service account
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $workloads }}
+  labels:
+    {{- include "faststeer.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $workloads }}
+  validationActions:
+    {{- toYaml $ap.validationActions | nindent 4 }}
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace }}
+{{- end }}
 {{- end }}
 {{- if and $ap.secrets (include "faststeer.storeIsKube" .) }}
 ---
@@ -167,5 +219,51 @@ spec:
     namespaceSelector:
       matchLabels:
         kubernetes.io/metadata.name: {{ .Release.Namespace }}
+{{- end }}
+{{- if $ap.sessionAccess.enabled }}
+{{- $access := printf "%s-%s-session-access" $fullname .Release.Namespace -}}
+{{- $bg := $ap.sessionAccess.breakGlass }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $access }}
+  labels:
+    {{- include "faststeer.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CONNECT"]
+        resources: ["pods/exec", "pods/attach", "pods/portforward", "pods/proxy"]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["pods/ephemeralcontainers"]
+  variables:
+    - name: sessionPod
+      expression: {{ "request.name.matches('^fs-([a-z2-7]{26}|warm-.+|egress-probe-.+)$')" | quote }}
+    - name: breakGlass
+      expression: {{ printf "request.userInfo.username in %s || (has(request.userInfo.groups) && request.userInfo.groups.exists(g, g in %s))" (default list $bg.users | toJson) (default list $bg.groups | toJson) | quote }}
+  validations:
+    - expression: {{ "!variables.sessionPod || variables.breakGlass" | quote }}
+      message: exec, attach, port-forward, proxy and ephemeral containers are refused on FastSteer session pods; they would bypass the broker's authentication and audit
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $access }}
+  labels:
+    {{- include "faststeer.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $access }}
+  validationActions:
+    {{- toYaml $ap.validationActions | nindent 4 }}
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $sessionsNs }}
 {{- end }}
 {{- end }}

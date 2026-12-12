@@ -125,7 +125,7 @@ rbac:
   nodeRead: false
 
 security:
-  requireSeparateSessionsNamespace: false
+  requireSeparateSessionsNamespace: true
   requireImageDigests: false
   admissionPolicy:
     enabled: auto
@@ -137,6 +137,16 @@ security:
       enabled: true
       brokerPodCreators:
         - system:serviceaccount:kube-system:replicaset-controller
+      deploymentControllers:
+        - system:serviceaccount:kube-system:deployment-controller
+      brokerDeployers:
+        users: []
+        groups: []
+    sessionAccess:
+      enabled: true
+      breakGlass:
+        users: []
+        groups: []
 
 prepull:
   enabled: true

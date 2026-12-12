@@ -35,21 +35,49 @@ repository.
 
 A session pod runs as a non-root user with the runtime's default seccomp profile, all capabilities dropped, a
 read-only root file system, size-limited temporary volumes, no service account token, no host namespaces and fixed
-requests and limits. Only broker pods can connect to it.
+requests and limits. Its network policy admits connections only from the broker's pods, and the DevTools port
+answers only a broker that proves it holds the installation's signing key.
 
-The chart renders three layers around that shape:
+The chart renders four layers around that shape:
 
 1. **Admission policy.** A `ValidatingAdmissionPolicy` applies to the broker's service account and admits only pods
    that have the session shape. Control it with `security.admissionPolicy.enabled` (`auto` renders it when the API
    serves it) and `security.admissionPolicy.validationActions`. Images outside the configured lists are refused;
    `security.admissionPolicy.extraImages` adds more.
-2. **A separate sessions namespace.** Run sessions in a namespace with Pod Security `restricted`
-   (`sessions.namespace`, `sessions.createNamespace`). `security.requireSeparateSessionsNamespace: true` makes the chart
-   insist on it.
+2. **A separate sessions namespace.** Sessions run in a namespace with Pod Security `restricted`
+   (`sessions.namespace`, `sessions.createNamespace`). The chart refuses the shared layout unless
+   `security.requireSeparateSessionsNamespace` is `false`.
 3. **A session seal.** The broker marks the pods it creates with a signature made under a key only the broker holds,
    and recognises only marked pods as sessions. See [Install](install.md#session-seal-key).
+4. **Guards against look-alikes and side doors.** Further admission policies keep everyone but the broker from
+   creating session-like pods, keep everyone but the configured controllers and deployers from creating pods or
+   workloads that pass for the broker, and refuse `exec`, `attach`, `port-forward`, the pod proxy and ephemeral
+   containers on session pods. See [Install](install.md#who-may-change-the-brokers-namespace).
 
 The broker's Kubernetes permissions are namespaced Roles; see [Egress and CNIs](egress.md#permissions).
+
+### DevTools port
+
+Chrome listens for DevTools on the pod's loopback address only. A forwarder in front of it answers every connection
+with a fresh random challenge and relays to Chrome only after an answer signed for this pod and this challenge with the
+installation's signing key. The broker derives that key from the session seal key, so every replica holds it, and
+session pods carry only the public key and their own UID. A recorded answer is worthless on another connection or for
+another pod. Connections that do not answer within two seconds are closed, and when too many wait at once the oldest
+is closed first, so that idle connections cannot lock the broker out.
+
+The connection between broker and pod is not encrypted. Someone who can read or redirect pod traffic on a node can
+read the browser's traffic, so the node boundary under [Trust boundary](#trust-boundary) applies.
+
+### Trust boundary
+
+Kubernetes rights in the two namespaces count as FastSteer rights:
+
+- **Release namespace.** Creating workloads or reading Secrets there is FastSteer administration: it gives the
+  broker's service account and the seal key. The look-alike guard narrows the first, but only RBAC closes both.
+- **Sessions namespace.** Reading pods there reveals session metadata, but no credential: session pods carry only
+  public values. `exec`, `port-forward` and similar rights are refused by policy except for break-glass identities.
+- **Nodes.** Anyone with root on a node where a session runs can read that browser's memory and traffic. Keep nodes
+  for trusted workloads, or give sessions dedicated nodes (`config.sessions.nodeSelector` and `tolerations`, or per team).
 
 ## Network and egress
 
@@ -71,7 +99,9 @@ Pin images by digest: set `image.digest`, give every browser image an `@sha256:`
 
 ## Operator checklist
 
-1. Use a separate sessions namespace with Pod Security `restricted`, and leave the admission policy on.
+1. Use a separate sessions namespace with Pod Security `restricted`, and leave the admission policies on. List your
+   deployers in `security.admissionPolicy.lookalikePods.brokerDeployers`, and give workload rights in the release
+   namespace only to them.
 2. Use a CNI that enforces NetworkPolicy, keep `egress.verify: required`, and list the cluster, service and node
    ranges.
 3. Restrict `networkPolicy.broker.ingressFrom` to your ingress namespaces and set `config.server.trustedProxies`.

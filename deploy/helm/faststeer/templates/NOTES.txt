@@ -22,6 +22,12 @@ and label it pod-security.kubernetes.io/enforce=restricted.
 WARNING: the session admission policy is not rendered (security.admissionPolicy.enabled is false, or the
 ValidatingAdmissionPolicy API is not served). The broker service account can then create arbitrary pods in the sessions namespace.
 {{- end }}
+{{- if and (include "faststeer.admissionEnabled" .) .Values.security.admissionPolicy.lookalikePods.enabled (not (or .Values.security.admissionPolicy.lookalikePods.brokerDeployers.users .Values.security.admissionPolicy.lookalikePods.brokerDeployers.groups)) }}
+
+WARNING: security.admissionPolicy.lookalikePods.brokerDeployers is empty, so anyone who may create a Deployment or
+ReplicaSet in {{ .Release.Namespace }} can start pods with the broker's labels or service account. Treat workload creation
+in this namespace as FastSteer administration, or list the identities that deploy FastSteer there.
+{{- end }}
 {{- if not .Values.networkPolicy.broker.ingressFrom }}
 
 NOTE: networkPolicy.broker.ingressFrom is empty, so every pod in the cluster can reach the broker API port.

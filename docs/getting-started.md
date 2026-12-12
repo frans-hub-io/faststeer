@@ -86,8 +86,10 @@ Open `http://127.0.0.1:8080/sessions` while it runs to see the session and its [
 A production install differs from the trial in six places.
 
 1. **Sessions namespace.** Run browser pods in a namespace of their own with Pod Security `restricted`:
-   `sessions.namespace` and `sessions.createNamespace: true`. Set `security.requireSeparateSessionsNamespace: true`
-   so that the chart refuses the shared layout.
+   `sessions.namespace` and `sessions.createNamespace: true`. The chart refuses the shared layout unless you set
+   `security.requireSeparateSessionsNamespace: false`.
+   Install the broker in a namespace where only the people and pipelines that deploy FastSteer may create
+   workloads, and list them in `security.admissionPolicy.lookalikePods.brokerDeployers`.
 2. **Sign-in.** Use OIDC for people (`oidc.*`) and team scopes in `access.bindings`; keep `tokens.static` for CI.
    See [Teams and quotas](teams.md).
 3. **Store.** Keep `config.platform.store: kube` (the default), or use PostgreSQL, so that tokens survive restarts and

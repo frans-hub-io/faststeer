@@ -113,7 +113,7 @@ app.kubernetes.io/component: broker
 {{- fail "sessions.createNamespace needs sessions.namespace different from the release namespace" -}}
 {{- end -}}
 {{- if and .Values.security.requireSeparateSessionsNamespace (eq (include "faststeer.sessionsNamespace" .) .Release.Namespace) -}}
-{{- fail "security.requireSeparateSessionsNamespace needs sessions.namespace different from the release namespace" -}}
+{{- fail "session pods run in the release namespace: anyone who can create workloads or read pods there controls every session. Set sessions.namespace to a separate namespace (recommended), or set security.requireSeparateSessionsNamespace=false to accept the shared layout" -}}
 {{- end -}}
 {{- if .Values.security.requireImageDigests -}}
 {{- include "faststeer.requireDigests" . -}}

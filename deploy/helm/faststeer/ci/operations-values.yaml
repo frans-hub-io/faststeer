@@ -39,3 +39,6 @@ metrics:
   dashboard:
     configMap: true
     namespace: monitoring
+
+security:
+  requireSeparateSessionsNamespace: false
