@@ -158,10 +158,12 @@ await step('FS-N20 port-forward to Chrome in a session pod as a namespace operat
   assert(refusedByPolicy(res), `result: ${res.out.trim()}`);
 });
 
-await step('FS-N20 the API server proxy to a session pod is refused', async () => {
-  const res = asIntruder(['get', '--raw', `/api/v1/namespaces/${ns}/pods/${name}:6665/proxy/json/version`], { timeout: 20000 });
-  assert(refusedByPolicy(res), `result: ${res.out.trim()}`);
-});
+for (const target of [`${name}:6665`, `${name}:3000`, `https:${name}:6665`, name]) {
+  await step(`FS-N20 the API server proxy to ${target.replace(name, 'a session pod')} is refused`, async () => {
+    const res = asIntruder(['get', '--raw', `/api/v1/namespaces/${ns}/pods/${target}/proxy/json/version`], { timeout: 20000 });
+    assert(refusedByPolicy(res), `result: ${res.out.trim()}`);
+  });
+}
 
 await step('FS-N20 an ephemeral container in a session pod is refused', async () => {
   const res = asIntruder(

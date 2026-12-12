@@ -244,7 +244,7 @@ spec:
         resources: ["pods/ephemeralcontainers"]
   variables:
     - name: sessionPod
-      expression: {{ "request.name.matches('^fs-([a-z2-7]{26}|warm-.+|egress-probe-.+)$')" | quote }}
+      expression: {{ "request.name.matches('^(https?:)?fs-([a-z2-7]{26}|warm-[^:]+|egress-probe-[^:]+)(:.*)?$')" | quote }}
     - name: breakGlass
       expression: {{ printf "request.userInfo.username in %s || (has(request.userInfo.groups) && request.userInfo.groups.exists(g, g in %s))" (default list $bg.users | toJson) (default list $bg.groups | toJson) | quote }}
   validations:

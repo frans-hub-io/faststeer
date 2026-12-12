@@ -434,7 +434,7 @@ tests:
               resources: [pods/ephemeralcontainers]
       - equal:
           path: spec.variables[0].expression
-          value: request.name.matches('^fs-([a-z2-7]{26}|warm-.+|egress-probe-.+)$')
+          value: request.name.matches('^(https?:)?fs-([a-z2-7]{26}|warm-[^:]+|egress-probe-[^:]+)(:.*)?$')
       - equal:
           path: spec.variables[1].expression
           value: request.userInfo.username in [] || (has(request.userInfo.groups) && request.userInfo.groups.exists(g, g in []))
