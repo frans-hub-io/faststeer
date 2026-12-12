@@ -2,7 +2,7 @@
 set -uo pipefail
 
 here=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-suites=${FASTSTEER_SECURITY_SUITES:-n01 n02 n05 n06 n07 n08 n09 n10 n12 n13 n14 n15 n16 n17 n19}
+suites=${FASTSTEER_SECURITY_SUITES:-n01 n02 n05 n06 n07 n08 n09 n10 n12 n13 n14 n15 n16 n17 n19 n20}
 cooldown=${FASTSTEER_SECURITY_COOLDOWN_SECONDS:-62}
 status=0
 

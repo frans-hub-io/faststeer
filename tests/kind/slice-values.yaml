@@ -51,3 +51,6 @@ tokens:
 
 prepull:
   enabled: false
+
+security:
+  requireSeparateSessionsNamespace: false

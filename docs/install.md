@@ -19,6 +19,9 @@ helm install faststeer oci://registry-1.docker.io/franshub/faststeer \
 A minimal `values.yaml`:
 
 ```yaml
+sessions:
+  namespace: faststeer-sessions
+  createNamespace: true
 config:
   server:
     publicUrl: https://faststeer.example.com
@@ -33,11 +36,47 @@ tokens:
 
 ## Sessions namespace
 
-Session pods run in the release namespace by default, so that `helm install` needs no extra rights. That layout is
-for trials, because browser pods then share a namespace with the broker. Run production with a separate namespace: set `sessions.namespace`, and `sessions.createNamespace` to let the chart create
-it with the Pod Security `restricted` labels (the installing user then needs the right to create namespaces), or create
-and label it yourself. The chart's `ci/separate-namespace-values.yaml` shows the layout, and
-`security.requireSeparateSessionsNamespace: true` refuses the default. See [Security model](security-model.md).
+Session pods run in a namespace of their own. Set `sessions.namespace`, and `sessions.createNamespace` to let the
+chart create it with the Pod Security `restricted` labels (the installing user then needs the right to create
+namespaces), or create and label it yourself. The chart's `ci/separate-namespace-values.yaml` shows the layout.
+
+The chart refuses to render when sessions would run in the release namespace. Anyone who may create workloads or read
+pods there would control every session. For a throwaway trial you can accept that with
+`security.requireSeparateSessionsNamespace: false`. See [Security model](security-model.md).
+
+## Who may change the broker's namespace
+
+Whoever may create workloads in the release namespace can run code as the broker, so treat that right as FastSteer
+administration. Keep the release namespace for FastSteer and give workload rights there only to the people and
+pipelines that deploy it.
+
+The chart renders a guard on top of that. It is part of the admission policies below and is controlled by
+`security.admissionPolicy.lookalikePods`:
+
+- Pods with the broker's labels in the release namespace are admitted only from the identities in `brokerPodCreators`.
+  The default is the ReplicaSet controller's service account,
+  `system:serviceaccount:kube-system:replicaset-controller`. Pods that name the broker's service account must also
+  carry the broker's labels and come from those identities.
+- With `brokerDeployers.users` or `brokerDeployers.groups` set, Deployments and ReplicaSets whose pods carry the
+  broker's labels or run as its service account can be created or changed only by those identities. ReplicaSets are
+  also accepted from the Deployment controller (`deploymentControllers`). Put the user or service account of your
+  Helm or GitOps deployer there. While the lists are empty this guard is not rendered, and the release notes warn
+  about it.
+
+The default identities assume that the controller manager runs with per-controller service accounts
+(`--use-service-account-credentials`), as kubeadm, kind and most managed distributions do. Where it creates pods as
+`system:kube-controller-manager`, the guard refuses the broker's own pods. The broker Deployment then never becomes
+ready, so set `brokerPodCreators` and `deploymentControllers` to that user. To find the identity, look up the `user`
+of a ReplicaSet's pod creation in the API server's audit log, or install with
+`security.admissionPolicy.validationActions: [Warn, Audit]` and read the warnings.
+
+## Access to session pods
+
+`kubectl exec`, `attach`, `port-forward`, the API server's pod proxy and ephemeral containers (`kubectl debug`) would
+reach a browser without the broker's authentication and audit. The chart refuses them on session pods, including warm
+and egress-probe pods (`security.admissionPolicy.sessionAccess`). For incident response, name the people or groups who
+may still use them in `sessionAccess.breakGlass.users` and `.groups`. If such access does happen, the broker treats a
+pod that gained an ephemeral container as tampered with and ends its session.
 
 The chart also renders a `ValidatingAdmissionPolicy` and binding, which are cluster-scoped. The installing user needs
 the right to create them, or set `security.admissionPolicy.enabled: false` and accept that the broker's pod creation is
