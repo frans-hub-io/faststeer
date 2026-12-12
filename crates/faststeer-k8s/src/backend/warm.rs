@@ -88,7 +88,7 @@ impl KubeBackend {
             &self.cfg,
             name,
             &self.replica.pod_name,
-            self.forwarder_image(),
+            self.forwarder_spec(self.forwarder_image()),
         ) {
             Ok(p) => p,
             Err(e) => {
@@ -136,8 +136,8 @@ impl KubeBackend {
             if !c.synced() {
                 return Vec::new();
             }
-            // A warm pod sealed by an earlier release is never claimed here: the plan sees no
-            // shape, so it is deleted as stale unless a live replica of that release made it.
+            // With a key the cache holds only warm pods with a bound seal; one without would get
+            // no shape here, so it would never be claimed and would be deleted as stale.
             let sealed = self.opts.seal_key.is_some();
             let pods: Vec<WarmPod> = c
                 .warm
@@ -331,8 +331,7 @@ impl KubeBackend {
     }
 
     /// Why the cached warm pod `p` cannot serve a request for `key` whose pod would be `want`,
-    /// or `Ok`: [`claim_check`], and with a seal key a seal bound to the pod's UID (a warm pod
-    /// sealed by an earlier release is never claimed).
+    /// or `Ok`: [`claim_check`], and with a seal key a seal bound to the pod's UID.
     fn warm_claim_check(
         &self,
         p: &Pod,
@@ -342,7 +341,7 @@ impl KubeBackend {
         now: DateTime<Utc>,
     ) -> Result<(), String> {
         if self.opts.seal_key.is_some() && !is_bound(p) {
-            return Err("sealed by an earlier release".into());
+            return Err("the seal is not bound to the pod".into());
         }
         claim_check(p, key, shape, want, now)
     }
@@ -464,11 +463,15 @@ impl KubeBackend {
     pub fn warm_candidates(&self, spec: &SessionSpec) -> Vec<(String, Result<(), String>)> {
         let gated = self.gate_image(spec);
         let spec = gated.as_ref().unwrap_or(spec);
-        let mut want =
-            match build_session_pod_with(spec, &self.cfg, Utc::now(), self.forwarder_image()) {
-                Ok(p) => p,
-                Err(e) => return vec![(String::new(), Err(format!("the request's pod: {e}")))],
-            };
+        let mut want = match build_session_pod_with(
+            spec,
+            &self.cfg,
+            Utc::now(),
+            self.forwarder_spec(self.forwarder_image()),
+        ) {
+            Ok(p) => p,
+            Err(e) => return vec![(String::new(), Err(format!("the request's pod: {e}")))],
+        };
         want.metadata.namespace = Some(self.namespace.clone());
         if let Some(hook) = &self.opts.pod_hook {
             hook(&mut want);

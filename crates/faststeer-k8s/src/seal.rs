@@ -11,9 +11,9 @@
 //!   creating replica re-seals the object its own create returned with one UID-conditioned patch
 //!   before anything uses it; no cache ever accepts a pending seal, so a pod that is never
 //!   re-sealed is never a session or a claimable warm pod (the reaper deletes it).
-//! - `v1`: earlier releases, without the UID. Accepted only for pods created before the replica
-//!   started (see `Cache::legacy_before`), so pods of a rolling update keep working and a copy
-//!   made afterwards is refused.
+//!
+//! Any other format, the `v1` seals of pre-release builds (without the UID) included, is
+//! malformed (I-05).
 //!
 //! `issued` is the broker's clock when it sealed; a pod whose `creationTimestamp` is further than
 //! [`MAX_SKEW`] from it is refused.
@@ -43,11 +43,11 @@ pub const MAX_SKEW: chrono::Duration = chrono::Duration::minutes(10);
 const BOUND: &str = "v2";
 /// Format of the seal a pod carries between its create and the re-seal with its UID.
 const PENDING: &str = "p2";
-/// Format of earlier releases (no UID).
-const LEGACY: &str = "v1";
 const BLOCK: usize = 64;
 
-/// The per-installation key of [`SEAL_ANNOTATION`]. Every replica needs the same key.
+/// The per-installation key of [`SEAL_ANNOTATION`]. Every replica needs the same key. It is also
+/// the secret the installation's DevTools signing key is derived from
+/// ([`SealKey::devtools_signer`]).
 #[derive(Clone, PartialEq, Eq)]
 pub struct SealKey(Vec<u8>);
 
@@ -75,9 +75,6 @@ pub enum SealError {
     /// A valid pending seal: the pod was created by a broker and not yet bound to its UID.
     #[error("the seal is not bound to the pod yet")]
     Pending,
-    /// A valid seal of an earlier release, not bound to the pod UID.
-    #[error("the seal is of an earlier release and not bound to the pod")]
-    Legacy,
 }
 
 /// What a seal with a valid MAC and issue time is.
@@ -87,8 +84,6 @@ pub enum SealState {
     Bound,
     /// `p2`: written before the create, not yet bound.
     Pending,
-    /// `v1`: an earlier release's seal.
-    Legacy,
 }
 
 impl SealKey {
@@ -140,6 +135,13 @@ impl SealKey {
         Self::new(&bytes)
     }
 
+    /// The installation's DevTools signing key (S2-11): Ed25519 with a seed derived from this key
+    /// by HKDF-SHA256 ([`faststeer_core::devtools::DevtoolsSigner::from_secret`]), so every
+    /// replica with this key signs with the same key and session pods carry its public half.
+    pub fn devtools_signer(&self) -> faststeer_core::devtools::DevtoolsSigner {
+        faststeer_core::devtools::DevtoolsSigner::from_secret(&self.0)
+    }
+
     fn mac(&self, msg: &[u8]) -> [u8; 32] {
         let mut k = [0u8; BLOCK];
         if self.0.len() > BLOCK {
@@ -168,31 +170,6 @@ fn length_prefixed<'a>(fields: impl Iterator<Item = &'a String>) -> Vec<u8> {
         out.extend_from_slice(f.as_bytes());
     }
     out
-}
-
-/// The `v1` message of earlier releases, unchanged so their seals still verify.
-fn legacy_message(pod: &Pod, issued: i64) -> Vec<u8> {
-    let empty = BTreeMap::new();
-    let l = pod.metadata.labels.as_ref().unwrap_or(&empty);
-    let a = pod.metadata.annotations.as_ref().unwrap_or(&empty);
-    let get = |m: &BTreeMap<String, String>, k: &str| m.get(k).cloned().unwrap_or_default();
-    let fields = [
-        format!("faststeer-session-seal-{LEGACY}"),
-        issued.to_string(),
-        pod.metadata.name.clone().unwrap_or_default(),
-        get(l, label::INSTANCE),
-        get(l, label::SESSION_ID),
-        get(l, label::KIND),
-        get(l, label::TEAM),
-        get(a, annotation::OWNER_KIND),
-        get(a, annotation::OWNER),
-        get(a, annotation::TOKEN_SHA256),
-        get(a, annotation::CREATED_BY),
-    ];
-    let claimed = a
-        .get(crate::warm::CLAIMED_AT_ANNOTATION)
-        .map(|c| format!("claimed-at:{c}"));
-    length_prefixed(fields.iter().chain(claimed.as_ref()))
 }
 
 /// The `v2` and `p2` message: the format, the issue time, the UID (empty for `p2`), the name
@@ -289,7 +266,7 @@ fn parse(pod: &Pod) -> Result<(&'static str, i64, &str), SealError> {
     let (Some(format), Some(issued), Some(mac)) = (it.next(), it.next(), it.next()) else {
         return Err(SealError::Malformed);
     };
-    let format = [BOUND, PENDING, LEGACY]
+    let format = [BOUND, PENDING]
         .into_iter()
         .find(|f| *f == format)
         .ok_or(SealError::Malformed)?;
@@ -321,8 +298,7 @@ pub fn inspect(key: &SealKey, pod: &Pod) -> Result<SealState, SealError> {
             }
             (SealState::Bound, message(BOUND, pod, issued))
         }
-        PENDING => (SealState::Pending, message(PENDING, pod, issued)),
-        _ => (SealState::Legacy, legacy_message(pod, issued)),
+        _ => (SealState::Pending, message(PENDING, pod, issued)),
     };
     if !ct_eq(hex(&key.mac(&msg)).as_bytes(), mac.as_bytes()) {
         return Err(SealError::Mismatch);
@@ -338,25 +314,13 @@ pub fn inspect(key: &SealKey, pod: &Pod) -> Result<SealState, SealError> {
 }
 
 /// Checks the seal of `pod`: a `v2` seal bound to the pod's UID, matching its metadata and
-/// issued within [`MAX_SKEW`] of its `creationTimestamp`. Valid pending and earlier-release
-/// seals are refused as [`SealError::Pending`] and [`SealError::Legacy`].
+/// issued within [`MAX_SKEW`] of its `creationTimestamp`. A valid pending seal is refused as
+/// [`SealError::Pending`].
 pub fn verify_pod(key: &SealKey, pod: &Pod) -> Result<(), SealError> {
     match inspect(key, pod)? {
         SealState::Bound => Ok(()),
         SealState::Pending => Err(SealError::Pending),
-        SealState::Legacy => Err(SealError::Legacy),
     }
-}
-
-/// A `v1` seal as earlier releases wrote it (tests of the rolling update).
-#[cfg(test)]
-pub(crate) fn legacy_seal(key: &SealKey, pod: &mut Pod, issued: DateTime<Utc>) {
-    let i = issued.timestamp();
-    let v = format!("{LEGACY}.{i}.{}", hex(&key.mac(&legacy_message(pod, i))));
-    pod.metadata
-        .annotations
-        .get_or_insert_with(BTreeMap::new)
-        .insert(SEAL_ANNOTATION.into(), v);
 }
 
 #[cfg(test)]
@@ -536,23 +500,39 @@ mod tests {
         assert!(is_bound(&created));
     }
 
-    /// Seals of earlier releases still verify as what they are, so a replica can decide about
-    /// pods of a rolling update; they are never `Ok` for [`verify_pod`].
+    /// I-05: a `v1` seal of a pre-release build (no UID), even with a MAC that matches its old
+    /// message, is malformed: only `v2` (and the pending `p2`) exist.
     #[test]
-    fn legacy_seals_are_recognised_but_not_accepted_by_verify_pod() {
+    fn i_05_v1_seals_are_malformed() {
         let now = Utc::now();
         let built = build_session_pod(&playwright_spec("web"), &config(), now).unwrap();
         let mut pod = stored(built, "uid-1", now);
-        legacy_seal(&key(), &mut pod, now);
-        assert_eq!(inspect(&key(), &pod), Ok(SealState::Legacy));
-        assert_eq!(verify_pod(&key(), &pod), Err(SealError::Legacy));
-        assert!(!is_bound(&pod));
-        let mut p = pod.clone();
-        p.metadata
+        seal_pod(&key(), &mut pod, now);
+        let v2 = pod.metadata.annotations.as_ref().unwrap()[SEAL_ANNOTATION].clone();
+        let v1 = v2.replacen("v2.", "v1.", 1);
+        pod.metadata
             .annotations
             .as_mut()
             .unwrap()
-            .insert(annotation::OWNER.into(), "mallory@example.com".into());
-        assert_eq!(inspect(&key(), &p), Err(SealError::Mismatch));
+            .insert(SEAL_ANNOTATION.into(), v1);
+        assert_eq!(inspect(&key(), &pod), Err(SealError::Malformed));
+        assert_eq!(verify_pod(&key(), &pod), Err(SealError::Malformed));
+        assert!(!is_bound(&pod) && !is_pending(&pod));
+    }
+
+    /// S2-11: the DevTools signer comes from the seal key alone.
+    #[test]
+    fn the_devtools_signer_is_derived_from_the_key() {
+        let a = key().devtools_signer();
+        let b = SealKey::new(b"  0123456789abcdef0123456789abcdef\n")
+            .unwrap()
+            .devtools_signer();
+        assert_eq!(
+            a.public_key(),
+            b.public_key(),
+            "surrounding whitespace is ignored"
+        );
+        let c = SealKey::new(&[b'z'; 40]).unwrap().devtools_signer();
+        assert_ne!(a.public_key(), c.public_key());
     }
 }

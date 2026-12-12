@@ -193,12 +193,12 @@ fn warm_pods_are_session_pods_without_a_session() {
             crate::pod::FORWARDER_INIT_CONTAINER
         ]
     );
-    // Its own DevTools key, not the one of the request's pod; the shape is the same.
-    assert_ne!(
-        crate::pod::devtools_key_of(&w),
-        crate::pod::devtools_key_of(&own)
+    // The same DevTools public key as the request's pod (S2-11: one per installation).
+    assert_eq!(
+        crate::pod::devtools_public_key_of(&w),
+        crate::pod::devtools_public_key_of(&own)
     );
-    assert!(crate::pod::devtools_key_of(&w).is_some());
+    assert!(crate::pod::devtools_public_key_of(&w).is_some());
 
     // A team with its own placement, a Firefox request, another TTL: other shapes or only the
     // deadline.
@@ -614,6 +614,16 @@ fn k8s_env(extra: &[(&str, &str)]) -> Vec<Value> {
         .collect()
 }
 
+/// `env` with the pod UID from the downward API inserted at `at`, as the API server returns it.
+fn with_pod_uid(mut env: Vec<Value>, at: usize) -> Vec<Value> {
+    env.insert(
+        at,
+        json!({"name": "FASTSTEER_POD_UID",
+               "valueFrom": {"fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.uid"}}}),
+    );
+    env
+}
+
 /// A warm pod of `cfg()` as a Kubernetes 1.36 API server returns it on a watch, written out by
 /// hand: the broker's metadata (labels, shape, seal) with the spec and status the cluster
 /// stores, defaults included.
@@ -694,14 +704,16 @@ fn real_1_36_warm_pod(c: &Config, created: DateTime<Utc>) -> Pod {
                     {"name": "playwright", "containerPort": 3000, "protocol": "TCP"},
                     {"name": "cdp", "containerPort": 6665, "protocol": "TCP"}
                 ],
-                "env": k8s_env(&[
+                "env": with_pod_uid(k8s_env(&[
                     ("HOME", "/tmp"),
                     ("PLAYWRIGHT_BROWSERS_PATH", "/faststeer/browsers"),
                     ("FASTSTEER_DEVTOOLS_FORWARD", "1"),
                     ("FASTSTEER_DEVTOOLS_FORWARDER", "/faststeer-forwarder/faststeer"),
-                    // The warm pod's own key: every pod gets another one.
-                    (faststeer_core::model::DEVTOOLS_KEY_ENV, &"5".repeat(64))
-                ]),
+                    (
+                        faststeer_core::model::DEVTOOLS_PUBKEY_ENV,
+                        &crate::process_devtools_signer().public_key().to_hex()
+                    )
+                ]), 5),
                 "resources": {"requests": {"cpu": "250m", "memory": "384Mi"},
                               "limits": {"cpu": "2", "memory": "1Gi", "ephemeral-storage": "1Gi"}},
                 "volumeMounts": [
@@ -1165,62 +1177,90 @@ fn merge_init(p: &Pod, i: usize, extra: Value) -> Value {
     c
 }
 
-/// The per-pod DevTools key differs between every two pods by design: it is masked in the shape
-/// and the comparison when it is a well-formed key, and any other form still differs.
+/// S2-11: the DevTools wiring is the same for every pod of an installation (the public key and
+/// the pod UID from the downward API), so nothing about it may differ: the shape of two builds is
+/// the same, the API server's form of the stored pod matches, and any other key, a literal or
+/// secret UID, another field or a missing or doubled variable is a difference.
 #[test]
-fn the_devtools_key_is_the_one_value_that_may_differ() {
+fn the_devtools_wiring_must_match_exactly() {
     let c = cfg();
     let now = Utc::now();
-    fn key_env(p: &mut Pod) -> &mut k8s_openapi::api::core::v1::EnvVar {
-        p.spec.as_mut().unwrap().containers[0]
-            .env
-            .as_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|e| e.name == faststeer_core::model::DEVTOOLS_KEY_ENV)
-            .expect("the browser container has a DevTools key")
+    fn env(p: &mut Pod) -> &mut Vec<k8s_openapi::api::core::v1::EnvVar> {
+        p.spec.as_mut().unwrap().containers[0].env.as_mut().unwrap()
     }
-    // Every build has its own key; the shape and the comparison do not see it.
+    fn var<'a>(p: &'a mut Pod, name: &str) -> &'a mut k8s_openapi::api::core::v1::EnvVar {
+        env(p).iter_mut().find(|e| e.name == name).unwrap()
+    }
+    use faststeer_core::model::{DEVTOOLS_POD_UID_ENV, DEVTOOLS_PUBKEY_ENV};
     let want = build_session_pod(&request(&c), &c, now).unwrap();
     let other = build_session_pod(&request(&c), &c, now).unwrap();
-    assert_ne!(
-        crate::pod::devtools_key_of(&want),
-        crate::pod::devtools_key_of(&other)
+    assert_eq!(
+        crate::pod::devtools_public_key_of(&want),
+        crate::pod::devtools_public_key_of(&other)
     );
     assert_eq!(shape_digest(&want), shape_digest(&other));
     let live = real_1_36_warm_pod(&c, now - chrono::Duration::seconds(40));
-    assert_ne!(
-        crate::pod::devtools_key_of(&live),
-        crate::pod::devtools_key_of(&want)
-    );
     assert_eq!(runs_as_built(&live, &want), Ok(()));
-    // Any other form of it is a difference.
-    for bad in ["short", &"B".repeat(64), &"g".repeat(64), ""] {
+    // The API server may leave out the field selector's default API version.
+    let mut no_version = live.clone();
+    var(&mut no_version, DEVTOOLS_POD_UID_ENV)
+        .value_from
+        .as_mut()
+        .unwrap()
+        .field_ref
+        .as_mut()
+        .unwrap()
+        .api_version = None;
+    assert_eq!(runs_as_built(&no_version, &want), Ok(()));
+    // Any other public key, in any form.
+    let foreign = faststeer_core::devtools::DevtoolsSigner::from_seed(&[1u8; 32])
+        .public_key()
+        .to_hex();
+    for bad in [foreign.as_str(), "short", &"B".repeat(64), ""] {
         let mut l = live.clone();
-        key_env(&mut l).value = Some(bad.to_string());
+        var(&mut l, DEVTOOLS_PUBKEY_ENV).value = Some(bad.to_string());
         assert!(runs_as_built(&l, &want).is_err(), "{bad}");
     }
-    let mut from_secret = live.clone();
-    let e = key_env(&mut from_secret);
-    e.value = None;
-    e.value_from =
-        Some(serde_json::from_value(json!({"secretKeyRef": {"name": "x", "key": "k"}})).unwrap());
-    assert!(runs_as_built(&from_secret, &want).is_err());
-    let mut missing = live.clone();
-    missing.spec.as_mut().unwrap().containers[0]
-        .env
+    // The UID only from `metadata.uid`, never a literal or a Secret.
+    let mut literal = live.clone();
+    let e = var(&mut literal, DEVTOOLS_POD_UID_ENV);
+    e.value_from = None;
+    e.value = Some("0b7f3c2e-1d4a-4e5b-9c6d-7e8f9a0b1c2d".into());
+    assert!(runs_as_built(&literal, &want).is_err());
+    let mut field = live.clone();
+    var(&mut field, DEVTOOLS_POD_UID_ENV)
+        .value_from
         .as_mut()
         .unwrap()
-        .retain(|e| e.name != faststeer_core::model::DEVTOOLS_KEY_ENV);
-    assert!(runs_as_built(&missing, &want).is_err());
-    let mut twice = live.clone();
-    let k = key_env(&mut twice).clone();
-    twice.spec.as_mut().unwrap().containers[0]
-        .env
+        .field_ref
         .as_mut()
         .unwrap()
-        .push(k);
-    assert!(runs_as_built(&twice, &want).is_err());
+        .field_path = "metadata.name".into();
+    assert!(runs_as_built(&field, &want).is_err());
+    for name in [DEVTOOLS_PUBKEY_ENV, DEVTOOLS_POD_UID_ENV] {
+        let mut from_secret = live.clone();
+        let e = var(&mut from_secret, name);
+        e.value = None;
+        e.value_from = Some(
+            serde_json::from_value(json!({"secretKeyRef": {"name": "x", "key": "k"}})).unwrap(),
+        );
+        assert!(runs_as_built(&from_secret, &want).is_err(), "{name}");
+        let mut missing = live.clone();
+        env(&mut missing).retain(|e| e.name != name);
+        assert!(runs_as_built(&missing, &want).is_err(), "{name}");
+        let mut twice = live.clone();
+        let k = var(&mut twice, name).clone();
+        env(&mut twice).push(k);
+        assert!(runs_as_built(&twice, &want).is_err(), "{name}");
+    }
+    // The old per-pod key variable is not something a pod may carry.
+    let mut old = live.clone();
+    env(&mut old).push(k8s_openapi::api::core::v1::EnvVar {
+        name: "FASTSTEER_DEVTOOLS_KEY".into(),
+        value: Some("5".repeat(64)),
+        value_from: None,
+    });
+    assert!(runs_as_built(&old, &want).is_err());
     // The forwarder must be the one that was built.
     let mut swapped = live.clone();
     swapped
@@ -1519,21 +1559,13 @@ fn a_warm_pod_without_init_containers_as_a_real_1_36_api_server_stores_it() {
     assert!(runs_as_created(&extra, &sent).is_err());
 }
 
-/// Diagnostics never carry a DevTools key, whatever its form.
+/// Diagnostics show the spec as it is: it holds no secret, only the public DevTools wiring.
 #[test]
-fn spec_for_log_masks_every_devtools_key() {
+fn spec_for_log_is_the_spec() {
     let c = cfg();
-    let mut p = build_session_pod(&request(&c), &c, Utc::now()).unwrap();
-    let key = crate::pod::devtools_key_of(&p).unwrap().to_string();
+    let p = build_session_pod(&request(&c), &c, Utc::now()).unwrap();
     let log = spec_for_log(&p);
-    assert!(!log.contains(&key) && log.contains(DEVTOOLS_KEY_MASK));
-    let e = p.spec.as_mut().unwrap().containers[0]
-        .env
-        .as_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|e| e.name == faststeer_core::model::DEVTOOLS_KEY_ENV)
-        .unwrap();
-    e.value = Some("NOT-A-KEY-BUT-SECRET".into());
-    assert!(!spec_for_log(&p).contains("NOT-A-KEY-BUT-SECRET"));
+    assert_eq!(log, serde_json::to_value(&p.spec).unwrap().to_string());
+    assert!(log.contains(&crate::process_devtools_signer().public_key().to_hex()));
+    assert!(!log.contains("FASTSTEER_DEVTOOLS_KEY"));
 }

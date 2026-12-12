@@ -525,7 +525,7 @@ async fn attach_idle_and_cdp(client: Client, ns: String, instance: String) {
     assert_eq!(ready.spec.image.port, faststeer_k8s::DEVTOOLS_PORT);
     let live = pods.get(&c.id.pod_name()).await.expect("cdp pod");
     let browser = &live.spec.as_ref().expect("spec").containers[0];
-    // S2-02: the kubelet probes the forwarder's port over TCP only; the broker's keyed
+    // S2-02: the kubelet probes the forwarder's port over TCP only; the broker's authenticated
     // `/json/version` check is the readiness of CDP sessions.
     let probe = browser.readiness_probe.as_ref().expect("readiness probe");
     assert!(probe.http_get.is_none());
@@ -537,7 +537,42 @@ async fn attach_idle_and_cdp(client: Client, ns: String, instance: String) {
             ))
         )
     );
-    let key = faststeer_k8s::devtools_key_of(&live).expect("the pod's DevTools key");
+    // S2-11: the pod carries only public data: the installation's public key and its own UID
+    // through the downward API; no DevTools secret, and nothing in the stored pod (as anyone who
+    // may read pods sees it) looks like the old per-pod key.
+    let signer = b.devtools_signer();
+    assert_eq!(
+        faststeer_k8s::devtools_public_key_of(&live).as_ref(),
+        Some(signer.public_key())
+    );
+    let env = live.spec.as_ref().unwrap().containers[0]
+        .env
+        .clone()
+        .unwrap_or_default();
+    let uid_env = env
+        .iter()
+        .find(|e| e.name == faststeer_k8s::DEVTOOLS_POD_UID_ENV)
+        .expect("the pod UID variable");
+    assert_eq!(uid_env.value, None);
+    assert_eq!(
+        uid_env
+            .value_from
+            .as_ref()
+            .and_then(|v| v.field_ref.as_ref())
+            .map(|f| f.field_path.as_str()),
+        Some("metadata.uid")
+    );
+    let live_json = serde_json::to_string(&live).expect("pod json");
+    assert!(!live_json.contains("FASTSTEER_DEVTOOLS_KEY"), "{live_json}");
+    assert!(!live_json.contains("secretKeyRef"), "{live_json}");
+    for e in &env {
+        assert!(
+            e.value_from.is_none() || e.name == faststeer_k8s::DEVTOOLS_POD_UID_ENV,
+            "{}",
+            e.name
+        );
+    }
+    let pod_uid = live.metadata.uid.clone().expect("the pod's UID");
     let inits = live
         .spec
         .as_ref()
@@ -555,26 +590,31 @@ async fn attach_idle_and_cdp(client: Client, ns: String, instance: String) {
             broker_image.as_deref()
         )]
     );
-    // With the key the forwarder relays to Chrome, with another key nothing answers. Checked
-    // first, while the session is surely alive: an explicit session nobody attaches to is
-    // ended as idle after 300 s, and slow steps before this check once let that happen.
+    // With the installation's signature for the pod's UID the forwarder relays to Chrome; with
+    // another key or for another UID nothing answers. Checked first, while the session is surely
+    // alive: an explicit session nobody attaches to is ended as idle after 300 s, and slow steps
+    // before this check once let that happen.
     if let Some(ip) = ready.pod_ip
         && std::env::var("FASTSTEER_TEST_POD_NETWORK").is_ok_and(|v| v == "1")
     {
         let addr = std::net::SocketAddr::new(ip, faststeer_k8s::DEVTOOLS_PORT);
         let t = Duration::from_secs(5);
-        if !faststeer_k8s::json_version_answers(addr, Some(key), t).await {
+        if !faststeer_k8s::json_version_answers(addr, Some((&*signer, pod_uid.as_str())), t).await {
             panic!(
-                "the forwarder did not relay a keyed /json/version {:?} after the create\n{}",
+                "the forwarder did not relay an authenticated /json/version {:?} after the create\n{}",
                 cdp_started.elapsed(),
-                cdp_diagnostics(&b, &pods, &c.id, addr, key).await
+                cdp_diagnostics(&b, &pods, &c.id, addr, &pod_uid).await
             );
         }
-        let wrong = "0".repeat(64);
-        assert!(!faststeer_k8s::json_version_answers(addr, Some(&wrong), t).await);
-        assert_eq!(b.devtools_key(addr).as_deref(), Some(key));
+        let wrong = faststeer_core::devtools::DevtoolsSigner::from_seed(&[0u8; 32]);
+        assert!(
+            !faststeer_k8s::json_version_answers(addr, Some((&wrong, pod_uid.as_str())), t).await
+        );
+        let other_uid = "00000000-0000-4000-8000-000000000000";
+        assert!(!faststeer_k8s::json_version_answers(addr, Some((&*signer, other_uid)), t).await);
+        assert_eq!(b.devtools_pod_uid(addr).as_deref(), Some(pod_uid.as_str()));
     }
-    // Without the key nothing answers, not even through the API server's pod proxy. The
+    // Unauthenticated nothing answers, not even through the API server's pod proxy. The
     // request is bounded: no answer at all is as good as a refusal.
     let path = format!(
         "/api/v1/namespaces/{ns}/pods/{}:{}/proxy/json/version",
@@ -582,17 +622,19 @@ async fn attach_idle_and_cdp(client: Client, ns: String, instance: String) {
         faststeer_k8s::DEVTOOLS_PORT
     );
     let proxy_started = std::time::Instant::now();
-    let unkeyed = tokio::time::timeout(
+    let unauthenticated = tokio::time::timeout(
         Duration::from_secs(20),
         client.request_text(http::Request::get(path).body(Vec::new()).expect("request")),
     )
     .await;
     eprintln!(
-        "unkeyed /json/version through the API server proxy: {:?} after {:?}",
-        unkeyed.as_ref().map(|r| r.as_ref().map(|b| b.len())),
+        "unauthenticated /json/version through the API server proxy: {:?} after {:?}",
+        unauthenticated
+            .as_ref()
+            .map(|r| r.as_ref().map(|b| b.len())),
         proxy_started.elapsed()
     );
-    if let Ok(Ok(body)) = &unkeyed {
+    if let Ok(Ok(body)) = &unauthenticated {
         assert!(!body.contains("webSocketDebuggerUrl"), "{body}");
     }
     b.attach(&c.id).await.expect("attach cdp");
@@ -691,7 +733,7 @@ async fn warm_ready(b: &KubeBackend, pods: &Api<Pod>, want: u32, what: &str) {
     .await;
     if ok.is_err() {
         // The broker's own lines above say why it skipped or deleted warm pods; these are the
-        // warm pods as the API server has them now (DevTools keys masked).
+        // warm pods as the API server has them now (DevTools wiring included).
         let selector = "faststeer.franshub.io/warm=true";
         let dump: Vec<String> = pods
             .list(&ListParams::default().labels(selector))
@@ -981,13 +1023,14 @@ async fn warm_pool(client: Client, ns: String, instance: String) {
     shutdown.cancel();
 }
 
-/// What the broker and the cluster say about a CDP session whose keyed check failed.
+/// What the broker and the cluster say about a CDP session whose authenticated check failed.
+/// Only public data: UIDs and public keys.
 async fn cdp_diagnostics(
     b: &KubeBackend,
     pods: &Api<Pod>,
     id: &SessionId,
     addr: std::net::SocketAddr,
-    key: &str,
+    pod_uid: &str,
 ) -> String {
     let mut out = String::new();
     let rec = b.get(id);
@@ -998,10 +1041,10 @@ async fn cdp_diagnostics(
         rec.as_ref().and_then(|r| r.end_reason)
     ));
     out.push_str(&format!(
-        "broker key for {addr}: {}\n",
-        match b.devtools_key(addr) {
-            Some(k) if k == key => "the pod's key",
-            Some(_) => "ANOTHER key",
+        "broker UID for {addr}: {}\n",
+        match b.devtools_pod_uid(addr) {
+            Some(u) if u == pod_uid => "the pod's UID",
+            Some(_) => "ANOTHER UID",
             None => "none",
         }
     ));
@@ -1020,9 +1063,11 @@ async fn cdp_diagnostics(
                     .collect::<Vec<_>>()
             ));
             out.push_str(&format!(
-                "key in the pod now: {}\n",
-                if faststeer_k8s::devtools_key_of(&p) == Some(key) {
-                    "the same"
+                "public key in the pod: {}\n",
+                if faststeer_k8s::devtools_public_key_of(&p).as_ref()
+                    == Some(b.devtools_signer().public_key())
+                {
+                    "the broker's"
                 } else {
                     "DIFFERENT"
                 }

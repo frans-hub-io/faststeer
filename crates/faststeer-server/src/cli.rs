@@ -50,8 +50,9 @@ pub enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
-    /// Run the DevTools forwarder of a session pod: relays connections that start with the
-    /// pod's key (FASTSTEER_DEVTOOLS_KEY) to Chrome's loopback DevTools port.
+    /// Run the DevTools forwarder of a session pod: relays connections that answer its
+    /// challenge with the broker's signature (verified with FASTSTEER_DEVTOOLS_PUBKEY for the
+    /// pod's FASTSTEER_POD_UID) to Chrome's loopback DevTools port.
     DevtoolsForward {
         /// Address to listen on.
         #[arg(long)]
@@ -370,7 +371,7 @@ async fn run(loaded: setup::Loaded, replica: ReplicaEnv) -> anyhow::Result<()> {
         },
     )
     .await?;
-    crate::forward::register_kube_keys(&backend);
+    crate::forward::register_kube_devtools(&backend);
     if !backend.wait_synced(CACHE_SYNC_TIMEOUT).await {
         stop.cancel();
         anyhow::bail!(

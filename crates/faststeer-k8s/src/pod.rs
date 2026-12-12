@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use faststeer_core::config::Toleration as CfgToleration;
+use faststeer_core::devtools::{DevtoolsPublicKey, DevtoolsSigner};
 use faststeer_core::labels::{self, MetadataError, annotation};
 use faststeer_core::playwright::{CDP_IMAGE_KEY, UaVersion, playwright_image_key};
 use faststeer_core::{
@@ -11,9 +12,9 @@ use faststeer_core::{
     TeamPolicy, Ttl,
 };
 use k8s_openapi::api::core::v1::{
-    Capabilities, Container, ContainerPort, EmptyDirVolumeSource, EnvVar, Pod, PodSecurityContext,
-    PodSpec, Probe, ResourceRequirements, SeccompProfile, SecurityContext, TCPSocketAction,
-    Toleration, Volume, VolumeMount,
+    Capabilities, Container, ContainerPort, EmptyDirVolumeSource, EnvVar, EnvVarSource,
+    ObjectFieldSelector, Pod, PodSecurityContext, PodSpec, Probe, ResourceRequirements,
+    SeccompProfile, SecurityContext, TCPSocketAction, Toleration, Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -39,7 +40,7 @@ pub const LIVE_VIEW_BROWSERS_PATH: &str = "/faststeer/browsers";
 pub const DEVTOOLS_FORWARD_ENV: &str = "FASTSTEER_DEVTOOLS_FORWARD";
 /// Path of the forwarder binary for the Playwright server launcher ([`FORWARDER_BINARY`]).
 pub const DEVTOOLS_FORWARDER_ENV: &str = "FASTSTEER_DEVTOOLS_FORWARDER";
-pub use faststeer_core::model::DEVTOOLS_KEY_ENV;
+pub use faststeer_core::model::{DEVTOOLS_POD_UID_ENV, DEVTOOLS_PUBKEY_ENV};
 /// Name of the init container that copies the broker's own binary (the DevTools forwarder) into
 /// [`FORWARDER_DIR`]. It runs the broker image, which has no shell: its entrypoint is the
 /// `faststeer` binary and `install-forwarder` copies the running executable.
@@ -94,6 +95,39 @@ fn session_env(vars: &[(&str, &str)]) -> Vec<EnvVar> {
             ..Default::default()
         })
         .collect()
+}
+
+/// `env` of a browser container with a DevTools forwarder (S2-11): `vars`, then
+/// [`DEVTOOLS_POD_UID_ENV`] from the downward API (`metadata.uid`), then
+/// [`KUBERNETES_SERVICE_ENV`] with empty values. Nothing in it is secret.
+fn devtools_env(vars: &[(&str, &str)]) -> Vec<EnvVar> {
+    let mut env = session_env(vars);
+    env.insert(
+        vars.len(),
+        EnvVar {
+            name: DEVTOOLS_POD_UID_ENV.into(),
+            value: None,
+            value_from: Some(EnvVarSource {
+                field_ref: Some(ObjectFieldSelector {
+                    api_version: Some("v1".into()),
+                    field_path: "metadata.uid".into(),
+                }),
+                ..Default::default()
+            }),
+        },
+    );
+    env
+}
+
+/// What a pod with a DevTools port needs from the broker: the image that brings the forwarder
+/// (the broker image) and the installation's DevTools public key, which the forwarder verifies
+/// the broker's answers with (S2-11). Both are public.
+#[derive(Clone, Copy, Debug)]
+pub struct ForwarderSpec<'a> {
+    /// The broker image.
+    pub image: &'a str,
+    /// The public key of the broker's [`DevtoolsSigner`].
+    pub public_key: &'a DevtoolsPublicKey,
 }
 
 /// DevTools HTTP endpoint that answers once the browser accepts connections.
@@ -153,15 +187,16 @@ pub fn live_view_enabled(spec: &SessionSpec, cfg: &Config) -> bool {
 /// placement (runtime class, priority class, node selector, tolerations) comes from the team
 /// policy, or from `defaults` when the team is not configured.
 ///
-/// Without `forwarder_image` (the broker image, which brings the DevTools forwarder) CDP pods
-/// cannot be built and Playwright pods get no live view: the DevTools port is never opened
-/// without the forwarder that authenticates it (S2-02). Every pod with a DevTools port gets a
-/// fresh random key in [`DEVTOOLS_KEY_ENV`] of its browser container.
+/// Without `forwarder` (the broker image, which brings the DevTools forwarder, and the DevTools
+/// public key) CDP pods cannot be built and Playwright pods get no live view: the DevTools port
+/// is never opened without the forwarder that authenticates it (S2-02). Every pod with a
+/// DevTools port gets the public key in [`DEVTOOLS_PUBKEY_ENV`] and its own UID through the
+/// downward API in [`DEVTOOLS_POD_UID_ENV`] of its browser container; no secret (S2-11).
 pub fn build_session_pod_with(
     spec: &SessionSpec,
     cfg: &Config,
     now: DateTime<Utc>,
-    forwarder_image: Option<&str>,
+    forwarder: Option<ForwarderSpec<'_>>,
 ) -> Result<Pod, PodBuildError> {
     let meta = labels::encode_session(spec, &cfg.sessions.instance, &spec.holder.pod_name, now)?;
     let policy = cfg
@@ -172,7 +207,7 @@ pub fn build_session_pod_with(
         .max
         .as_secs()
         .saturating_add(ACTIVE_DEADLINE_SLACK_SECONDS);
-    let mut pod = pod_shape(spec, cfg, &policy, deadline, forwarder_image)?;
+    let mut pod = pod_shape(spec, cfg, &policy, deadline, forwarder)?;
     pod.metadata.name = Some(spec.id.pod_name());
     pod.metadata.labels = Some(meta.labels);
     pod.metadata.annotations = Some(meta.annotations);
@@ -185,13 +220,36 @@ pub fn build_session_pod_with(
 pub const DEFAULT_BROKER_IMAGE: &str =
     concat!("docker.io/franshub/faststeer:", env!("CARGO_PKG_VERSION"));
 
-/// [`build_session_pod_with`] with [`DEFAULT_BROKER_IMAGE`].
+/// This process's own random DevTools signer: the key of the pod builders without a `_with`
+/// suffix, and of a backend without a session seal key. Its private half never leaves the
+/// process, so pods built with it are reachable only from this process.
+pub fn process_devtools_signer() -> std::sync::Arc<DevtoolsSigner> {
+    static SIGNER: std::sync::OnceLock<std::sync::Arc<DevtoolsSigner>> = std::sync::OnceLock::new();
+    SIGNER
+        .get_or_init(|| {
+            std::sync::Arc::new(
+                DevtoolsSigner::generate().expect("the system random number generator works"),
+            )
+        })
+        .clone()
+}
+
+fn default_forwarder<R>(f: impl FnOnce(Option<ForwarderSpec<'_>>) -> R) -> R {
+    let signer = process_devtools_signer();
+    f(Some(ForwarderSpec {
+        image: DEFAULT_BROKER_IMAGE,
+        public_key: signer.public_key(),
+    }))
+}
+
+/// [`build_session_pod_with`] with [`DEFAULT_BROKER_IMAGE`] and the key of
+/// [`process_devtools_signer`].
 pub fn build_session_pod(
     spec: &SessionSpec,
     cfg: &Config,
     now: DateTime<Utc>,
 ) -> Result<Pod, PodBuildError> {
-    build_session_pod_with(spec, cfg, now, Some(DEFAULT_BROKER_IMAGE))
+    default_forwarder(|f| build_session_pod_with(spec, cfg, now, f))
 }
 
 /// The spec of the session a warm pod of `key` serves: the image as a request would resolve
@@ -268,14 +326,14 @@ pub const WARM_MAX_AGE_SECONDS: u64 = 3600;
 /// An unclaimed warm pod (FS-R11) of `template` (see [`warm_template`]): the pod spec a session
 /// of that image gets under `defaults` placement, the warm labels (no session id, no team) and
 /// only the `image-key` and `created-by` annotations, so nothing in it can be attached to or
-/// authenticated against before a claim. Each warm pod gets its own DevTools key, like a session
-/// pod ([`build_session_pod_with`]).
+/// authenticated against before a claim. Its DevTools wiring is a session pod's
+/// ([`build_session_pod_with`]): the installation's public key and the pod's own UID.
 pub fn build_warm_pod_from_with(
     template: &SessionSpec,
     cfg: &Config,
     name: &str,
     created_by: &str,
-    forwarder_image: Option<&str>,
+    forwarder: Option<ForwarderSpec<'_>>,
 ) -> Result<Pod, PodBuildError> {
     let policy = cfg.defaults_policy();
     let mut pod = pod_shape(
@@ -283,7 +341,7 @@ pub fn build_warm_pod_from_with(
         cfg,
         &policy,
         warm_deadline_seconds(cfg),
-        forwarder_image,
+        forwarder,
     )?;
     pod.metadata.name = Some(name.to_string());
     pod.metadata.labels = Some(labels::warm_pod_labels(
@@ -304,14 +362,15 @@ pub fn build_warm_pod_from_with(
     Ok(pod)
 }
 
-/// [`build_warm_pod_from_with`] with [`DEFAULT_BROKER_IMAGE`].
+/// [`build_warm_pod_from_with`] with [`DEFAULT_BROKER_IMAGE`] and the key of
+/// [`process_devtools_signer`].
 pub fn build_warm_pod_from(
     template: &SessionSpec,
     cfg: &Config,
     name: &str,
     created_by: &str,
 ) -> Result<Pod, PodBuildError> {
-    build_warm_pod_from_with(template, cfg, name, created_by, Some(DEFAULT_BROKER_IMAGE))
+    default_forwarder(|f| build_warm_pod_from_with(template, cfg, name, created_by, f))
 }
 
 /// [`build_warm_pod_from_with`] for the image `key`.
@@ -320,47 +379,48 @@ pub fn build_warm_pod_with(
     cfg: &Config,
     name: &str,
     created_by: &str,
-    forwarder_image: Option<&str>,
+    forwarder: Option<ForwarderSpec<'_>>,
 ) -> Result<Pod, PodBuildError> {
     let t = warm_template(cfg, key).ok_or_else(|| PodBuildError::UnknownImageKey(key.into()))?;
-    build_warm_pod_from_with(&t, cfg, name, created_by, forwarder_image)
+    build_warm_pod_from_with(&t, cfg, name, created_by, forwarder)
 }
 
-/// [`build_warm_pod_with`] with [`DEFAULT_BROKER_IMAGE`].
+/// [`build_warm_pod_with`] with [`DEFAULT_BROKER_IMAGE`] and the key of
+/// [`process_devtools_signer`].
 pub fn build_warm_pod(
     key: &str,
     cfg: &Config,
     name: &str,
     created_by: &str,
 ) -> Result<Pod, PodBuildError> {
-    build_warm_pod_with(key, cfg, name, created_by, Some(DEFAULT_BROKER_IMAGE))
+    default_forwarder(|f| build_warm_pod_with(key, cfg, name, created_by, f))
 }
 
-/// A fresh DevTools key: 32 random bytes from the thread's CSPRNG, as lowercase hex.
-pub fn new_devtools_key() -> String {
-    let bytes: [u8; 32] = rand::random();
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// The DevTools key of a pod built by [`build_session_pod_with`] or [`build_warm_pod_from_with`]:
-/// the value of [`DEVTOOLS_KEY_ENV`] in its browser container, if it is a well-formed key.
-pub fn devtools_key_of(pod: &Pod) -> Option<&str> {
+/// The DevTools public key of a pod built by [`build_session_pod_with`] or
+/// [`build_warm_pod_from_with`]: the literal value of [`DEVTOOLS_PUBKEY_ENV`] in its browser
+/// container, if it is a well-formed key.
+pub fn devtools_public_key_of(pod: &Pod) -> Option<DevtoolsPublicKey> {
     let c = pod
         .spec
         .as_ref()?
         .containers
         .iter()
         .find(|c| c.name == BROWSER_CONTAINER)?;
-    let v = c
+    let e = c
         .env
         .iter()
         .flatten()
-        .find(|e| e.name == DEVTOOLS_KEY_ENV)?
-        .value
-        .as_deref()?;
-    (v.len() == faststeer_core::model::DEVTOOLS_KEY_HEX_LEN
-        && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-    .then_some(v)
+        .find(|e| e.name == DEVTOOLS_PUBKEY_ENV)?;
+    DevtoolsPublicKey::parse_hex(e.value.as_deref()?)
+}
+
+/// Whether the pod has ephemeral containers. Session pods are built without them, so a session
+/// pod with any was changed after its start (`kubectl debug`) and is not trusted (S2-12).
+pub fn has_ephemeral_containers(pod: &Pod) -> bool {
+    pod.spec
+        .as_ref()
+        .and_then(|s| s.ephemeral_containers.as_ref())
+        .is_some_and(|e| !e.is_empty())
 }
 
 /// The init container that puts the forwarder binary into [`FORWARDER_DIR`].
@@ -388,11 +448,11 @@ fn pod_shape(
     cfg: &Config,
     policy: &TeamPolicy,
     deadline: u64,
-    forwarder_image: Option<&str>,
+    forwarder: Option<ForwarderSpec<'_>>,
 ) -> Result<Pod, PodBuildError> {
     let img = &spec.image;
     let uid = img.run_as_user;
-    let live = live_view_enabled(spec, cfg) && forwarder_image.is_some();
+    let live = live_view_enabled(spec, cfg) && forwarder.is_some();
     let mut init_containers = Vec::new();
     let mut volume_mounts = vec![mount("tmp", "/tmp", false), mount("shm", "/dev/shm", false)];
     let mut volumes = vec![
@@ -487,7 +547,7 @@ fn pod_shape(
             if let Some(f) = cfg.cdp.args.iter().find_map(|a| forbidden_cdp_switch(a)) {
                 return Err(PodBuildError::ForbiddenSwitch(f));
             }
-            if forwarder_image.is_none() {
+            if forwarder.is_none() {
                 return Err(PodBuildError::NoForwarderImage);
             }
             let mut args = vec!["--user-data-dir=/tmp/profile".to_string()];
@@ -530,9 +590,11 @@ fn pod_shape(
     };
     let readiness = tcp_probe(probe_port, 1, 60);
     let devtools = live || spec.kind == SessionKind::Cdp;
-    let key = devtools.then(new_devtools_key);
-    if let (true, Some(image)) = (devtools, forwarder_image) {
-        init_containers.push(forwarder_init(image));
+    let public_key = forwarder
+        .filter(|_| devtools)
+        .map(|f| f.public_key.to_hex());
+    if let (true, Some(f)) = (devtools, forwarder) {
+        init_containers.push(forwarder_init(f.image));
         volume_mounts.push(mount(FORWARDER_VOLUME, FORWARDER_DIR, true));
         volumes.push(empty_dir(FORWARDER_VOLUME, None, FORWARDER_VOLUME_SIZE));
     }
@@ -541,15 +603,15 @@ fn pod_shape(
     startup.failure_threshold =
         Some(i32::try_from(cfg.sessions.startup_timeout_seconds.max(1)).unwrap_or(i32::MAX));
     let browser = Container {
-        env: Some(match (&key, live) {
-            (Some(key), true) => session_env(&[
+        env: Some(match (&public_key, live) {
+            (Some(key), true) => devtools_env(&[
                 ("HOME", "/tmp"),
                 ("PLAYWRIGHT_BROWSERS_PATH", LIVE_VIEW_BROWSERS_PATH),
                 (DEVTOOLS_FORWARD_ENV, "1"),
                 (DEVTOOLS_FORWARDER_ENV, FORWARDER_BINARY),
-                (DEVTOOLS_KEY_ENV, key),
+                (DEVTOOLS_PUBKEY_ENV, key),
             ]),
-            (Some(key), false) => session_env(&[("HOME", "/tmp"), (DEVTOOLS_KEY_ENV, key)]),
+            (Some(key), false) => devtools_env(&[("HOME", "/tmp"), (DEVTOOLS_PUBKEY_ENV, key)]),
             (None, _) => session_env(&[("HOME", "/tmp")]),
         }),
         startup_probe: Some(startup),
@@ -711,6 +773,23 @@ mod tests {
 
     const BROKER: &str = "docker.io/franshub/faststeer:0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
+    /// The DevTools public key of these tests' pods.
+    static PUBLIC_KEY: std::sync::LazyLock<DevtoolsPublicKey> =
+        std::sync::LazyLock::new(|| DevtoolsSigner::from_seed(&[9u8; 32]).public_key().clone());
+
+    /// The broker image and [`PUBLIC_KEY`].
+    fn fwd() -> Option<ForwarderSpec<'static>> {
+        Some(ForwarderSpec {
+            image: BROKER,
+            public_key: &PUBLIC_KEY,
+        })
+    }
+
+    /// The downward-API env var of the pod UID, as the browser container carries it.
+    fn pod_uid_env() -> serde_json::Value {
+        json!({"name": "FASTSTEER_POD_UID", "valueFrom": {"fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.uid"}}})
+    }
+
     fn forwarder_init_json() -> serde_json::Value {
         json!({
             "name": "devtools-forwarder",
@@ -871,7 +950,7 @@ mod tests {
         let cfg = config();
         assert!(cfg.playwright.live_view);
         let spec = playwright_spec("web");
-        let pod = build_session_pod_with(&spec, &cfg, at(), Some(BROKER)).unwrap();
+        let pod = build_session_pod_with(&spec, &cfg, at(), fwd()).unwrap();
         let s = pod.spec.as_ref().unwrap();
         let inits = s.init_containers.as_ref().unwrap();
         assert_eq!(
@@ -901,26 +980,23 @@ mod tests {
             })
         );
         let c = &s.containers[0];
-        let env: Vec<(&str, &str)> = c
+        let env: Vec<serde_json::Value> = c
             .env
             .as_ref()
             .unwrap()
             .iter()
             .filter(|e| !KUBERNETES_SERVICE_ENV.contains(&e.name.as_str()))
-            .map(|e| (e.name.as_str(), e.value.as_deref().unwrap()))
+            .map(|e| serde_json::to_value(e).unwrap())
             .collect();
-        let key = devtools_key_of(&pod).unwrap();
         assert_eq!(
             env,
             [
-                ("HOME", "/tmp"),
-                ("PLAYWRIGHT_BROWSERS_PATH", "/faststeer/browsers"),
-                ("FASTSTEER_DEVTOOLS_FORWARD", "1"),
-                (
-                    "FASTSTEER_DEVTOOLS_FORWARDER",
-                    "/faststeer-forwarder/faststeer"
-                ),
-                ("FASTSTEER_DEVTOOLS_KEY", key)
+                json!({"name": "HOME", "value": "/tmp"}),
+                json!({"name": "PLAYWRIGHT_BROWSERS_PATH", "value": "/faststeer/browsers"}),
+                json!({"name": "FASTSTEER_DEVTOOLS_FORWARD", "value": "1"}),
+                json!({"name": "FASTSTEER_DEVTOOLS_FORWARDER", "value": "/faststeer-forwarder/faststeer"}),
+                json!({"name": "FASTSTEER_DEVTOOLS_PUBKEY", "value": PUBLIC_KEY.to_hex()}),
+                pod_uid_env(),
             ]
         );
         assert!(
@@ -964,9 +1040,9 @@ mod tests {
         assert_eq!(r.spec.image.port, 3000);
 
         for (browser, server, broker) in [
-            (BrowserName::Firefox, true, Some(BROKER)),
-            (BrowserName::Webkit, true, Some(BROKER)),
-            (BrowserName::Chromium, false, Some(BROKER)),
+            (BrowserName::Firefox, true, fwd()),
+            (BrowserName::Webkit, true, fwd()),
+            (BrowserName::Chromium, false, fwd()),
             (BrowserName::Chromium, true, None),
         ] {
             let mut spec = playwright_spec("web");
@@ -984,7 +1060,7 @@ mod tests {
                         && c.name != FORWARDER_INIT_CONTAINER),
                 "{browser:?}"
             );
-            assert_eq!(devtools_key_of(&pod), None);
+            assert_eq!(devtools_public_key_of(&pod), None);
             assert!(s.volumes.iter().flatten().all(|v| v.name != "forwarder"));
             let c = &s.containers[0];
             assert_eq!(c.ports.as_ref().unwrap().len(), 1, "{browser:?}");
@@ -994,7 +1070,8 @@ mod tests {
                     .flatten()
                     .all(|e| e.name != DEVTOOLS_FORWARD_ENV
                         && e.name != "PLAYWRIGHT_BROWSERS_PATH"
-                        && e.name != DEVTOOLS_KEY_ENV
+                        && e.name != DEVTOOLS_PUBKEY_ENV
+                        && e.name != DEVTOOLS_POD_UID_ENV
                         && e.name != DEVTOOLS_FORWARDER_ENV)
             );
             assert_eq!(
@@ -1031,7 +1108,7 @@ mod tests {
         let mut cfg = config();
         cfg.cdp.args = vec!["--lang=en-US".into()];
         let spec = cdp_spec("web", "alice@example.com");
-        let pod = build_session_pod_with(&spec, &cfg, at(), Some(BROKER)).unwrap();
+        let pod = build_session_pod_with(&spec, &cfg, at(), fwd()).unwrap();
         let s = pod.spec.as_ref().unwrap();
         assert_eq!(
             serde_json::to_value(s.init_containers.as_ref().unwrap()).unwrap(),
@@ -1095,7 +1172,7 @@ mod tests {
         spec.image.image = "mcr.microsoft.com/playwright:v1.65.1-noble".into();
         spec.image.run_as_user = 1001;
         spec.image.version = "playwright-1.65".into();
-        let pod = build_session_pod_with(&spec, &cfg, at(), Some(BROKER)).unwrap();
+        let pod = build_session_pod_with(&spec, &cfg, at(), fwd()).unwrap();
         let s = pod.spec.as_ref().unwrap();
         assert_eq!(
             s.init_containers.as_ref().unwrap()[0].name,
@@ -1208,7 +1285,8 @@ mod tests {
     /// FS-N15: no session container learns the API server's address from the environment:
     /// service links are off, and the variables the kubelet sets anyway for the `kubernetes`
     /// Service are overridden with empty values in every container (plain values, no
-    /// `valueFrom`). The browser container keeps only `HOME` otherwise.
+    /// `valueFrom`). The browser container keeps only `HOME` otherwise, and with a DevTools
+    /// port the public key and the pod UID (the one `valueFrom`, a downward-API field).
     #[test]
     fn fs_n15_session_pods_have_no_kubernetes_service_env() {
         let mut cfg = config();
@@ -1233,14 +1311,18 @@ mod tests {
                     assert_eq!(v[0].value.as_deref(), Some(""), "{} {k}", c.name);
                     assert!(v[0].value_from.is_none());
                 }
-                assert!(env.iter().all(|e| e.value_from.is_none()));
+                assert!(env.iter().all(|e| {
+                    e.value_from.is_none() || serde_json::to_value(e).unwrap() == pod_uid_env()
+                }));
                 let other: Vec<&str> = env
                     .iter()
                     .map(|e| e.name.as_str())
                     .filter(|n| !KUBERNETES_SERVICE_ENV.contains(n))
                     .collect();
                 let want: &[&str] = match (c.name.as_str(), spec.kind) {
-                    (BROWSER_CONTAINER, SessionKind::Cdp) => &["HOME", DEVTOOLS_KEY_ENV],
+                    (BROWSER_CONTAINER, SessionKind::Cdp) => {
+                        &["HOME", DEVTOOLS_PUBKEY_ENV, DEVTOOLS_POD_UID_ENV]
+                    }
                     (BROWSER_CONTAINER, _) => &["HOME"],
                     _ => &[],
                 };
@@ -1251,36 +1333,43 @@ mod tests {
         assert!(KUBERNETES_SERVICE_ENV.contains(&"KUBERNETES_PORT_443_TCP_ADDR"));
     }
 
-    /// S2-02: every pod with a DevTools port (CDP, Chromium Playwright with live view, warm pods
-    /// of both) runs the forwarder from the broker image, behind a fresh random key that only the
-    /// browser container sees; the kubelet's DevTools probes are TCP only (they cannot present
-    /// the key); a CDP pod without the broker image is refused rather than built without the
-    /// forwarder.
+    /// S2-02, S2-11: every pod with a DevTools port (CDP, Chromium Playwright with live view,
+    /// warm pods of both) runs the forwarder from the broker image. Only the browser container
+    /// gets the DevTools wiring: the installation's public key (the same for every pod) and the
+    /// pod's own UID from the downward API. No DevTools secret is anywhere in the pod: the pod
+    /// JSON has no `FASTSTEER_DEVTOOLS_KEY` and no `secretKeyRef`, and its spec no 64-hex value
+    /// but the public key. The kubelet's DevTools probes are TCP only (they cannot authenticate); a CDP
+    /// pod without the broker image is refused rather than built without the forwarder.
     #[test]
-    fn s2_02_devtools_ports_sit_behind_the_keyed_forwarder() {
+    fn s2_11_devtools_pods_carry_only_public_data() {
         let cfg = config();
         let cdp = cdp_spec("web", "alice@example.com");
         let pw = playwright_spec("web");
         let pods = [
-            build_session_pod_with(&cdp, &cfg, at(), Some(BROKER)).unwrap(),
-            build_session_pod_with(&pw, &cfg, at(), Some(BROKER)).unwrap(),
-            build_warm_pod_with(
-                "cdp-chromium",
-                &cfg,
-                "fs-warm-a-0",
-                "faststeer-0",
-                Some(BROKER),
-            )
-            .unwrap(),
-            build_warm_pod_from_with(&pw, &cfg, "fs-warm-b-0", "faststeer-0", Some(BROKER))
-                .unwrap(),
+            build_session_pod_with(&cdp, &cfg, at(), fwd()).unwrap(),
+            build_session_pod_with(&pw, &cfg, at(), fwd()).unwrap(),
+            build_warm_pod_with("cdp-chromium", &cfg, "fs-warm-a-0", "faststeer-0", fwd()).unwrap(),
+            build_warm_pod_from_with(&pw, &cfg, "fs-warm-b-0", "faststeer-0", fwd()).unwrap(),
         ];
-        let mut keys = std::collections::BTreeSet::new();
+        // Runs of at least 64 lowercase hex characters in a text.
+        let hex64 = |text: &str| -> Vec<String> {
+            text.split(|c: char| !matches!(c, '0'..='9' | 'a'..='f'))
+                .filter(|run| run.len() >= 64)
+                .map(String::from)
+                .collect()
+        };
         for pod in &pods {
             let s = pod.spec.as_ref().unwrap();
-            let key = devtools_key_of(pod).expect("a DevTools key");
-            assert_eq!(key.len(), 64);
-            assert!(keys.insert(key.to_string()), "keys are per pod");
+            assert_eq!(devtools_public_key_of(pod).as_ref(), Some(&*PUBLIC_KEY));
+            let text = serde_json::to_string(pod).unwrap();
+            assert!(!text.contains("FASTSTEER_DEVTOOLS_KEY"), "{text}");
+            assert!(!text.contains("secretKeyRef") && !text.contains("configMapKeyRef"));
+            // In the spec (the metadata holds the token hash and other digests).
+            let hexes: Vec<String> = hex64(&serde_json::to_string(&pod.spec).unwrap())
+                .into_iter()
+                .filter(|h| !BROKER.contains(h.as_str()))
+                .collect();
+            assert_eq!(hexes, [PUBLIC_KEY.to_hex()], "only the public key");
             let init = s
                 .init_containers
                 .iter()
@@ -1294,23 +1383,33 @@ mod tests {
                 .iter()
                 .chain(s.init_containers.iter().flatten())
             {
-                let has_key = c.env.iter().flatten().any(|e| e.name == DEVTOOLS_KEY_ENV);
-                assert_eq!(has_key, c.name == BROWSER_CONTAINER, "{}", c.name);
+                let names: Vec<&str> = c.env.iter().flatten().map(|e| e.name.as_str()).collect();
+                let browser = c.name == BROWSER_CONTAINER;
+                assert_eq!(names.contains(&DEVTOOLS_PUBKEY_ENV), browser, "{}", c.name);
+                assert_eq!(names.contains(&DEVTOOLS_POD_UID_ENV), browser, "{}", c.name);
+                if browser {
+                    let uid = c
+                        .env
+                        .iter()
+                        .flatten()
+                        .find(|e| e.name == DEVTOOLS_POD_UID_ENV)
+                        .unwrap();
+                    assert_eq!(serde_json::to_value(uid).unwrap(), pod_uid_env());
+                }
                 for p in [&c.readiness_probe, &c.liveness_probe, &c.startup_probe]
                     .into_iter()
                     .flatten()
                 {
                     assert!(p.http_get.is_none() && p.exec.is_none() && p.grpc.is_none());
                 }
-                assert!(
-                    c.args.iter().flatten().all(|a| !a.contains(key)),
-                    "the key is not on a command line"
-                );
             }
         }
-        // A new build of the same spec gets a new key.
-        let again = build_session_pod_with(&cdp, &cfg, at(), Some(BROKER)).unwrap();
-        assert!(!keys.contains(devtools_key_of(&again).unwrap()));
+        // The default builders use the key of this process.
+        let default = build_session_pod(&cdp, &cfg, at()).unwrap();
+        assert_eq!(
+            devtools_public_key_of(&default).as_ref(),
+            Some(process_devtools_signer().public_key())
+        );
         assert_eq!(
             build_session_pod_with(&cdp, &cfg, at(), None),
             Err(PodBuildError::NoForwarderImage)
@@ -1323,8 +1422,6 @@ mod tests {
         let fwd = format!("{FORWARDER_BINARY} {} & ", FORWARDER_ARGS.join(" "));
         assert!(CHROMEDP_SCRIPT.starts_with(&fwd));
         assert!(PLAYWRIGHT_HEADLESS_SHELL_SCRIPT.starts_with(&fwd));
-        assert_eq!(new_devtools_key().len(), 64);
-        assert_ne!(new_devtools_key(), new_devtools_key());
     }
 
     #[test]

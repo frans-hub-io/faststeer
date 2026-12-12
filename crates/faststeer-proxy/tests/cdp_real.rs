@@ -568,13 +568,18 @@ async fn s1_03_s1_07_real_browser_routes_to_files_are_closed() {
         ],
     )
     .await;
-    // As in a pod: the keyed forwarder listens on the DevTools port in front of Chrome.
-    let key = faststeer_proxy::devtools::DevtoolsKey::parse(&"5a".repeat(32)).unwrap();
+    // As in a pod: the forwarder listens on the DevTools port in front of Chrome.
+    let signer = test_signer();
     let fwd = listener.local_addr().unwrap();
-    faststeer_proxy::devtools::add_key_source(std::sync::Arc::new(OneKey(fwd, key.clone())));
+    faststeer_proxy::devtools::set_signer(signer.clone());
+    faststeer_proxy::devtools::add_uid_source(std::sync::Arc::new(OneUid(fwd)));
     tokio::spawn(faststeer_proxy::devtools_forward::serve(
         listener,
-        faststeer_proxy::devtools_forward::ForwardConfig::new(chrome.addr, key),
+        faststeer_proxy::devtools_forward::ForwardConfig::new(
+            chrome.addr,
+            signer.public_key().clone(),
+            POD_UID.into(),
+        ),
         std::sync::Arc::default(),
         tokio_util::sync::CancellationToken::new(),
     ));
@@ -646,21 +651,35 @@ async fn s1_03_s1_07_real_browser_routes_to_files_are_closed() {
     assert_eq!(v["filePages"], serde_json::json!([]), "{v}");
 }
 
-struct OneKey(SocketAddr, faststeer_proxy::devtools::DevtoolsKey);
+/// The pod UID of the forwarders in these tests.
+const POD_UID: &str = "8e1f2a3b-4c5d-4e6f-9a0b-1c2d3e4f5a6b";
 
-impl faststeer_proxy::devtools::DevtoolsKeySource for OneKey {
-    fn devtools_key(&self, addr: SocketAddr) -> Option<faststeer_proxy::devtools::DevtoolsKey> {
-        (addr == self.0).then(|| self.1.clone())
+/// The signer of these tests: every test registers the same one, so the process-wide signer of
+/// `connect_pod` is the same whatever order they run in.
+fn test_signer() -> std::sync::Arc<faststeer_core::devtools::DevtoolsSigner> {
+    std::sync::Arc::new(faststeer_core::devtools::DevtoolsSigner::from_seed(
+        &[0x5a; 32],
+    ))
+}
+
+/// Maps one forwarder address to [`POD_UID`].
+struct OneUid(SocketAddr);
+
+impl faststeer_proxy::devtools::PodUidSource for OneUid {
+    fn pod_uid(&self, addr: SocketAddr) -> Option<String> {
+        (addr == self.0).then(|| POD_UID.to_string())
     }
 }
 
-/// S2-02 with a real browser: the in-pod forwarder in front of Chrome's loopback DevTools. The
-/// broker's paths (readiness, `/json`, CDP WebSocket, screencast, the backend's readiness check)
-/// reach the browser through it with the key; a raw connection without the preamble gets
-/// nothing, and neither does one with another key.
+/// S2-02, S2-11 with a real browser: the in-pod forwarder in front of Chrome's loopback
+/// DevTools. The broker's paths (readiness, `/json`, CDP WebSocket, screencast, the backend's
+/// readiness check) reach the browser through it once they answer the challenge with the
+/// installation's signer and the pod's UID; a raw connection gets the challenge and nothing
+/// else, and so does one signed with another key or for another UID.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn s2_02_the_keyed_forwarder_in_front_of_a_real_chrome() {
-    use faststeer_proxy::devtools::{DevtoolsKey, add_key_source};
+async fn s2_11_the_forwarder_in_front_of_a_real_chrome() {
+    use faststeer_core::devtools::{CHALLENGE_LEN, DevtoolsSigner};
+    use faststeer_proxy::devtools::{add_uid_source, set_signer};
     use faststeer_proxy::devtools_forward::{ForwardConfig, ForwardStats, serve};
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
@@ -671,31 +690,29 @@ async fn s2_02_the_keyed_forwarder_in_front_of_a_real_chrome() {
         return;
     };
     let c = chrome(&bin, "forwarder").await;
-    let key_text = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
-    let key = DevtoolsKey::parse(key_text).unwrap();
-    assert_eq!(
-        faststeer_k8s::devtools_preamble(key_text).unwrap(),
-        key.preamble().to_vec(),
-        "the backend's readiness check and the proxy send the same preamble"
-    );
+    let signer = test_signer();
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let fwd = l.local_addr().unwrap();
     let stats = Arc::new(ForwardStats::default());
     let stop = tokio_util::sync::CancellationToken::new();
     tokio::spawn(serve(
         l,
-        ForwardConfig::new(c.addr, key.clone()),
+        ForwardConfig::new(c.addr, signer.public_key().clone(), POD_UID.into()),
         stats.clone(),
         stop.clone(),
     ));
 
-    // Before the broker knows the key, its own paths get nothing either.
+    // Before the broker knows the pod, its own paths get nothing either.
+    set_signer(signer.clone());
     assert!(browser_ready(fwd, Duration::from_secs(2)).await.is_err());
-    assert!(!faststeer_k8s::json_version_answers(fwd, None, Duration::from_secs(2)).await);
-    let other = "0".repeat(64);
-    assert!(!faststeer_k8s::json_version_answers(fwd, Some(&other), Duration::from_secs(2)).await);
+    let t = Duration::from_secs(4);
+    assert!(!faststeer_k8s::json_version_answers(fwd, None, t).await);
+    let other = DevtoolsSigner::from_seed(&[0x5b; 32]);
+    assert!(!faststeer_k8s::json_version_answers(fwd, Some((&other, POD_UID)), t).await);
+    let other_uid = "8e1f2a3b-4c5d-4e6f-9a0b-1c2d3e4f5a6c";
+    assert!(!faststeer_k8s::json_version_answers(fwd, Some((&signer, other_uid)), t).await);
 
-    // A raw client without the preamble: closed, no HTTP answer, Chrome never sees it.
+    // A raw client: the challenge, then the close; no HTTP answer, Chrome never sees it.
     let relayed_before = stats.relayed.load(Ordering::SeqCst);
     let mut raw = TcpStream::connect(fwd).await.unwrap();
     raw.write_all(format!("GET /json/version HTTP/1.1\r\nHost: {fwd}\r\n\r\n").as_bytes())
@@ -707,11 +724,17 @@ async fn s2_02_the_keyed_forwarder_in_front_of_a_real_chrome() {
         read.is_ok(),
         "the forwarder kept an unauthenticated connection open"
     );
-    assert!(buf.is_empty(), "{}", String::from_utf8_lossy(&buf));
+    assert_eq!(
+        buf.len(),
+        CHALLENGE_LEN,
+        "{}",
+        String::from_utf8_lossy(&buf)
+    );
+    assert!(buf.starts_with(b"FSDT2 "));
     assert_eq!(stats.relayed.load(Ordering::SeqCst), relayed_before);
 
-    add_key_source(Arc::new(OneKey(fwd, key)));
-    assert!(faststeer_k8s::json_version_answers(fwd, Some(key_text), Duration::from_secs(5)).await);
+    add_uid_source(Arc::new(OneUid(fwd)));
+    assert!(faststeer_k8s::json_version_answers(fwd, Some((&signer, POD_UID)), t).await);
     browser_ready(fwd, Duration::from_secs(10))
         .await
         .expect("readiness through the forwarder");
@@ -752,14 +775,14 @@ async fn s2_02_the_keyed_forwarder_in_front_of_a_real_chrome() {
     assert_eq!(&frame.jpeg[..2], &[0xff, 0xd8], "not a JPEG");
     ctl.stop().await;
 
-    // Still nothing for a raw client while the broker's connections are open.
+    // Still nothing but the challenge for a raw client while the broker's connections are open.
     let mut raw = TcpStream::connect(fwd).await.unwrap();
     raw.write_all(b"GET /json/list HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         .await
         .unwrap();
     let mut buf = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(10), raw.read_to_end(&mut buf)).await;
-    assert!(buf.is_empty());
-    assert!(stats.refused.load(Ordering::SeqCst) >= 4);
+    assert_eq!(buf.len(), CHALLENGE_LEN);
+    assert!(stats.refused.load(Ordering::SeqCst) >= 5);
     stop.cancel();
 }

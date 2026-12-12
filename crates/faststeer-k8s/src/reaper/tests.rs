@@ -468,6 +468,79 @@ fn decisions() {
     }
 }
 
+/// S2-12: a session whose pod gained ephemeral containers ends at the next pass, starting,
+/// ready, attached or idle; a session already ending is left to finish.
+#[test]
+fn s2_12_pods_with_ephemeral_containers_are_ended() {
+    let starting = json!({"phase": "Pending"});
+    let rows = [
+        row(
+            "ready, attached",
+            Kind::Explicit,
+            ready_status(5),
+            20,
+            Expect::Keep,
+        ),
+        row(
+            "ready, implicit",
+            Kind::Implicit,
+            ready_status(5),
+            20,
+            Expect::Keep,
+        ),
+        Row {
+            ready_seen: false,
+            ..row("starting", Kind::Explicit, starting, 5, Expect::Keep)
+        },
+    ];
+    for mut r in rows {
+        if r.name == "ready, attached" {
+            r.annotations = attached("faststeer-0");
+        }
+        let (record, mut pod) = pod_for(&r);
+        let ctx = ReapContext {
+            now: t(r.now),
+            startup_timeout: Duration::from_secs(60),
+            replicas: r
+                .replicas
+                .iter()
+                .map(|(n, l)| (n.to_string(), *l))
+                .collect(),
+            node: r.node.clone(),
+            ready_seen: r.ready_seen,
+            ending_seen_since: None,
+        };
+        assert_eq!(decide(&record, &pod, &ctx), Verdict::Keep, "{}", r.name);
+        pod.spec.as_mut().unwrap().ephemeral_containers = Some(vec![
+            serde_json::from_value(json!({"name": "debugger", "image": "busybox"})).unwrap(),
+        ]);
+        assert_eq!(
+            decide(&record, &pod, &ctx),
+            Verdict::End(EndReason::Unknown, TAMPERED_MESSAGE.into()),
+            "{}",
+            r.name
+        );
+        // Already ending: the end in progress finishes as it is.
+        let mut ending = pod.clone();
+        ending.metadata.deletion_timestamp =
+            Some(serde_json::from_value(json!(ts(r.now - 1))).unwrap());
+        assert_eq!(decide(&record, &ending, &ctx), Verdict::Keep, "{}", r.name);
+    }
+    // An empty list is no change.
+    let r = row("empty", Kind::Explicit, ready_status(5), 20, Expect::Keep);
+    let (record, mut pod) = pod_for(&r);
+    pod.spec.as_mut().unwrap().ephemeral_containers = Some(vec![]);
+    let ctx = ReapContext {
+        now: t(20),
+        startup_timeout: Duration::from_secs(60),
+        replicas: [("faststeer-0".to_string(), Liveness::Alive)].into(),
+        node: NodeHealth::Unknown,
+        ready_seen: true,
+        ending_seen_since: None,
+    };
+    assert_eq!(decide(&record, &pod, &ctx), Verdict::Keep);
+}
+
 #[test]
 fn end_messages() {
     let r = row("idle", Kind::Explicit, ready_status(0), 400, Expect::Keep);
@@ -555,9 +628,8 @@ fn slot_leak_rule() {
     assert!(!slot_leaked(false, false, None, now));
 }
 
-/// S2-03: a pod whose seal verifies but is not accepted is deleted once its pending seal is
-/// older than the grace (its creator never bound it), or once the replica that wrote an
-/// earlier release's seal is gone; never while it is being deleted.
+/// S2-03: a pod whose seal is still pending is deleted once the seal is older than the grace
+/// (its creator never bound it); never while it is being deleted.
 #[test]
 fn unbound_pods_are_deleted_when_left_behind() {
     let mut p = build_session_pod(
@@ -568,14 +640,9 @@ fn unbound_pods_are_deleted_when_left_behind() {
     .unwrap();
     p.metadata.creation_timestamp = Some(serde_json::from_value(json!(ts(0))).unwrap());
     let grace = PENDING_SEAL_GRACE.as_secs() as i64;
-    assert!(!unbound_expired(&p, true, None, t(grace - 1)));
-    assert!(unbound_expired(&p, true, None, t(grace)));
-    assert!(unbound_expired(&p, true, Some(Liveness::Alive), t(grace)));
-    assert!(!unbound_expired(&p, false, Some(Liveness::Alive), t(3600)));
-    assert!(unbound_expired(&p, false, Some(dead(0)), t(1)));
-    assert!(unbound_expired(&p, false, None, t(1)));
+    assert!(!unbound_expired(&p, t(grace - 1)));
+    assert!(unbound_expired(&p, t(grace)));
     let mut deleting = p.clone();
     deleting.metadata.deletion_timestamp = Some(serde_json::from_value(json!(ts(1))).unwrap());
-    assert!(!unbound_expired(&deleting, true, None, t(3600)));
-    assert!(!unbound_expired(&deleting, false, None, t(3600)));
+    assert!(!unbound_expired(&deleting, t(3600)));
 }

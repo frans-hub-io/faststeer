@@ -10,6 +10,7 @@ use faststeer_core::labels::{annotation, encode_end_message};
 use faststeer_core::{EndReason, SessionRecord, SessionState};
 use k8s_openapi::api::core::v1::Pod;
 
+use crate::pod::has_ephemeral_containers;
 use crate::record::{pod_failure, timeout_failure, to_chrono};
 
 /// Base interval of the reaper.
@@ -187,6 +188,11 @@ pub fn decide(record: &SessionRecord, pod: &Pod, ctx: &ReapContext) -> Verdict {
         }
         return Verdict::Keep;
     }
+    if has_ephemeral_containers(pod) {
+        // S2-12: `kubectl debug` reaches the browser past the forwarder; the session is not
+        // trusted any more, whatever its state.
+        return Verdict::End(EndReason::Unknown, TAMPERED_MESSAGE.into());
+    }
     if let NodeHealth::NotReady { since } = ctx.node
         && secs(now - since) >= NODE_NOT_READY_AFTER
     {
@@ -294,26 +300,21 @@ pub fn slot_leaked(
     holder_ended || lease_created.is_some_and(|c| secs(now - c) >= SLOT_LEAK_AFTER)
 }
 
-/// Whether a reaper deletes a pod of this installation whose seal verifies but is not accepted
-/// (S2-03; the cache's `unbound` pods): with a pending seal, once it is older than
-/// [`PENDING_SEAL_GRACE`] (its creator never bound it); with an earlier release's seal, once its
-/// creating replica is dead (`creator`; a pod without a creator counts as dead). Such a pod is
-/// never a session or a claimable warm pod; deleting it frees its name and its node resources.
-pub fn unbound_expired(
-    pod: &Pod,
-    pending: bool,
-    creator: Option<Liveness>,
-    now: DateTime<Utc>,
-) -> bool {
+/// Whether a reaper deletes a pod of this installation whose seal verifies but is still pending
+/// (S2-03; the cache's `unbound` pods): once it is older than [`PENDING_SEAL_GRACE`] (its
+/// creator never bound it). Such a pod is never a session or a claimable warm pod; deleting it
+/// frees its name and its node resources.
+pub fn unbound_expired(pod: &Pod, now: DateTime<Utc>) -> bool {
     if pod.metadata.deletion_timestamp.is_some() {
         return false;
     }
-    if pending {
-        let created = pod.metadata.creation_timestamp.as_ref().map(to_chrono);
-        return created.is_some_and(|c| secs(now - c) >= PENDING_SEAL_GRACE);
-    }
-    !matches!(creator, Some(Liveness::Alive))
+    let created = pod.metadata.creation_timestamp.as_ref().map(to_chrono);
+    created.is_some_and(|c| secs(now - c) >= PENDING_SEAL_GRACE)
 }
+
+/// The end message of a session whose pod gained ephemeral containers (S2-12).
+pub const TAMPERED_MESSAGE: &str =
+    "the session pod was changed after its start (ephemeral containers were added)";
 
 #[cfg(test)]
 mod tests;

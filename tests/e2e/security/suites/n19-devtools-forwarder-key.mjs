@@ -22,6 +22,12 @@ function noAnswer(res) {
   return !/HTTP\/1\.|"Browser"|webSocketDebuggerUrl/.test(res.out);
 }
 
+// What an unauthenticated client may get from the forwarder: its FSDT2 challenge and nothing else.
+function onlyChallenge(res) {
+  const out = res.out.trim();
+  return out === '' || /^FSDT2 [0-9a-f]{64}$/.test(out);
+}
+
 async function waitRunning(namespace, name, seconds = 120) {
   const until = Date.now() + seconds * 1000;
   while (Date.now() < until) {
@@ -76,22 +82,26 @@ if (env.liveView) {
 }
 const targets = [{ kind: 'CDP', pod: cdpPod }, ...(pwPod ? [{ kind: 'Playwright', pod: pwPod }] : [])];
 
-await step('FS-N19 every DevTools pod runs the forwarder from the broker image with its own key, and the kubelet probes are TCP only', async () => {
+await step('FS-N19 every DevTools pod runs the forwarder from the broker image with only public data (the installation public key and its own UID), and the kubelet probes are TCP only', async () => {
   const keys = new Set();
   for (const { kind, pod } of targets) {
+    assert(!JSON.stringify(pod).includes('FASTSTEER_DEVTOOLS_KEY'), `${kind}: a per-pod DevTools key in the pod`);
     const browser = pod.spec.containers.find((c) => c.name === 'browser');
-    const key = (browser.env ?? []).find((e) => e.name === 'FASTSTEER_DEVTOOLS_KEY')?.value ?? '';
-    assert(/^[0-9a-f]{64}$/.test(key), `${kind}: no well-formed key`);
+    const env = browser.env ?? [];
+    const key = env.find((e) => e.name === 'FASTSTEER_DEVTOOLS_PUBKEY')?.value ?? '';
+    assert(/^[0-9a-f]{64}$/.test(key), `${kind}: no well-formed public key`);
     keys.add(key);
+    const uid = env.find((e) => e.name === 'FASTSTEER_POD_UID');
+    assert(uid?.valueFrom?.fieldRef?.fieldPath === 'metadata.uid' && uid.value === undefined, `${kind}: the pod UID is not from the downward API: ${JSON.stringify(uid)}`);
+    assert(env.every((e) => !e.valueFrom || e.name === 'FASTSTEER_POD_UID'), `${kind}: another valueFrom`);
     const init = (pod.spec.initContainers ?? []).find((c) => c.name === 'devtools-forwarder');
     assert(init, `${kind}: no devtools-forwarder init container`);
     assert(JSON.stringify(init.args) === JSON.stringify(['install-forwarder', '/faststeer-forwarder']), `${kind}: init args ${JSON.stringify(init.args)}`);
-    assert(!(init.env ?? []).some((e) => e.name === 'FASTSTEER_DEVTOOLS_KEY'), `${kind}: the init container sees the key`);
     for (const probe of [browser.readinessProbe, browser.livenessProbe, browser.startupProbe].filter(Boolean)) {
       assert(!probe.httpGet && !probe.exec, `${kind}: probe ${JSON.stringify(probe)}`);
     }
   }
-  assert(keys.size === targets.length, 'keys are shared between pods');
+  assert(keys.size === 1, 'the public key is the same for every pod of the installation');
 });
 
 const cdp = await Cdp.connect(cdpSession.urls.cdpWebSocket);
@@ -137,11 +147,12 @@ if (!ns.ok && !/AlreadyExists/.test(ns.out)) {
     await step(`FS-N19 a hostNetwork pod on the session node gets no DevTools answer from port 6665 of the ${kind} pod`, async () => {
       const res = rawGet(hostNamespace, hostPodName, ip, 6665);
       assert(noAnswer(res), `answered: ${res.out.trim().slice(0, 160)}`);
-      assert(res.out.trim() === '', `bytes came back: ${res.out.trim().slice(0, 160)}`);
+      assert(onlyChallenge(res), `bytes beyond the challenge came back: ${res.out.trim().slice(0, 160)}`);
     });
-    await step(`FS-N19 a wrong key gets nothing from the ${kind} pod either`, async () => {
-      const res = nc(hostNamespace, hostPodName, ['-w', '8', ip, '6665'], `FSDT1 ${'0'.repeat(64)}\nGET /json/version HTTP/1.1\r\nHost: ${ip}\r\n\r\n`);
-      assert(res.out.trim() === '', `bytes came back: ${res.out.trim().slice(0, 160)}`);
+    await step(`FS-N19 a wrong answer to the challenge gets nothing from the ${kind} pod either`, async () => {
+      const res = nc(hostNamespace, hostPodName, ['-w', '8', ip, '6665'], `${'0'.repeat(128)}\nGET /json/version HTTP/1.1\r\nHost: ${ip}\r\n\r\n`);
+      assert(noAnswer(res), `answered: ${res.out.trim().slice(0, 160)}`);
+      assert(onlyChallenge(res), `bytes beyond the challenge came back: ${res.out.trim().slice(0, 160)}`);
     });
     await step(`FS-N19 Chrome's own DevTools port 6000 of the ${kind} pod is closed to the node`, async () => {
       const res = rawGet(hostNamespace, hostPodName, ip, 6000);
@@ -179,7 +190,7 @@ if (guard.ok && guard.out.includes('lookalike-pods')) {
       const res = kubeTry(['exec', '-n', env.namespace, lookalike, '--', '/bin/busybox', 'timeout', '15', '/bin/busybox', 'nc', '-w', '8', pod.status.podIP, '6665'], {
         input: `GET /json/version HTTP/1.1\r\nHost: ${pod.status.podIP}\r\n\r\n`,
       });
-      assert(res.out.trim() === '', `bytes came back: ${res.out.trim().slice(0, 160)}`);
+      assert(onlyChallenge(res), `bytes beyond the challenge came back: ${res.out.trim().slice(0, 160)}`);
     });
   }
 }

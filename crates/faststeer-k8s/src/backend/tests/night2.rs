@@ -3,7 +3,7 @@
 //! slot and replica Leases, nodes, the pre-pull DaemonSet).
 
 use super::*;
-use crate::cdp::tests::{VERSION, fake_devtools};
+use crate::cdp::tests::{UidCell, VERSION, fake_devtools, fake_forwarder};
 use crate::reaper::Liveness;
 use faststeer_core::testing::fixtures::cdp_spec;
 use std::collections::BTreeMap as Map;
@@ -587,6 +587,45 @@ async fn reaper_ends_idle_sessions_and_releases_their_slots() {
     assert!(!calls_of(&calls).iter().any(|c| c.starts_with("DELETE")));
 }
 
+/// S2-12: a live session whose pod gained ephemeral containers (`kubectl debug`) is tampered
+/// with: its DevTools address gets no UID at once, and the next reaper pass ends it with its
+/// UID as precondition, whatever its idle state.
+#[tokio::test]
+async fn s2_12_reaper_ends_sessions_whose_pod_gained_ephemeral_containers() {
+    let (b, calls, fake) = fake_backend(config(), StartOptions::default()).await;
+    let spec = explicit_spec();
+    ready_session(&b, &fake, &spec, "198.51.100.42", None).await;
+    let created = b.get(&spec.id).unwrap().created_at;
+    let addr =
+        std::net::SocketAddr::new("198.51.100.42".parse().unwrap(), crate::pod::DEVTOOLS_PORT);
+    assert!(b.devtools_pod_uid(addr).is_some());
+    let now = created + chrono::Duration::seconds(10);
+    assert!(b.reap_once(now).await.is_empty(), "a fresh session is kept");
+    {
+        let mut st = fake.lock().unwrap();
+        let rv = st.bump();
+        let p = st.pods.get_mut(&spec.id.pod_name()).unwrap();
+        p["spec"]["ephemeralContainers"] =
+            json!([{"name": "debugger", "image": "busybox", "targetContainerName": "browser"}]);
+        p["metadata"]["resourceVersion"] = json!(rv);
+    }
+    sync_pod(&b, &fake, &spec.id);
+    assert_eq!(b.devtools_pod_uid(addr), None);
+    calls.lock().unwrap().clear();
+    let actions = b.reap_once(now).await;
+    assert_eq!(
+        actions,
+        vec![reap::Action::End(spec.id.clone(), EndReason::Unknown)]
+    );
+    let patch = body_of(&calls, "PATCH");
+    assert_eq!(
+        patch["metadata"]["annotations"][annotation::END_MESSAGE],
+        crate::reaper::TAMPERED_MESSAGE
+    );
+    let del = body_of(&calls, &format!("DELETE {PODS}"));
+    assert!(del["preconditions"]["uid"].is_string());
+}
+
 #[tokio::test]
 async fn reaper_gives_up_when_an_attach_wins_the_race() {
     let (b, calls, fake) = fake_backend(config(), StartOptions::default()).await;
@@ -1155,8 +1194,19 @@ async fn prepull_status_and_image_gate() {
 async fn cdp_sessions_are_ready_once_json_version_answers() {
     let (b, _, fake) = fake_backend(config(), StartOptions::default()).await;
     let spec = explicit_spec();
-    let addr = fake_devtools(200, VERSION).await;
+    // S2-11: the check answers the forwarder's challenge for the pod's UID.
+    let uid = UidCell::default();
+    let addr = fake_forwarder(
+        200,
+        VERSION,
+        Some((b.devtools_signer().public_key().clone(), uid.clone())),
+    )
+    .await;
     ready_session(&b, &fake, &spec, "127.0.0.1", Some(addr.port())).await;
+    *uid.lock().unwrap() = fake.lock().unwrap().pods[&spec.id.pod_name()]["metadata"]["uid"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let r = b
         .wait_ready(&spec.id, Duration::from_secs(5))
         .await
