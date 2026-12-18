@@ -27,6 +27,8 @@ repository.
   only. Rotating it invalidates the old one.
 - Failed session-token attempts are rate limited, and every failure answers the same way, so a response never tells
   a caller whether a session exists.
+- Failed sign-in cookie and API token checks are rate limited per client address, before the credential is looked up in
+  the store. A caller over the limit gets `429` until it refills, like a failing session token.
 - Browser WebSocket routes accept the `Authorization` header only. Requests are checked against the allowed hosts
   and origins.
 - Prefer OIDC with team scopes for people, and keep static tokens for bootstrap and CI.

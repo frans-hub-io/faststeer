@@ -65,6 +65,7 @@ pub fn router(state: AppState) -> Router {
     let hosts = state.hosts.clone();
     let trusted = state.trusted_proxies.clone();
     let logins = state.logins.clone();
+    let credential_failures = state.credential_failures.clone();
     let mcp = mcp::router(&state);
     let routes = Router::new()
         .route(playwright::ROUTE, get(playwright::connect_latest))
@@ -95,6 +96,10 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .fallback_service(routes)
         .layer(middleware::from_fn_with_state(logins, edge::login_limit))
+        .layer(middleware::from_fn_with_state(
+            credential_failures,
+            edge::credential_limit,
+        ))
         .layer(middleware::from_fn_with_state(
             hosts,
             guard::host_allow_list,

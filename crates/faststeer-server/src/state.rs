@@ -80,6 +80,9 @@ pub struct Inner {
     pub ws_opens_replica: Buckets,
     /// Sign-in starts per client address (K-09).
     pub logins: Arc<Buckets>,
+    /// Failed credential lookups (sign-in cookie, API token) per client address, checked before
+    /// the credential is looked up in the store (S2-09).
+    pub credential_failures: Arc<Buckets>,
     /// `server.trustedProxies`.
     pub trusted_proxies: Arc<TrustedProxies>,
     /// `Host` allow-list.
@@ -200,6 +203,9 @@ impl AppState {
             ws_opens: Buckets::new(WS_OPENS_PER_SECOND, WS_OPENS_BURST),
             ws_opens_replica: Buckets::new(WS_OPENS_PER_SECOND_REPLICA, WS_OPENS_BURST_REPLICA),
             logins: Arc::new(crate::edge::login_buckets()),
+            credential_failures: Arc::new(Buckets::per_minute(
+                cfg.limits.token_failures_per_minute,
+            )),
             trusted_proxies: Arc::new(TrustedProxies::new(&cfg.server.trusted_proxies)),
             hosts: Arc::new(HostAllowList::new(cfg.effective_allowed_hosts())),
             ws_origins: cfg.effective_allowed_origins(),

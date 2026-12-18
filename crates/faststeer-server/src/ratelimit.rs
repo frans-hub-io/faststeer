@@ -101,6 +101,11 @@ impl Buckets {
         self.with(key, |b, _| b.tokens = (b.tokens - 1.0).max(0.0));
     }
 
+    /// Returns one token taken by [`Self::take`], up to the burst.
+    pub fn give_back(&self, key: &str) {
+        self.with(key, |b, _| b.tokens = (b.tokens + 1.0).min(self.burst));
+    }
+
     /// Keys currently held (tests).
     pub fn len(&self) -> usize {
         self.map.lock().map(|m| m.len()).unwrap_or(0)

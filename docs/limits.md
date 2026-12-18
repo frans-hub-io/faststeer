@@ -36,6 +36,7 @@ outside that range at start. A limit marked `none` has no setting: its default a
 | session creates | 10/s | 1/s | 10 000/s | `limits.createsPerSecond` | 429 rate_limited with Retry-After |
 | session create burst | 20 | 1 | 10 000 | `limits.createsBurst` | 429 rate_limited with Retry-After |
 | session token failures | 20/min | 1/min | 10 000/min | `limits.tokenFailuresPerMinute` | 429 |
+| sign-in cookie and API token failures per client address | 20/min | 1/min | 10 000/min | `limits.tokenFailuresPerMinute` | 429, before the credential is looked up |
 | idle TTL | 300 s | 1 s | 3 600 s | `ttl.idleDefaultSeconds`, `ttl.idleMaxSeconds` | Requests are lowered to the ceiling, never raised |
 | max TTL | 3 600 s | 1 s | 86 400 s | `ttl.maxDefaultSeconds`, `ttl.maxMaxSeconds` | Requests are lowered to the ceiling, never raised |
 | startup timeout | 60 s | 1 s | 600 s | `sessions.startupTimeoutSeconds` | 502 startup_failed |

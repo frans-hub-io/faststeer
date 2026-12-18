@@ -160,6 +160,84 @@ async fn fs_n2_guessed_ids_are_uniform_and_rate_limited() {
     assert_eq!(app.backend.created_count(), 1);
 }
 
+/// S2-09: a flood of random sign-in cookies or API tokens from one client address is refused
+/// with 429 once its failure budget is spent, before the credential is looked up; the 401 of the
+/// failures themselves is unchanged, other addresses are not affected.
+#[tokio::test]
+async fn s2_09_random_credentials_from_one_address_are_limited_before_the_lookup() {
+    let yaml = config_yaml().replace(
+        "platform:\n  store: memory",
+        "limits: {tokenFailuresPerMinute: 5}\nplatform:\n  store: memory",
+    );
+    let app = TestApp::with_config(&yaml, FakeKnobs::default(), FakeProxy::new(Mode::Accept));
+    let from = |ip: [u8; 4], mut r: axum::http::Request<Body>| {
+        r.extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                ip, 40000,
+            ))));
+        r
+    };
+    let mut codes = Vec::new();
+    let mut failures = Vec::new();
+    for i in 0..40 {
+        let r = if i % 2 == 0 {
+            req("GET", "/api/v1/sessions")
+                .header(header::COOKIE, format!("fs_session=random{i}"))
+                .body(Body::empty())
+                .unwrap()
+        } else {
+            bearer(req("GET", "/api/v1/sessions"), &format!("fst_{i:064x}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let (s, _, body) = app.send(from([198, 51, 100, 9], r)).await;
+        if s == StatusCode::UNAUTHORIZED {
+            assert!(body.contains(UNAUTHORIZED_MESSAGE), "request {i}: {body}");
+            failures.push(body);
+        }
+        codes.push(s);
+    }
+    assert!(
+        failures.windows(2).all(|w| w[0] == w[1]),
+        "the 401 is the same for every failure"
+    );
+    let unauthorized = codes
+        .iter()
+        .filter(|c| **c == StatusCode::UNAUTHORIZED)
+        .count();
+    let limited = codes
+        .iter()
+        .filter(|c| **c == StatusCode::TOO_MANY_REQUESTS)
+        .count();
+    assert!(
+        (5..=6).contains(&unauthorized) && unauthorized + limited == 40,
+        "{unauthorized} answered 401, {limited} answered 429"
+    );
+    let (s, h, _) = app
+        .send(from(
+            [198, 51, 100, 9],
+            bearer(req("GET", "/api/v1/sessions"), CI_TOKEN)
+                .body(Body::empty())
+                .unwrap(),
+        ))
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a valid token is refused over the limit"
+    );
+    assert!(h.contains_key(header::RETRY_AFTER));
+    let (s, _, _) = app
+        .send(from(
+            [198, 51, 100, 10],
+            bearer(req("GET", "/api/v1/sessions"), CI_TOKEN)
+                .body(Body::empty())
+                .unwrap(),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::OK, "another client address is not limited");
+}
+
 /// FS-N3: a teammate with `sessions:read` (or `sessions:watch`) cannot attach with their own
 /// credentials: 403.
 #[tokio::test]
