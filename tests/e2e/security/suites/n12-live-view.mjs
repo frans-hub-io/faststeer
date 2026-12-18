@@ -40,7 +40,7 @@ await step('FS-N12 a CDP session delivers JPEG frames to the owner', async () =>
     const frame = await view.firstFrame();
     assert(frame.header?.type === 'frame', 'the binary frame did not follow a frame header');
     assert(frame.header.width > 0 && frame.header.height > 0, `frame size ${frame.header.width}x${frame.header.height}`);
-    const targets = view.texts.find((t) => t.type === 'targets');
+    const targets = view.texts.findLast((t) => t.type === 'targets');
     assert(targets && targets.items.length > 0, 'no targets message');
   } finally {
     view.close();
@@ -48,12 +48,17 @@ await step('FS-N12 a CDP session delivers JPEG frames to the owner', async () =>
 });
 
 await step('FS-N12 a CDP command on the live view socket closes it with 1008 and reaches no browser', async () => {
-  const view = await Screencast.connect(WebSocket, baseUrl, session.id, auth);
   const before = await evaluate(cdp, sessionId, 'location.href');
-  view.send({ id: 1, method: 'Page.navigate', params: { url: `${env.publicUrl}/fs-n12` } });
-  view.send({ id: 2, method: 'Runtime.evaluate', params: { expression: 'document.title = "fs-n12"' } });
-  const code = await view.closeCode();
-  assert(code === 1008, `close code ${code}`);
+  const commands = [
+    { id: 1, method: 'Page.navigate', params: { url: `${env.publicUrl}/fs-n12` } },
+    { id: 2, method: 'Runtime.evaluate', params: { expression: 'document.title = "fs-n12"' } },
+  ];
+  for (const command of commands) {
+    const view = await Screencast.connect(WebSocket, baseUrl, session.id, auth);
+    view.send(command);
+    const code = await view.closeCode();
+    assert(code === 1008, `${command.method}: close code ${code}`);
+  }
   await new Promise((r) => setTimeout(r, 2000));
   const after = await evaluate(cdp, sessionId, 'location.href');
   const title = await evaluate(cdp, sessionId, 'document.title');
