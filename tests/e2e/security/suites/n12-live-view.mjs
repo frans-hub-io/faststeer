@@ -10,7 +10,9 @@ const auth = { Authorization: `Bearer ${env.token}` };
 
 async function evaluate(cdp, sessionId, expression) {
   const res = await cdp.send('Runtime.evaluate', { expression, returnByValue: true }, sessionId);
-  assert(!res.error && !res.result.exceptionDetails, `evaluate: ${res.error?.message ?? JSON.stringify(res.result.exceptionDetails).slice(0, 120)}`);
+  if (res.error || res.result.exceptionDetails) {
+    throw new Error(`evaluate: ${res.error?.message ?? JSON.stringify(res.result.exceptionDetails).slice(0, 120)}`);
+  }
   return res.result.result.value;
 }
 
@@ -24,9 +26,12 @@ await step('FS-N12 the live view socket refuses a request without a token', asyn
   assert(!res.upgraded && res.status === 401, `status ${res.status}`);
 });
 
-await step('FS-N12 the live view socket refuses the session token, which grants no viewing', async () => {
-  const res = await upgrade(baseUrl, `/api/v1/sessions/${session.id}/screencast`, { Authorization: `Bearer ${session.token}` });
-  assert(!res.upgraded && [401, 403, 404].includes(res.status), `status ${res.status}`);
+await step('FS-N12 the live view socket refuses the session token with close 4403 after the upgrade, which grants no viewing', async () => {
+  const view = await Screencast.connect(WebSocket, baseUrl, session.id, { Authorization: `Bearer ${session.token}` });
+  const code = await view.closeCode();
+  assert(code === 4403, `close code ${code}`);
+  assert(view.frames.length === 0, 'the session token received frames');
+  assert(!view.texts.some((t) => t.type === 'targets' || t.type === 'frame'), 'the session token received a page list or a frame header');
 });
 
 await step('FS-N12 a CDP session delivers JPEG frames to the owner', async () => {
@@ -56,11 +61,11 @@ await step('FS-N12 a CDP command on the live view socket closes it with 1008 and
   assert(title !== 'fs-n12', 'the page title was changed through the live view socket');
 });
 
-await step('FS-N12 an oversized select message closes the socket with 1008', async () => {
+await step('FS-N12 an oversized select message closes the socket with 1009', async () => {
   const view = await Screencast.connect(WebSocket, baseUrl, session.id, auth);
   view.send({ type: 'select', target: 'x'.repeat(2048) });
   const code = await view.closeCode();
-  assert(code === 1008, `close code ${code}`);
+  assert(code === 1009, `close code ${code}`);
 });
 
 await step('FS-N12 a malformed message closes the socket with 1008', async () => {

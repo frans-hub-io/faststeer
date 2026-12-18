@@ -321,9 +321,8 @@ for suite in $SUITES; do
     printf 'dry-run: bash %s\n' "$script"
     continue
   fi
-  if bash "$script" 2>&1 | tee "$OUT_DIR/$suite.tap"; then
-    :
-  fi
-  summarize "$OUT_DIR/$suite.tap" || status=1
+  suite_status=0
+  bash "$script" 2>&1 | tee "$OUT_DIR/$suite.tap" || suite_status=${PIPESTATUS[0]}
+  summarize "$OUT_DIR/$suite.tap" "$suite_status" || status=1
 done
 exit "$status"

@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import http from 'node:http';
+import { basename } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 export { sleep };
@@ -58,7 +59,16 @@ export function assert(cond, message) {
   if (!cond) throw new Error(message);
 }
 
+let finished = false;
+
+process.on('exit', (code) => {
+  if (finished) return;
+  console.log(`not ok - ${basename(process.argv[1] ?? 'suite')} stopped before finishing (exit status ${code})`);
+  process.exitCode = 1;
+});
+
 export function finish() {
+  finished = true;
   if (failures > 0) {
     console.log(`# ${failures} check(s) failed`);
     process.exitCode = 1;

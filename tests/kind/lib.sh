@@ -182,11 +182,15 @@ dump_node_capacity() {
 }
 
 summarize() {
-  local file=$1 total ok bad skipped
+  local file=$1 suite_status=${2:-0} total ok bad skipped
   total=$(grep -Ec '^(ok|not ok) ' "$file" || true)
   ok=$(grep -Ec '^ok ' "$file" || true)
   bad=$(grep -Ec '^not ok ' "$file" || true)
   skipped=$(grep -Ec '^ok .*# SKIP' "$file" || true)
   printf '== %s checks, %s ok (%s skipped), %s not ok\n' "$total" "$ok" "$skipped" "$bad"
+  if [ "$suite_status" != "0" ]; then
+    printf '== the suite script exited with status %s\n' "$suite_status"
+    return 1
+  fi
   [ "$bad" = "0" ]
 }
