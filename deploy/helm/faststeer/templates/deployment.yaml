@@ -28,6 +28,12 @@ spec:
         {{- end }}
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if and .Values.tokens.static (not .Values.tokens.existingSecret) }}
+        checksum/tokens: {{ dict "key" .Values.tokens.key "static" .Values.tokens.static | toJson | sha256sum }}
+        {{- end }}
+        {{- if and .Values.postgres.url (not .Values.postgres.existingSecret) }}
+        checksum/postgres: {{ dict "key" .Values.postgres.secretKey "url" .Values.postgres.url | toJson | sha256sum }}
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

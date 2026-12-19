@@ -195,3 +195,48 @@ tests:
           content:
             name: FASTSTEER_SESSION_SEAL_KEY_FILE
             value: /etc/faststeer/seal/key
+
+  - it: rolls the broker when the static tokens change
+    template: templates/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["checksum/tokens"]
+          value: b347312a2341a8d08abdc2029758cd0bedc1f85f528aa76d4f9a124d5e6111dd
+      - notExists:
+          path: spec.template.metadata.annotations["checksum/postgres"]
+
+  - it: changes the tokens checksum when a token is added or removed
+    template: templates/deployment.yaml
+    set:
+      tokens.static:
+        - ci:admin:sha256:5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8
+        - bot:viewer:sha256:6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["checksum/tokens"]
+          value: 88e1bc84d2b611299dca1c52d37c3a47a1ee69baa2344ad33369719a4c358f63
+
+  - it: has no tokens checksum for a secret the chart does not render
+    template: templates/deployment.yaml
+    set:
+      tokens.static: []
+      tokens.existingSecret: mine
+    asserts:
+      - notExists:
+          path: spec.template.metadata.annotations["checksum/tokens"]
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: tokens
+            secret:
+              secretName: mine
+              defaultMode: 288
+
+  - it: rolls the broker when the inline PostgreSQL URL changes
+    template: templates/deployment.yaml
+    set:
+      postgres.url: postgres://faststeer@db.example.com/faststeer
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["checksum/postgres"]
+          value: 93572f978a42864808d6dbf6f70c3abac68107cc255e384c4cfb9f421ed4cbdf

@@ -31,7 +31,36 @@ so it ends when that replica's drain ends; an explicit CDP session lives on in i
 another replica with the same token. Plan upgrades for quiet periods, or raise `shutdownGraceSeconds`.
 
 Changing `config` or `teams` in the values changes the broker's ConfigMap, and the chart's checksum annotation rolls
-the Deployment.
+the Deployment. Changing `tokens.static` or an inline `postgres.url` does the same through checksums of the Secrets the
+chart renders. Secrets that you manage yourself are different: see [Rotate secrets](#rotate-secrets).
+
+## Rotate secrets
+
+The broker reads its static tokens, the OIDC client secret, the PostgreSQL URL and the session seal key when it starts.
+
+- **Secrets the chart renders** (`tokens.static`, `postgres.url`): change the value and run `helm upgrade`. The
+  Deployment rolls, and a token you removed stops working when the rollout has finished:
+
+    ```sh
+    kubectl -n faststeer rollout status deploy/faststeer --timeout=600s
+    ```
+
+- **Secrets you manage yourself** (`tokens.existingSecret`, `oidc.existingSecret`, `postgres.existingSecret`,
+  `sessionSeal.existingSecret`): Helm does not see their content, so changing them does not roll the broker. Update the
+  Secret, then restart the broker and wait for the rollout:
+
+    ```sh
+    kubectl -n faststeer rollout restart deploy/faststeer
+    kubectl -n faststeer rollout status deploy/faststeer --timeout=600s
+    ```
+
+    Until the last old replica has stopped, it still accepts a token you removed. When you revoke a token because it
+    leaked, restart at once.
+
+The FastProof token (`fastproof.existingSecret`) is the exception: the broker reads it on every push, so a rotated
+Secret takes effect without a restart. A rollout drains sessions as described above, so restart in a quiet period
+unless you are revoking a token. Rotating the seal key has its own effect on running sessions: see
+[Session seal key](#session-seal-key).
 
 ## Add or retire a Playwright version
 

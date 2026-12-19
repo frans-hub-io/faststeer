@@ -109,6 +109,7 @@ Pin images by digest: set `image.digest`, give every browser image an `@sha256:`
 3. Restrict `networkPolicy.broker.ingressFrom` to your ingress namespaces and set `config.server.trustedProxies`.
 4. Pin images by digest.
 5. Keep session tokens out of access logs in front of the broker; see [CDP and agents](clients.md#keep-tokens-out-of-logs).
-6. Prefer OIDC; rotate static tokens.
+6. Prefer OIDC; rotate static tokens, and restart the broker after you change a Secret you manage yourself
+   ([Rotate secrets](upgrade.md#rotate-secrets)).
 7. Give each team the narrowest egress allow-list that works.
 8. Send audit and application logs to a store with the access control you use for other security events.

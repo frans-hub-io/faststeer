@@ -104,7 +104,10 @@ access:
   that holds group names for `access.bindings`.
 - **Managed API tokens.** Signed-in users create tokens in the web interface, for CI jobs and agents.
 - **Static tokens.** `tokens.static` takes entries of the form `<name>:<role>:sha256:<hex digest>` (or
-  `tokens.existingSecret` with the same lines). Use them for bootstrap and automation, and rotate them.
+  `tokens.existingSecret` with the same lines). Use them for bootstrap and automation, and rotate them. The broker
+  reads them when it starts: a change to `tokens.static` rolls the broker on `helm upgrade`, while after a change to
+  `tokens.existingSecret` you restart it yourself (`kubectl -n faststeer rollout restart deploy/faststeer`). A removed
+  token is accepted until the rollout has finished; see [Rotate secrets](upgrade.md#rotate-secrets).
 
 ## Usage
 

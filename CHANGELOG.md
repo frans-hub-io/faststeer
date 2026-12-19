@@ -7,6 +7,14 @@ may change between minor versions; the release notes say how.
 
 ## [Unreleased]
 
+### Fixed
+
+- A change to `tokens.static` (or to an inline `postgres.url`) now rolls the broker on `helm upgrade`, so a removed
+  static token stops working when the rollout finishes. Before, the broker kept the tokens it had read at start until
+  it was restarted. Secrets you manage yourself (`tokens.existingSecret` and the other `existingSecret` values) still
+  need `kubectl rollout restart`, as the new section
+  [Rotate secrets](https://faststeer.franshub.io/upgrade/#rotate-secrets) explains.
+
 ## [0.1.0] - 2026-12-19
 
 First release of FastSteer, a Kubernetes-native browser session broker for Playwright tests and AI agents.

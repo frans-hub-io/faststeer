@@ -37,6 +37,10 @@ tokens:
   existingSecret: faststeer-tokens
 ```
 
+`faststeer-tokens` holds the static tokens, one `<name>:<role>:sha256:<hex digest>` line each, under the key `tokens`
+(see [Teams and quotas](teams.md#sign-in-and-tokens)). The broker reads it when it starts, so restart the broker after
+you change it: see [Rotate secrets](upgrade.md#rotate-secrets).
+
 ## Sessions namespace
 
 Session pods run in a namespace of their own. Set `sessions.namespace`, and `sessions.createNamespace` to let the
