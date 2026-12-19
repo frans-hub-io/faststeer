@@ -9,8 +9,8 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
-    "@playwright/mcp": "0.0.86",
-    "playwright-core": "1.65.1",
-    "puppeteer-core": "26.0.0"
+    "@playwright/mcp": "0.0.87",
+    "playwright-core": "1.65.2",
+    "puppeteer-core": "26.2.0"
   }
 }
