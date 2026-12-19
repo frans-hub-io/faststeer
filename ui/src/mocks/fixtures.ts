@@ -127,7 +127,7 @@ export function initialTeams(): TeamInfo[] {
 }
 
 export const INFO: Info = {
-  version: '0.1.0',
+  version: '0.1.1',
   playwright: {
     supported: ['1.63', '1.64', '1.65'],
     browsers: { '1.63': ['chromium', 'firefox', 'webkit'], '1.64': ['chromium', 'firefox', 'webkit'], '1.65': ['chromium', 'firefox', 'webkit'] },
