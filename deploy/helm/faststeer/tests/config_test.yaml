@@ -192,7 +192,7 @@ tests:
       image.digest: "sha256:0000000000000000000000000000000000000000000000000000000000000001"
     asserts:
       - failedTemplate:
-          errorPattern: faststeer-playwright-server:1.65.1" has no @sha256 digest
+          errorPattern: faststeer-playwright-server:1.65.1-0.1.0" has no @sha256 digest
 
   - it: accepts digest-pinned images when digests are required
     template: templates/validate.yaml
@@ -202,7 +202,7 @@ tests:
       config.playwright.versions:
         - minor: "1.65"
           image: mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579
-          serverImage: docker.io/franshub/faststeer-playwright-server:1.65.1@sha256:0000000000000000000000000000000000000000000000000000000000000002
+          serverImage: docker.io/franshub/faststeer-playwright-server:1.65.1-0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000002
     asserts:
       - hasDocuments:
           count: 0

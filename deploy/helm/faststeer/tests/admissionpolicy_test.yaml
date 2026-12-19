@@ -84,7 +84,7 @@ tests:
           pattern: 'docker.io/franshub/faststeer:0.1.0'
       - matchRegex:
           path: spec.variables[0].expression
-          pattern: 'faststeer-playwright-server:1.65.1'
+          pattern: 'faststeer-playwright-server:1.65.1-0.1.0'
       - matchRegex:
           path: spec.variables[0].expression
           pattern: 'headless-shell:159'
