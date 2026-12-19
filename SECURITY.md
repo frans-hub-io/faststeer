@@ -13,7 +13,12 @@ advisory unless you prefer otherwise. Please give us reasonable time to release 
 
 ## Supported versions
 
-FastSteer is in early development. Security fixes go into the latest release.
+| Version | Supported |
+|---|---|
+| 0.1.x | yes |
+
+Security fixes go into the latest release of the newest minor version. Releases are signed; see
+[Releases and verification](https://faststeer.franshub.io/releases/) to check what you install.
 
 ## Principles
 
