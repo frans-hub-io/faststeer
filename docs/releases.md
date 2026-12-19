@@ -21,8 +21,8 @@ GitHub release list the digests.
 ## Verify the signatures
 
 Images, the chart and `SHA256SUMS` are signed with [Sigstore](https://www.sigstore.dev/) keyless signing. The
-signature names the release workflow and the tag that ran it. With [cosign](https://docs.sigstore.dev/cosign/) 2.4 or
-newer:
+signature names the release workflow and the tag that ran it. With [cosign](https://docs.sigstore.dev/cosign/) 3.x
+(cosign 2.x does not find signatures made by cosign 3):
 
 ```sh
 VERSION=0.1.0
