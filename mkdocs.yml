@@ -1,23 +1,31 @@
 site_name: FastSteer
-site_description: Kubernetes-native browser session broker for Playwright tests and AI agents
+site_description: Kubernetes-native browser session broker that gives Playwright tests and AI agents a fresh, governed browser pod per session in your own cluster
 site_url: https://faststeer.franshub.io/
 repo_url: https://github.com/frans-hub-io/faststeer
 repo_name: frans-hub-io/faststeer
 edit_uri: edit/main/docs/
 copyright: FastSteer by <a href="https://franshub.io/">FransHub</a> is licensed under the Apache License 2.0
 docs_dir: docs
+exclude_docs: |
+  tools/
+  overrides/
 site_dir: site
 strict: true
 
 theme:
   name: material
+  custom_dir: docs/overrides
   language: en
   palette:
     - scheme: slate
+      primary: custom
+      accent: custom
       toggle:
         icon: material/brightness-4
         name: Switch to light mode
     - scheme: default
+      primary: custom
+      accent: custom
       toggle:
         icon: material/brightness-7
         name: Switch to dark mode
@@ -26,9 +34,9 @@ theme:
   font: false
   features:
     - navigation.path
-    - navigation.indexes
     - navigation.top
     - navigation.footer
+    - navigation.indexes
     - search.suggest
     - search.highlight
     - content.code.copy
@@ -52,6 +60,12 @@ extra:
       link: https://hub.docker.com/r/franshub/faststeer
       name: franshub/faststeer on Docker Hub
 
+extra_css:
+  - stylesheets/brand-tokens.css
+  - stylesheets/fonts.css
+  - stylesheets/mkdocs-material.css
+  - stylesheets/faststeer.css
+
 markdown_extensions:
   - admonition
   - attr_list
@@ -61,6 +75,9 @@ markdown_extensions:
   - tables
   - toc:
       permalink: true
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
   - pymdownx.details
   - pymdownx.highlight:
       anchor_linenums: true
@@ -75,9 +92,6 @@ validation:
     anchors: warn
     unrecognized_links: warn
 
-exclude_docs: |
-  tools/
-
 nav:
   - Home: index.md
   - Getting started: getting-started.md
@@ -85,20 +99,23 @@ nav:
   - Clients:
       - Playwright: playwright.md
       - CDP and agents: clients.md
-      - MCP: mcp.md
-  - Operate:
-      - Install: install.md
+      - MCP server: mcp.md
+  - Teams and security:
       - Teams and quotas: teams.md
       - Egress and CNIs: egress.md
       - Live view: live-view.md
       - Audit: audit.md
-      - Metrics and dashboard: metrics.md
-      - FastProof integration: fastproof.md
-      - Upgrade: upgrade.md
-      - Sizing: sizing.md
-      - Limits: limits.md
-  - Security model: security-model.md
-  - Migration: migration.md
+      - Security model: security-model.md
   - Reference:
       - API reference: api.md
       - Error codes: errors.md
+      - Limits: limits.md
+      - Metrics and dashboard: metrics.md
+  - Operations:
+      - Install: install.md
+      - Upgrade: upgrade.md
+      - Sizing: sizing.md
+      - Releases and verification: releases.md
+      - FastProof integration: fastproof.md
+      - Migration: migration.md
+  - Release notes: release-notes.md
