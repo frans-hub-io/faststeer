@@ -26,6 +26,8 @@ may change between minor versions; the release notes say how.
   calls ask before it.
 - A request body over 256 KiB on `/mcp` gets the documented JSON error `413 payload_too_large` with `details.limit`,
   instead of a plain-text answer.
+- Sessions keep their `readyAt` once they end. Ended Playwright sessions showed `readyAt: null`, because the pod of an
+  ending session is no longer Ready.
 
 ## [0.1.0] - 2026-12-19
 

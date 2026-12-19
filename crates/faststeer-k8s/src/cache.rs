@@ -259,6 +259,9 @@ impl Cache {
                 ch.warm_changed = true;
                 let mut next = self.pods_init.take().unwrap_or_default();
                 let old = std::mem::take(&mut self.live);
+                for (id, n) in next.iter_mut() {
+                    keep_ready_at(old.get(id), n);
+                }
                 for (id, n) in &next {
                     if old.get(id).is_none_or(|o| o.record != n.record) {
                         ch.events.push(SessionEvent::Upserted(n.record.clone()));
@@ -313,10 +316,11 @@ impl Cache {
                 {
                     ch.warm_changed = true;
                 }
-                if let Some((id, e)) = self.entry_from(pod)
+                if let Some((id, mut e)) = self.entry_from(pod)
                     && !self.ended_uid(&e.record.pod_uid)
                     && !self.ended_id(&id, &e.record.pod_uid)
                 {
+                    keep_ready_at(self.live.get(&id), &mut e);
                     // K-04: the first pod seen for an id stays the session; a later pod with
                     // the same id (another UID) is someone else's.
                     if let Some(have) = self.live.get(&id)
@@ -363,6 +367,7 @@ impl Cache {
                         .get(&id)
                         .is_none_or(|o| o.record.pod_uid == e.record.pod_uid);
                     if same && !self.ended_uid(&e.record.pod_uid) {
+                        keep_ready_at(self.live.get(&id), &mut e);
                         self.live.remove(&id);
                         e.local = false;
                         ch.gone.push(id);
@@ -613,6 +618,18 @@ fn deletion_requested_at(pod: &k8s_openapi::api::core::v1::Pod) -> Option<DateTi
     Some(at - chrono::Duration::seconds(grace))
 }
 
+/// A pod that stops being Ready (its session ends) no longer tells when it became ready: the
+/// record read from it keeps the time of the record it replaces, for the same pod.
+pub(crate) fn keep_ready_at(prev: Option<&Entry>, e: &mut Entry) {
+    if e.record.ready_at.is_none()
+        && let Some(p) = prev
+        && p.record.pod_uid == e.record.pod_uid
+        && let Some(t) = p.record.ready_at
+    {
+        Arc::make_mut(&mut e.record).ready_at = Some(t);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -687,6 +704,64 @@ mod tests {
         );
         assert!(c.insert_created(pa).is_none());
         assert_eq!(c.ended.len(), 2);
+    }
+
+    /// 0.1.0 acceptance: ended Playwright sessions showed `readyAt: null`, because the pod of an
+    /// ending session is no longer Ready and its record was read from that pod alone.
+    #[test]
+    fn ready_at_survives_the_end_of_the_session() {
+        let now = Utc::now();
+        let at = "2026-12-19T10:00:05Z";
+        let with_status = |p: &Pod, v: serde_json::Value| {
+            let mut p = p.clone();
+            p.status = Some(serde_json::from_value(v).unwrap());
+            p
+        };
+        let (a, pa) = pod("ua");
+        let ready = with_status(
+            &pa,
+            json!({"phase": "Running", "podIP": "198.51.100.9",
+                "conditions": [{"type": "Ready", "status": "True", "lastTransitionTime": at}]}),
+        );
+        let mut ending = with_status(
+            &pa,
+            json!({"phase": "Running", "podIP": "198.51.100.9",
+                "conditions": [{"type": "Ready", "status": "False", "lastTransitionTime": "2026-12-19T10:01:00Z"}]}),
+        );
+        ending.metadata.deletion_timestamp =
+            Some(serde_json::from_value(json!("2026-12-19T10:01:00Z")).unwrap());
+        let expected: DateTime<Utc> = at.parse().unwrap();
+
+        let mut c = Cache::default();
+        c.apply_pod_event(Event::Apply(ready.clone()), now);
+        assert_eq!(c.live[&a].record.ready_at, Some(expected));
+        let ch = c.apply_pod_event(Event::Apply(ending.clone()), now);
+        assert_eq!(kinds(&ch), vec![("upserted", SessionState::Ending)]);
+        assert_eq!(c.live[&a].record.ready_at, Some(expected));
+
+        c.apply_pod_event(Event::Init, now);
+        c.apply_pod_event(Event::InitApply(ending.clone()), now);
+        c.apply_pod_event(Event::InitDone, now);
+        assert_eq!(c.live[&a].record.ready_at, Some(expected), "after a relist");
+
+        let ch = c.apply_pod_event(Event::Delete(ending), now);
+        assert_eq!(ch.events[0].record().ready_at, Some(expected));
+        assert_eq!(c.ended.back().unwrap().ready_at, Some(expected));
+
+        // Another pod with the same id does not inherit it.
+        let (_, pb) = pod("ub");
+        let mut e = Entry {
+            record: Arc::new(try_record_from_pod(&pb).unwrap()),
+            pod: Arc::new(pb),
+            local: false,
+        };
+        let prev = Entry {
+            record: Arc::new(try_record_from_pod(&ready).unwrap()),
+            pod: Arc::new(ready),
+            local: false,
+        };
+        keep_ready_at(Some(&prev), &mut e);
+        assert_eq!(e.record.ready_at, None);
     }
 
     #[test]

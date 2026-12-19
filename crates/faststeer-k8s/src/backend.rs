@@ -770,7 +770,7 @@ impl KubeBackend {
     /// Applies a pod returned by this replica's own write, unless the watch already delivered
     /// a newer version.
     fn apply_own_write(&self, pod: Pod) {
-        let Ok(rec) = try_record_from_pod(&pod) else {
+        let Ok(mut rec) = try_record_from_pod(&pod) else {
             return;
         };
         let event = {
@@ -778,7 +778,13 @@ impl KubeBackend {
             let Some(e) = c.live.get_mut(&rec.spec.id) else {
                 return;
             };
-            if e.record.pod_uid != rec.pod_uid || !newer(&pod, &e.pod) || *e.record == rec {
+            if e.record.pod_uid != rec.pod_uid || !newer(&pod, &e.pod) {
+                return;
+            }
+            if rec.ready_at.is_none() {
+                rec.ready_at = e.record.ready_at;
+            }
+            if *e.record == rec {
                 return;
             }
             let rec = Arc::new(rec);
