@@ -20,6 +20,12 @@ may change between minor versions; the release notes say how.
   reports such an address change to the requests in flight. The init container of a CDP pod now waits until no address
   is tentative and the addresses and links have stayed the same for half a second (at most 10 seconds) before the
   browser starts. The chart's admission policy allows the new arguments of that init container.
+- `end_session` (MCP) and `DELETE /api/v1/sessions/{id}` answer once the end is recorded, so the session reads
+  `ending` right after, not `ready`, until its pod is gone and it reads `ended`.
+- `end_session` carries `destructiveHint: true` (and `idempotentHint: true`), so MCP clients that confirm destructive
+  calls ask before it.
+- A request body over 256 KiB on `/mcp` gets the documented JSON error `413 payload_too_large` with `details.limit`,
+  instead of a plain-text answer.
 
 ## [0.1.0] - 2026-12-19
 

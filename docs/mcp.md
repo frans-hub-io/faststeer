@@ -123,7 +123,8 @@ const { structuredContent: session } = await client.callTool({ name: 'create_ses
 Each tool runs the same code as its REST route, so it needs exactly that route's permission in the team and obeys the
 same quotas, queues and limits. Results are JSON objects (`structuredContent`). `list_browsers`, `list_sessions` and
 `get_session` are read-only; `create_session` and `end_session` change state, so a client that asks before such calls
-asks here.
+asks here. `end_session` is also marked destructive (`destructiveHint`), so clients that confirm only destructive calls
+ask before it.
 
 | Tool | Does | Permission | REST equivalent |
 |---|---|---|---|
@@ -207,7 +208,9 @@ The answer is one [session](api.md#sessionview): state, team, owner, browser, li
 {"sessionId": "<session id>"}
 ```
 
-The answer is `{"ended": true}`. The pod is removed; when its owner ends a session, its end reason is `ended_by_user`.
+The answer is `{"ended": true}`, once the end is recorded: from then on `get_session` shows the session as `ending`
+until its pod is gone a few seconds later, and then as `ended`. Ending a session that has already ended answers the
+same. When its owner ends a session, its end reason is `ended_by_user`.
 
 ## Errors
 

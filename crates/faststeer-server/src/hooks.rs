@@ -480,37 +480,26 @@ impl ServerHooks {
         self.end_after(None, e);
     }
 
+    /// Ends a session and returns once the backend has recorded the end, so that the session
+    /// reads `ending` (or `ended`) right after: `DELETE /api/v1/sessions/{id}` and the MCP tool
+    /// `end_session`. Metrics and `session.end` follow as with [`Self::end_session`].
+    pub async fn end_session_now(&self, e: SessionEnd) {
+        let backend = self.backend.clone();
+        let platform = self.platform.clone();
+        let events = self.events.clone();
+        let task = self
+            .tasks
+            .spawn(finish_end(backend, platform, events, None, e));
+        let _ = task.await;
+    }
+
     /// Records `first` (the detach of the closing connection), then ends the session, in one
     /// task so the audit lines keep their order.
     fn end_after(&self, first: Option<(Actor, AuditRecord)>, e: SessionEnd) {
         let backend = self.backend.clone();
         let platform = self.platform.clone();
         let events = self.events.clone();
-        self.spawn(async move {
-            if let Some((actor, rec)) = first {
-                record(&platform, &events, &actor, rec).await;
-            }
-            if !e.already_ended
-                && let Err(err) = backend.end(&e.id, e.reason, e.by.as_ref()).await
-            {
-                tracing::warn!(session_id = %e.id, reason = %e.reason, error = %err, "ending the session failed");
-            }
-            let seconds = e.created.elapsed().as_secs_f64();
-            metrics::counter!(m::SESSIONS_ENDED_TOTAL, "team" => e.team.as_str().to_string(), "kind" => e.kind.as_str(), "reason" => e.reason.as_str())
-                .increment(1);
-            metrics::histogram!(m::SESSION_DURATION_SECONDS, "team" => e.team.as_str().to_string(), "kind" => e.kind.as_str())
-                .record(seconds);
-            tracing::info!(session_id = %e.id, team = %e.team, reason = %e.reason, "session ended");
-            let rec = AuditRecord::session_end(
-                &e.team,
-                &e.id,
-                e.reason,
-                e.message.as_deref(),
-                e.by.as_ref().map(|o| o.name.as_str()),
-                seconds,
-            );
-            record(&platform, &events, &e.actor, rec).await;
-        });
+        self.spawn(finish_end(backend, platform, events, first, e));
     }
 
     fn actor_of(&self, c: &ConnInfo) -> Actor {
@@ -523,6 +512,40 @@ impl ServerHooks {
                 roles: String::new(),
             })
     }
+}
+
+/// The end of a session: `first` (the detach of the closing connection), the backend call, the
+/// metrics and `session.end`, in this order.
+async fn finish_end(
+    backend: Arc<dyn SessionBackend>,
+    platform: Arc<Platform>,
+    events: Arc<SessionEvents>,
+    first: Option<(Actor, AuditRecord)>,
+    e: SessionEnd,
+) {
+    if let Some((actor, rec)) = first {
+        record(&platform, &events, &actor, rec).await;
+    }
+    if !e.already_ended
+        && let Err(err) = backend.end(&e.id, e.reason, e.by.as_ref()).await
+    {
+        tracing::warn!(session_id = %e.id, reason = %e.reason, error = %err, "ending the session failed");
+    }
+    let seconds = e.created.elapsed().as_secs_f64();
+    metrics::counter!(m::SESSIONS_ENDED_TOTAL, "team" => e.team.as_str().to_string(), "kind" => e.kind.as_str(), "reason" => e.reason.as_str())
+        .increment(1);
+    metrics::histogram!(m::SESSION_DURATION_SECONDS, "team" => e.team.as_str().to_string(), "kind" => e.kind.as_str())
+        .record(seconds);
+    tracing::info!(session_id = %e.id, team = %e.team, reason = %e.reason, "session ended");
+    let rec = AuditRecord::session_end(
+        &e.team,
+        &e.id,
+        e.reason,
+        e.message.as_deref(),
+        e.by.as_ref().map(|o| o.name.as_str()),
+        seconds,
+    );
+    record(&platform, &events, &e.actor, rec).await;
 }
 
 /// Records an audit event through the platform and keeps it in the session's event ring.

@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::Router;
+use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::request::Parts;
 use axum::middleware::{self, Next};
@@ -92,6 +93,8 @@ struct ToolSpec {
     description: &'static str,
     schema: fn() -> Value,
     read_only: bool,
+    /// Ends something that cannot be brought back (MCP `destructiveHint`).
+    destructive: bool,
 }
 
 fn schema<T: JsonSchema>() -> Value {
@@ -103,30 +106,35 @@ const TOOLS: &[ToolSpec] = &[
         name: "list_browsers",
         description: "Browsers this FastSteer offers: Playwright versions, the CDP browser and its version, and the teams you may create sessions in.",
         schema: schema::<NoArgs>,
+        destructive: false,
         read_only: true,
     },
     ToolSpec {
         name: "create_session",
         description: "Starts a Chromium session for CDP clients (Puppeteer, Playwright connectOverCDP, browser agents) and waits until it is ready. Returns sessionId, cdpWebSocketUrl (carries the session token: treat it as a secret), viewUrl and expiresAt.",
         schema: schema::<CreateArgs>,
+        destructive: false,
         read_only: false,
     },
     ToolSpec {
         name: "list_sessions",
         description: "Sessions of the teams you may read, newest first.",
         schema: schema::<ListArgs>,
+        destructive: false,
         read_only: true,
     },
     ToolSpec {
         name: "get_session",
         description: "One session by id.",
         schema: schema::<SessionArgs>,
+        destructive: false,
         read_only: true,
     },
     ToolSpec {
         name: "end_session",
         description: "Ends a session (yours, or one you may end in your team).",
         schema: schema::<SessionArgs>,
+        destructive: true,
         read_only: false,
     },
 ];
@@ -143,6 +151,11 @@ pub fn tools() -> Vec<Tool> {
             let mut tool = Tool::new(t.name, t.description, Arc::new(schema));
             tool.annotations = Some(if t.read_only {
                 ToolAnnotations::new().read_only(true)
+            } else if t.destructive {
+                ToolAnnotations::new()
+                    .read_only(false)
+                    .destructive(true)
+                    .idempotent(true)
             } else {
                 ToolAnnotations::new().read_only(false).destructive(false)
             });
@@ -296,7 +309,7 @@ impl McpServer {
                     ROUTE,
                     remote,
                 )?;
-                sessions::end_with(s, &acc);
+                sessions::end_with(s, &acc).await;
                 Ok(json!({"ended": true}))
             }
             other => Err(ErrorReply::bad_field(
@@ -357,9 +370,38 @@ async fn guard(State(s): State<AppState>, req: Request, next: Next) -> Response 
     match s.platform.authenticate(&parts.headers, &parts.method).await {
         Ok(a) => {
             parts.extensions.insert(a);
-            next.run(Request::from_parts(parts, body)).await
+            match read_body(&parts.headers, body).await {
+                Ok(body) => next.run(Request::from_parts(parts, body)).await,
+                Err(r) => refusal::json(&r),
+            }
         }
         Err(e) => refusal::json(&refusal::from_platform(&e)),
+    }
+}
+
+/// The request body, read up to [`limits::MCP_BODY`] here so that a larger one gets the
+/// uniform `413 payload_too_large` (rmcp would answer in plain text).
+async fn read_body(headers: &axum::http::HeaderMap, body: Body) -> Result<Body, ErrorReply> {
+    let limit = limits::MCP_BODY.default;
+    let declared = headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    if declared.is_some_and(|n| n > limit) {
+        return Err(ErrorReply::payload_too_large(limit));
+    }
+    match axum::body::to_bytes(body, usize::try_from(limit).unwrap_or(usize::MAX)).await {
+        Ok(bytes) => Ok(Body::from(bytes)),
+        Err(e) => {
+            if e.into_inner().is::<http_body_util::LengthLimitError>() {
+                Err(ErrorReply::payload_too_large(limit))
+            } else {
+                Err(ErrorReply::bad_field(
+                    "body",
+                    "the request body could not be read",
+                ))
+            }
+        }
     }
 }
 

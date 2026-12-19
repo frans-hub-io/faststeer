@@ -610,12 +610,13 @@ pub async fn delete_one(
 
 async fn delete_inner(s: &AppState, parts: &Parts, id: &str) -> Result<StatusCode, ErrorReply> {
     let a = access(s, parts, id, SessionAction::End).await?;
-    Ok(end_with(s, &a))
+    Ok(end_with(s, &a).await)
 }
 
 /// Ends the session of an authorised `End` access: `204` when it has already ended, `202`
-/// otherwise.
-pub fn end_with(s: &AppState, a: &SessionAccess) -> StatusCode {
+/// otherwise. Returns once the backend has recorded the end, so the session reads `ending` (or
+/// `ended`) from then on.
+pub async fn end_with(s: &AppState, a: &SessionAccess) -> StatusCode {
     let r = &a.record;
     match r.state {
         SessionState::Ended => return StatusCode::NO_CONTENT,
@@ -641,17 +642,19 @@ pub fn end_with(s: &AppState, a: &SessionAccess) -> StatusCode {
         ),
     };
     let age = (Utc::now() - r.created_at).to_std().unwrap_or_default();
-    s.hooks.end_session(SessionEnd {
-        id: r.spec.id.clone(),
-        team: r.spec.team.clone(),
-        kind: r.spec.kind,
-        actor: a.actor.clone(),
-        created: Instant::now().checked_sub(age).unwrap_or_else(Instant::now),
-        reason,
-        by: Some(by),
-        message: None,
-        already_ended: false,
-    });
+    s.hooks
+        .end_session_now(SessionEnd {
+            id: r.spec.id.clone(),
+            team: r.spec.team.clone(),
+            kind: r.spec.kind,
+            actor: a.actor.clone(),
+            created: Instant::now().checked_sub(age).unwrap_or_else(Instant::now),
+            reason,
+            by: Some(by),
+            message: None,
+            already_ended: false,
+        })
+        .await;
     StatusCode::ACCEPTED
 }
 

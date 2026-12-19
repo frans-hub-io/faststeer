@@ -99,6 +99,16 @@ async fn tools_through_an_rmcp_client() {
             "list_sessions"
         ]
     );
+    for t in c.list_all_tools().await.unwrap() {
+        let a = t.annotations.as_ref().unwrap();
+        let (read_only, destructive) = match t.name.as_ref() {
+            "end_session" => (false, Some(true)),
+            "create_session" => (false, Some(false)),
+            _ => (true, None),
+        };
+        assert_eq!(a.read_only_hint, Some(read_only), "{}", t.name);
+        assert_eq!(a.destructive_hint, destructive, "{}", t.name);
+    }
 
     let b = call(&c, "list_browsers", json!({})).await.unwrap();
     assert_eq!(b["playwright"], json!(["1.65"]));
@@ -217,6 +227,14 @@ async fn tools_through_an_rmcp_client() {
         .await
         .unwrap();
     assert_eq!(ended, json!({"ended": true}));
+    // The end is recorded before the answer: the session no longer reads `ready`.
+    let after = call(&c, "get_session", json!({"sessionId": id}))
+        .await
+        .unwrap();
+    assert!(
+        after["state"] == "ending" || after["state"] == "ended",
+        "{after}"
+    );
     m.app.state.hooks.idle().await;
     let end = m.app.audit_of("session.end");
     assert_eq!(end[0]["fields"]["detail"]["reason"], "ended_by_user");
@@ -282,7 +300,7 @@ async fn http_checks_before_rmcp() {
     assert_eq!(s, StatusCode::OK, "{body}");
     assert!(body.contains("faststeer"), "{body}");
     let big = format!("{{\"pad\":\"{}\"}}", "x".repeat(300 * 1024));
-    let (s, _, _) = app
+    let (s, h, body) = app
         .send(
             bearer(post(&big), CI_TOKEN)
                 .body(Body::from(big.clone()))
@@ -290,4 +308,34 @@ async fn http_checks_before_rmcp() {
         )
         .await;
     assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(h[header::CONTENT_TYPE], "application/json", "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["code"], "payload_too_large", "{body}");
+    assert_eq!(v["details"]["limit"], 256 * 1024);
+
+    // Without Content-Length (a streamed body) the limit holds as well.
+    let chunks = futures::stream::iter(
+        (0..40).map(|_| Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b' '; 8 * 1024]))),
+    );
+    let (s, _, body) = app
+        .send(
+            bearer(req("POST", "/mcp"), CI_TOKEN)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "application/json, text/event-stream")
+                .body(Body::from_stream(chunks))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    assert!(body.contains("\"payload_too_large\""), "{body}");
+
+    // A body within the limit still reaches rmcp.
+    let (s, _, body) = app
+        .send(
+            bearer(post(&init), CI_TOKEN)
+                .body(Body::from(init.clone()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
 }
