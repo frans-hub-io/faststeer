@@ -8,13 +8,16 @@
 
 ## Install with Helm
 
-The chart is published as an OCI artifact next to the images.
+The chart is published as a signed OCI artifact, `oci://ghcr.io/frans-hub-io/charts/faststeer`. The images are on
+Docker Hub (`docker.io/franshub/faststeer` and `docker.io/franshub/faststeer-playwright-server`) and mirrored to GHCR.
 
 ```sh
-helm install faststeer oci://registry-1.docker.io/franshub/faststeer \
+helm install faststeer oci://ghcr.io/frans-hub-io/charts/faststeer --version 0.1.0 \
   --namespace faststeer --create-namespace \
   --values values.yaml
 ```
+
+To check the signatures before you install, see [Releases and verification](releases.md).
 
 A minimal `values.yaml`:
 
@@ -60,8 +63,8 @@ The chart renders a guard on top of that. It is part of the admission policies b
 - With `brokerDeployers.users` or `brokerDeployers.groups` set, Deployments and ReplicaSets whose pods carry the
   broker's labels or run as its service account can be created or changed only by those identities. ReplicaSets are
   also accepted from the Deployment controller (`deploymentControllers`). Put the user or service account of your
-  Helm or GitOps deployer there. While the lists are empty this guard is not rendered, and the release notes warn
-  about it.
+  Helm or GitOps deployer there. While the lists are empty this guard is not rendered, and the chart's notes (printed
+  by `helm install` and `helm status`) warn about it.
 
 The default identities assume that the controller manager runs with per-controller service accounts
 (`--use-service-account-credentials`), as kubeadm, kind and most managed distributions do. Where it creates pods as
@@ -118,9 +121,16 @@ config:
 
 ## Image digests
 
-Set `image.digest` and give every Playwright `image`, `serverImage` and the CDP `image` an `@sha256:` suffix.
-`security.requireImageDigests: true` makes the chart refuse any image without one. Release builds use
-`values-release.yaml` from the chart, which switches that on.
+The published chart pins every image by digest in its default values: the broker (`image.digest`), the Playwright
+server image of each configured version, the Playwright and CDP browser images and the pre-pull tool image.
+`security.requireImageDigests: true` makes the chart refuse any image without an `@sha256:` suffix, so that an image
+you override must be pinned too. The chart's `values-release.yaml` switches it on and nothing else.
+
+The Playwright server images are tagged `<Playwright version>-<FastSteer version>`, for example
+`docker.io/franshub/faststeer-playwright-server:1.65.1-0.1.0`. A release never overwrites the tags of an earlier
+release. Each release publishes a server image for every Playwright version it supports (see the
+[release notes](release-notes.md)); to add one of them to `config.playwright.versions`, take its digest from the
+release notes or with `docker buildx imagetools inspect`, as [Upgrade](upgrade.md) shows.
 
 ## Verify the installation
 

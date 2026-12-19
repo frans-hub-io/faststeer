@@ -35,8 +35,8 @@ use tokio_util::sync::CancellationToken;
 
 const AGNHOST: &str = "registry.k8s.io/e2e-test-images/agnhost:2.53";
 const MISSING_IMAGE: &str = "registry.invalid/faststeer/missing:1";
-/// The CDP image pin of `21-stack.md` (two-week rule).
-const HEADLESS_SHELL: &str = "docker.io/chromedp/headless-shell:158.0.8127.37@sha256:8c574e39f0db5c1d9efe7c472c6e0fcfc1d91ac0be70eb1dead0f2d52cf104cc";
+/// The CDP image pin of the chart (`config.cdp.image`) and of `tests/kind/lib.sh` (`CDP_IMAGE`).
+const HEADLESS_SHELL: &str = "docker.io/chromedp/headless-shell:159.0.8154.59@sha256:61b560cea3966a0a935563cc1c4a17b92541bde7b75901301aef75576644d496";
 
 fn cluster_env() -> Option<(String, String)> {
     let path = std::env::var("FASTSTEER_TEST_KUBECONFIG")
@@ -485,7 +485,7 @@ async fn attach_idle_and_cdp(client: Client, ns: String, instance: String) {
     // A CDP session on the pinned headless shell.
     let mut c = cdp_spec("it", "alice@example.com");
     c.image.image = HEADLESS_SHELL.into();
-    c.image.version = "158".into();
+    c.image.version = "159".into();
     c.holder.pod_name = "faststeer-it2".into();
     if broker_image.is_none() {
         // No broker image, no forwarder: the session is refused, never started unauthenticated.

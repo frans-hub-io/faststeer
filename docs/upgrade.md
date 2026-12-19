@@ -2,7 +2,8 @@
 
 ## Before you start
 
-- Read the release notes of the version you move to.
+- Read the [release notes](release-notes.md) of the version you move to, and verify the release as
+  [Releases and verification](releases.md) shows.
 - Keep your `values.yaml` in version control and render the new chart with `helm template`, or compare it with the installed one.
 - Check `kubectl -n faststeer get deploy faststeer` and `GET /api/v1/info`: the broker should be ready and egress
   `enforced`.
@@ -12,7 +13,7 @@
 ## Upgrade the broker
 
 ```sh
-helm upgrade faststeer oci://registry-1.docker.io/franshub/faststeer \
+helm upgrade faststeer oci://ghcr.io/frans-hub-io/charts/faststeer \
   --namespace faststeer --version <new> --values values.yaml
 ```
 
@@ -35,7 +36,38 @@ the Deployment.
 ## Add or retire a Playwright version
 
 To support a new minor version, add an entry to `config.playwright.versions` with its `image` and `serverImage` (both
-by digest), and upgrade. The pre-pull DaemonSet pulls the images on every node first. Check
+by digest), and upgrade. Every FastSteer release publishes a Playwright server image for each version in its
+[release notes](release-notes.md), tagged `<Playwright version>-<FastSteer version>`. Take the digests like this:
+
+```sh
+docker buildx imagetools inspect docker.io/franshub/faststeer-playwright-server:1.64.1-0.1.0 \
+  --format '{{json .Manifest}}' | jq -r .digest
+docker buildx imagetools inspect mcr.microsoft.com/playwright:v1.64.1-noble --format '{{json .Manifest}}' | jq -r .digest
+```
+
+Helm replaces lists as a whole, so repeat the entries you keep. `helm show values
+oci://ghcr.io/frans-hub-io/charts/faststeer --version 0.1.0` prints the default entry with its digests.
+
+```yaml
+config:
+  playwright:
+    versions:
+      - minor: "1.65"
+        image: mcr.microsoft.com/playwright:v1.65.1-noble@sha256:<digest>
+        serverImage: docker.io/franshub/faststeer-playwright-server:1.65.1-0.1.0@sha256:<digest>
+        browsers: [chromium, firefox, webkit]
+        channels: [chromium, chromium-headless-shell]
+        runAsUser: 1001
+      - minor: "1.64"
+        image: mcr.microsoft.com/playwright:v1.64.1-noble@sha256:<digest>
+        serverImage: docker.io/franshub/faststeer-playwright-server:1.64.1-0.1.0@sha256:<digest>
+        browsers: [chromium, firefox, webkit]
+        channels: [chromium, chromium-headless-shell]
+        runAsUser: 1001
+```
+
+When you upgrade FastSteer, move the server images of the extra versions to the tags of the new release as well. The
+pre-pull DaemonSet pulls the images on every node first. Check
 `faststeer_prepull_nodes_ready` before you announce the version. To retire a version, remove its entry once nobody
 uses it: `faststeer_playwright_requests_total{version="1.64"}` shows who still connects.
 
