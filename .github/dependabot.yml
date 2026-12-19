@@ -1,0 +1,84 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directories:
+      - /
+      - /fuzz
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+    groups:
+      cargo-patch:
+        update-types:
+          - patch
+      cargo-breaking:
+        update-types:
+          - minor
+          - major
+
+  - package-ecosystem: npm
+    directory: /ui
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+    groups:
+      npm-minor-patch:
+        update-types:
+          - minor
+          - patch
+      npm-major:
+        update-types:
+          - major
+
+  - package-ecosystem: npm
+    directories:
+      - /tests/e2e/cdp-clients
+      - /tests/e2e/playwright-matrix
+      - /tests/e2e/security
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: playwright-core
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+      - dependency-name: playwright-core-*
+    groups:
+      e2e-npm:
+        patterns:
+          - "*"
+
+  - package-ecosystem: pip
+    directories:
+      - /.github/requirements
+      - /tests/e2e/cdp-clients
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      pip:
+        patterns:
+          - "*"
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions-minor-patch:
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: docker
+    directories:
+      - /
+      - /images/playwright-server
+    schedule:
+      interval: weekly
+    groups:
+      docker-minor-patch:
+        update-types:
+          - minor
+          - patch
