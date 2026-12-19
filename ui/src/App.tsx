@@ -6,6 +6,7 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router';
 import { makeQueryClient } from './api/queryClient';
 import { Loading } from './components/QueryState';
 import { cspNonce } from './lib/cspNonce';
+import { SSO_NOT_CONFIGURED_PATH } from './lib/links';
 import { Shell } from './Shell';
 
 const SessionsPage = lazy(() => import('./pages/Sessions'));
@@ -14,6 +15,7 @@ const TeamsPage = lazy(() => import('./pages/Teams'));
 const TokensPage = lazy(() => import('./pages/Tokens'));
 const AboutPage = lazy(() => import('./pages/About'));
 const NotFoundPage = lazy(() => import('./pages/NotFound'));
+const SsoNotConfiguredPage = lazy(() => import('./pages/SsoNotConfigured'));
 
 const nonce = cspNonce();
 const styleNonce = nonce ? () => nonce : undefined;
@@ -40,8 +42,27 @@ function SignedIn({ children }: { children: ReactNode }) {
   return children;
 }
 
+/**
+ * Without OIDC the broker sends browsers that need to sign in here instead of answering `sso_disabled`. The page
+ * needs no principal, so it is shown without loading one (which would send the browser back to sign in).
+ */
+export function SignInUnavailable() {
+  return (
+    <Suspense fallback={<Loading />}>
+      <SsoNotConfiguredPage />
+    </Suspense>
+  );
+}
+
 export function App() {
   const [client] = useState(makeQueryClient);
+  if (window.location.pathname === SSO_NOT_CONFIGURED_PATH) {
+    return (
+      <FransHubProvider {...(styleNonce ? { getStyleNonce: styleNonce } : {})}>
+        <SignInUnavailable />
+      </FransHubProvider>
+    );
+  }
   return (
     <QueryClientProvider client={client}>
       <FransHubProvider {...(styleNonce ? { getStyleNonce: styleNonce } : {})}>

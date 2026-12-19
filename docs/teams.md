@@ -101,7 +101,8 @@ access:
 
 - **OIDC.** Set `oidc.enabled`, the issuer, client id and a Secret with the client secret. People sign in to the web
   interface; scripts can use OIDC access tokens when `oidc.apiAudience` is set. `oidc.groupsClaim` names the claim
-  that holds group names for `access.bindings`.
+  that holds group names for `access.bindings`. Without OIDC the web interface shows a page that explains this instead
+  of the sign-in, and `GET /auth/login` from a script answers `404 sso_disabled`.
 - **Managed API tokens.** Signed-in users create tokens in the web interface, for CI jobs and agents.
 - **Static tokens.** `tokens.static` takes entries of the form `<name>:<role>:sha256:<hex digest>` (or
   `tokens.existingSecret` with the same lines). Use them for bootstrap and automation, and rotate them. The broker

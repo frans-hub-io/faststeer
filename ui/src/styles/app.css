@@ -39,3 +39,25 @@
   font-size: var(--mantine-font-size-xs);
   text-align: right;
 }
+
+.fs-standalone {
+  min-height: 100vh;
+  display: flex;
+  justify-content: center;
+  padding: var(--mantine-spacing-xl) var(--mantine-spacing-md);
+}
+
+.fs-standalone-body {
+  width: 100%;
+  max-width: 640px;
+}
+
+.fs-code {
+  max-width: 100%;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.fs-standalone .mantine-List-itemWrapper {
+  display: block;
+}

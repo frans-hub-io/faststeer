@@ -511,3 +511,45 @@ async fn fastproof_without_project_or_reachable_server_never_blocks() {
     );
     stop.cancel();
 }
+
+/// 0.1.0 acceptance: without OIDC a browser sent to sign in saw the raw JSON `sso_disabled`. A
+/// page load of `/auth/login` now goes to the UI page that explains it; scripts still get the
+/// JSON error.
+#[tokio::test]
+async fn without_oidc_a_browser_is_sent_to_the_explanation_page() {
+    let app = TestApp::basic();
+    let get = |accept: &str, dest: Option<&str>| {
+        let mut b = req("GET", "/auth/login?return=%2Fsessions%2Fx").header(header::ACCEPT, accept);
+        if let Some(d) = dest {
+            b = b.header("sec-fetch-dest", d);
+        }
+        b.body(Body::empty()).unwrap()
+    };
+    let (s, h, _) = app
+        .send(get(
+            "text/html,application/xhtml+xml,*/*;q=0.8",
+            Some("document"),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert_eq!(h[header::LOCATION], "/sso-not-configured");
+    let (s, h, _) = app.send(get("*/*", Some("document"))).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert_eq!(h[header::LOCATION], "/sso-not-configured");
+    for accept in ["application/json", "*/*"] {
+        let (s, _, body) = app.send(get(accept, None)).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{accept}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["code"], "sso_disabled", "{accept}");
+    }
+    let (s, _, body) = app
+        .send(
+            req("GET", "/auth/callback")
+                .header(header::ACCEPT, "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert!(body.contains("sso_disabled"), "{body}");
+}

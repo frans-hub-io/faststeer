@@ -28,6 +28,8 @@ may change between minor versions; the release notes say how.
   instead of a plain-text answer.
 - Sessions keep their `readyAt` once they end. Ended Playwright sessions showed `readyAt: null`, because the pod of an
   ending session is no longer Ready.
+- Without OIDC the web interface (and a `viewUrl`) shows a page that explains that sign-in is not configured and how
+  to turn it on, instead of the raw JSON `sso_disabled`. Scripts that call `/auth/login` still get the JSON error.
 
 ## [0.1.0] - 2026-12-19
 

@@ -61,7 +61,11 @@ pub fn router(state: AppState) -> Router {
         hsts: https.then(|| Duration::from_secs(365 * 24 * 3600)),
         ..SecurityHeaders::default()
     });
-    let oidc = state.platform.oidc_router::<AppState>();
+    let oidc = if state.platform.oidc().is_some() {
+        state.platform.oidc_router::<AppState>()
+    } else {
+        ui::sso_disabled_router::<AppState>()
+    };
     let hosts = state.hosts.clone();
     let trusted = state.trusted_proxies.clone();
     let logins = state.logins.clone();

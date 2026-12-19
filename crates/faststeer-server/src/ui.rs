@@ -1,6 +1,7 @@
 //! The embedded web UI: `ui/dist` (built by Vite) compiled into the binary with `rust-embed` and
 //! served at `/` and on the UI's client-side routes (`/sessions`, `/sessions/{id}`, `/teams`,
-//! `/tokens`, `/about`) through `franshub_http::spa_router`.
+//! `/tokens`, `/about`, and `/sso-not-configured` when OIDC is off) through
+//! `franshub_http::spa_router`.
 //!
 //! Responses carry a strict CSP (scripts, styles, fonts and requests from the same origin only,
 //! no inline scripts; `img-src` adds `blob:` for live-view frames; `style-src` gets a fresh nonce
@@ -15,7 +16,10 @@
 //! file (or `cargo clean -p faststeer-server`) to embed it.
 
 use axum::Router;
-use franshub_http::{Csp, SpaConfig, spa_router};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use franshub_http::{ApiError, Csp, SpaConfig, spa_router};
 
 #[derive(rust_embed::RustEmbed)]
 #[folder = "../../ui/dist"]
@@ -51,6 +55,47 @@ pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
         reserved_prefixes: RESERVED.iter().map(|p| p.to_string()).collect(),
         not_built_html: NOT_BUILT.into(),
     })
+}
+
+/// The UI page that explains that sign-in (OIDC) is not configured and how to turn it on.
+pub const SSO_NOT_CONFIGURED_PATH: &str = "/sso-not-configured";
+
+fn sso_disabled() -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "sso_disabled",
+        "single sign-on is not configured",
+    )
+}
+
+/// Whether the request loads a page in a browser (not a script or `fetch`).
+fn wants_page(headers: &HeaderMap) -> bool {
+    let value = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
+    value("sec-fetch-dest") == "document" || value(header::ACCEPT.as_str()).contains("text/html")
+}
+
+async fn login_disabled(headers: HeaderMap) -> Response {
+    if wants_page(&headers) {
+        Redirect::to(SSO_NOT_CONFIGURED_PATH).into_response()
+    } else {
+        sso_disabled().into_response()
+    }
+}
+
+/// The `/auth/*` routes without OIDC: `404 sso_disabled`, as the platform answers, except that a
+/// browser that loads `/auth/login` as a page (the UI sends people there to sign in) is
+/// redirected to [`SSO_NOT_CONFIGURED_PATH`] instead of seeing the JSON error.
+pub fn sso_disabled_router<S: Clone + Send + Sync + 'static>() -> Router<S> {
+    Router::new()
+        .route("/auth/login", get(login_disabled))
+        .route("/auth/callback", get(|| async { sso_disabled() }))
+        .route("/auth/logout", post(|| async { sso_disabled() }))
 }
 
 #[cfg(test)]
