@@ -1,0 +1,612 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DOCKERHUB_IMAGE: docker.io/franshub/faststeer
+  GHCR_IMAGE: ghcr.io/frans-hub-io/faststeer
+  DOCKERHUB_SERVER_IMAGE: docker.io/franshub/faststeer-playwright-server
+  GHCR_SERVER_IMAGE: ghcr.io/frans-hub-io/faststeer-playwright-server
+  CHART_REPOSITORY: ghcr.io/frans-hub-io/charts
+  OIDC_ISSUER: https://token.actions.githubusercontent.com
+  COSIGN_RELEASE: v3.1.6
+  SYFT_VERSION: v1.57.2
+  HELM_VERSION: v3.22.1
+  NODE_VERSION: 24.22.3
+  KIND_VERSION: v0.33.0
+  KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+
+jobs:
+  verify:
+    name: verify the tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      base: ${{ steps.meta.outputs.base }}
+      minor: ${{ steps.meta.outputs.minor }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      rc: ${{ steps.meta.outputs.rc }}
+      playwright: ${{ steps.meta.outputs.playwright }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: meta
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          [[ "$TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.]+)?$ ]] || fail "tag $TAG is not vMAJOR.MINOR.PATCH[-prerelease]"
+          version="${TAG#v}"
+          base="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}"
+          minor="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || fail "tag $TAG is not on main"
+          cargo_version="$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"$/\1/p}' Cargo.toml)"
+          chart_version="$(sed -n 's/^version: *//p' deploy/helm/faststeer/Chart.yaml)"
+          app_version="$(sed -n 's/^appVersion: *"\(.*\)"$/\1/p' deploy/helm/faststeer/Chart.yaml)"
+          ui_version="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' ui/package.json)"
+          openapi_version="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["info"]["version"])' schemas/openapi.json)"
+          [ "$cargo_version" = "$base" ] || fail "Cargo.toml version $cargo_version differs from $base"
+          [ "$chart_version" = "$base" ] || fail "Chart.yaml version $chart_version differs from $base"
+          [ "$app_version" = "$base" ] || fail "Chart.yaml appVersion $app_version differs from $base"
+          [ "$ui_version" = "$base" ] || fail "ui/package.json version $ui_version differs from $base"
+          [ "$openapi_version" = "$base" ] || fail "schemas/openapi.json version $openapi_version differs from $base"
+          python3 -I .github/scripts/changelog-section.py "$base" > /dev/null || fail "CHANGELOG.md has no section for $base"
+          grep -q "^## $base\$" docs/release-notes.md || fail "docs/release-notes.md has no section for $base"
+          python3 -I .github/scripts/pin-chart-images.py check deploy/helm/faststeer/values.yaml images/playwright-server/versions.txt "$base" \
+            || fail "the chart's serverImage tags do not match versions.txt and $base"
+          prerelease=false
+          [[ "$version" == *-* ]] && prerelease=true
+          rc=false
+          [[ "$version" =~ -rc\.[0-9]+$ ]] && rc=true
+          playwright="$(python3 -I -c 'import json, sys; print(json.dumps(open(sys.argv[1]).read().split()))' images/playwright-server/versions.txt)"
+          {
+            echo "version=$version"
+            echo "base=$base"
+            echo "minor=$minor"
+            echo "prerelease=$prerelease"
+            echo "rc=$rc"
+            echo "playwright=$playwright"
+          } >> "$GITHUB_OUTPUT"
+          echo "release $version (versions in the tree: $base), Playwright server images for $playwright"
+
+  ci:
+    name: ci
+    needs: verify
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  broker:
+    name: broker image (${{ matrix.arch }})
+    needs: [verify, ci]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: the release tag is not published yet
+        if: github.run_attempt == 1
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          for repo in "$DOCKERHUB_IMAGE" "$GHCR_IMAGE"; do
+            if docker buildx imagetools inspect "$repo:$VERSION" > /dev/null 2>&1; then
+              echo "::error::$repo:$VERSION exists already; a release never overwrites a published tag"
+              exit 1
+            fi
+          done
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          provenance: false
+          sbom: false
+          build-args: |
+            VERSION=${{ needs.verify.outputs.version }}
+            REVISION=${{ github.sha }}
+          outputs: type=image,"name=${{ env.DOCKERHUB_IMAGE }},${{ env.GHCR_IMAGE }}",push-by-digest=true,name-canonical=true,push=true
+      - name: record the digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest from the build"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: digests-broker-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          retention-days: 3
+          if-no-files-found: error
+
+  broker-image:
+    name: broker multi-arch image, signatures, SBOMs, provenance
+    needs: [verify, broker]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.manifest.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: digests-broker-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - id: manifest
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          MINOR: ${{ needs.verify.outputs.minor }}
+          PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          tags=(-t "$DOCKERHUB_IMAGE:$VERSION" -t "$GHCR_IMAGE:$VERSION")
+          if [ "$PRERELEASE" = false ]; then
+            tags+=(-t "$DOCKERHUB_IMAGE:$MINOR" -t "$GHCR_IMAGE:$MINOR")
+          fi
+          sources=()
+          for f in "$RUNNER_TEMP"/digests/*; do
+            sources+=("$DOCKERHUB_IMAGE@sha256:$(basename "$f")")
+          done
+          [ "${#sources[@]}" -eq 2 ] || { echo "::error::expected 2 platform digests, found ${#sources[@]}"; exit 1; }
+          bash .github/scripts/retry.sh docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+          digest="$(docker buildx imagetools inspect "$DOCKERHUB_IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)"
+          ghcr_digest="$(docker buildx imagetools inspect "$GHCR_IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)"
+          [ "$digest" = "$ghcr_digest" ] || { echo "::error::Docker Hub $digest and GHCR $ghcr_digest differ"; exit 1; }
+          platforms="$(docker buildx imagetools inspect "$DOCKERHUB_IMAGE@$digest" --format '{{json .Manifest}}' | jq -r '[.manifests[].platform | "\(.os)/\(.architecture)"] | sort | join(",")')"
+          [ "$platforms" = "linux/amd64,linux/arm64" ] || { echo "::error::platforms are $platforms"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "published $DOCKERHUB_IMAGE:$VERSION and $GHCR_IMAGE:$VERSION as $digest ($platforms)"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        with:
+          cosign-release: ${{ env.COSIGN_RELEASE }}
+      - id: syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56
+        with:
+          syft-version: ${{ env.SYFT_VERSION }}
+      - name: put syft on PATH
+        env:
+          SYFT_CMD: ${{ steps.syft.outputs.cmd }}
+        run: dirname "$SYFT_CMD" >> "$GITHUB_PATH"
+      - name: sign, verify and attest SBOMs
+        env:
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+        run: bash .github/scripts/sign-image.sh "$RUNNER_TEMP/release-sbom" sbom-faststeer "$DIGEST" "$DOCKERHUB_IMAGE" "$GHCR_IMAGE"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-name: ghcr.io/frans-hub-io/faststeer
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-name: index.docker.io/franshub/faststeer
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-sbom-broker
+          path: ${{ runner.temp }}/release-sbom
+          retention-days: 3
+          if-no-files-found: error
+
+  playwright-server:
+    name: Playwright server image ${{ matrix.playwright }}
+    needs: [verify, ci]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: true
+      matrix:
+        playwright: ${{ fromJSON(needs.verify.outputs.playwright) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: the release tag is not published yet
+        if: github.run_attempt == 1
+        env:
+          TAG: ${{ matrix.playwright }}-${{ needs.verify.outputs.version }}
+        run: |
+          for repo in "$DOCKERHUB_SERVER_IMAGE" "$GHCR_SERVER_IMAGE"; do
+            if docker buildx imagetools inspect "$repo:$TAG" > /dev/null 2>&1; then
+              echo "::error::$repo:$TAG exists already; a release never overwrites a published tag"
+              exit 1
+            fi
+          done
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: images/playwright-server
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          sbom: false
+          tags: |
+            ${{ env.DOCKERHUB_SERVER_IMAGE }}:${{ matrix.playwright }}-${{ needs.verify.outputs.version }}
+            ${{ env.GHCR_SERVER_IMAGE }}:${{ matrix.playwright }}-${{ needs.verify.outputs.version }}
+          build-args: |
+            PLAYWRIGHT_VERSION=${{ matrix.playwright }}
+            REVISION=${{ github.sha }}
+      - name: check the image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest from the build"; exit 1; }
+          platforms="$(docker buildx imagetools inspect "$DOCKERHUB_SERVER_IMAGE@$DIGEST" --format '{{json .Manifest}}' | jq -r '[.manifests[].platform | "\(.os)/\(.architecture)"] | sort | join(",")')"
+          [ "$platforms" = "linux/amd64,linux/arm64" ] || { echo "::error::platforms are $platforms"; exit 1; }
+          docker buildx imagetools inspect "$GHCR_SERVER_IMAGE@$DIGEST" > /dev/null
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        with:
+          cosign-release: ${{ env.COSIGN_RELEASE }}
+      - id: syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56
+        with:
+          syft-version: ${{ env.SYFT_VERSION }}
+      - name: put syft on PATH
+        env:
+          SYFT_CMD: ${{ steps.syft.outputs.cmd }}
+        run: dirname "$SYFT_CMD" >> "$GITHUB_PATH"
+      - name: sign, verify and attest SBOMs
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          PLAYWRIGHT: ${{ matrix.playwright }}
+        run: |
+          bash .github/scripts/sign-image.sh "$RUNNER_TEMP/release-sbom" "sbom-faststeer-playwright-server-$PLAYWRIGHT" "$DIGEST" \
+            "$DOCKERHUB_SERVER_IMAGE" "$GHCR_SERVER_IMAGE"
+          mkdir -p "$RUNNER_TEMP/digests"
+          echo "$PLAYWRIGHT $DIGEST" > "$RUNNER_TEMP/digests/playwright-server-$PLAYWRIGHT.txt"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-name: ghcr.io/frans-hub-io/faststeer-playwright-server
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-name: index.docker.io/franshub/faststeer-playwright-server
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: digests-playwright-server-${{ matrix.playwright }}
+          path: ${{ runner.temp }}/digests
+          retention-days: 3
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-sbom-playwright-server-${{ matrix.playwright }}
+          path: ${{ runner.temp }}/release-sbom
+          retention-days: 3
+          if-no-files-found: error
+
+  chart:
+    name: Helm chart with the release digests, as a signed OCI artifact
+    needs: [verify, broker-image, playwright-server]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        with:
+          cosign-release: ${{ env.COSIGN_RELEASE }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: digests-playwright-server-*
+          path: ${{ runner.temp }}/server-digests
+          merge-multiple: true
+      - name: pin the release images into the chart
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          BROKER_DIGEST: ${{ needs.broker-image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          python3 -I .github/scripts/pin-chart-images.py pin deploy/helm/faststeer/values.yaml \
+            --version "$VERSION" --broker-digest "$BROKER_DIGEST" --server-digests "$RUNNER_TEMP/server-digests"
+          git diff -- deploy/helm/faststeer/values.yaml
+      - name: package
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p assets
+          helm package deploy/helm/faststeer --version "$VERSION" --app-version "$VERSION" --destination assets
+          ls -l assets
+      - name: the packaged chart renders with values-release.yaml
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          BROKER_DIGEST: ${{ needs.broker-image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' 'sessions:' '  namespace: faststeer-sessions' '  createNamespace: true' \
+            'config:' '  server:' '    publicUrl: https://faststeer.example.com' \
+            'teams:' '  - name: web' 'tokens:' '  existingSecret: faststeer-tokens' > "$RUNNER_TEMP/check-values.yaml"
+          helm template faststeer "assets/faststeer-$VERSION.tgz" --namespace faststeer \
+            -f deploy/helm/faststeer/values-release.yaml -f "$RUNNER_TEMP/check-values.yaml" \
+            --api-versions admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy \
+            --api-versions admissionregistration.k8s.io/v1/ValidatingAdmissionPolicyBinding > "$RUNNER_TEMP/rendered.yaml"
+          grep -q "$DOCKERHUB_IMAGE:$VERSION@$BROKER_DIGEST" "$RUNNER_TEMP/rendered.yaml" \
+            || { echo "::error::the chart does not use $DOCKERHUB_IMAGE:$VERSION@$BROKER_DIGEST"; exit 1; }
+          while read -r playwright; do
+            digest="$(awk -v p="$playwright" '$1 == p { print $2 }' "$RUNNER_TEMP"/server-digests/*.txt)"
+            grep -q "$DOCKERHUB_SERVER_IMAGE:$playwright-$VERSION@$digest" "$RUNNER_TEMP/rendered.yaml" \
+              || { echo "::error::the chart does not use $DOCKERHUB_SERVER_IMAGE:$playwright-$VERSION@$digest"; exit 1; }
+          done < <(sed -n 's/.*faststeer-playwright-server:\([0-9.]*\)-.*/\1/p' deploy/helm/faststeer/values.yaml)
+      - id: push
+        name: push and sign
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          host="${CHART_REPOSITORY%%/*}"
+          case "$host" in
+            ghcr.io)
+              helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GHCR_TOKEN"
+              docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GHCR_TOKEN"
+              ;;
+            docker.io | registry-1.docker.io | index.docker.io)
+              helm registry login registry-1.docker.io --username "$DOCKERHUB_USERNAME" --password-stdin <<<"$DOCKERHUB_TOKEN"
+              docker login --username "$DOCKERHUB_USERNAME" --password-stdin <<<"$DOCKERHUB_TOKEN"
+              ;;
+            *)
+              echo "::error::no credentials for chart registry $host"
+              exit 1
+              ;;
+          esac
+          if [ "$GITHUB_RUN_ATTEMPT" = 1 ] && helm show chart "oci://$CHART_REPOSITORY/faststeer" --version "$VERSION" > /dev/null 2>&1; then
+            echo "::error::chart $CHART_REPOSITORY/faststeer $VERSION exists already"
+            exit 1
+          fi
+          helm push "assets/faststeer-$VERSION.tgz" "oci://$CHART_REPOSITORY" 2>&1 | tee "$RUNNER_TEMP/helm-push.txt"
+          digest="$(sed -n 's/^Digest: *//p' "$RUNNER_TEMP/helm-push.txt" | tail -n 1)"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest in the helm push output"; exit 1; }
+          bash .github/scripts/retry.sh cosign sign --yes "$CHART_REPOSITORY/faststeer@$digest"
+          bash .github/scripts/retry.sh cosign verify \
+            --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF" \
+            --certificate-oidc-issuer "$OIDC_ISSUER" \
+            "$CHART_REPOSITORY/faststeer@$digest" > /dev/null
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "signed and verified $CHART_REPOSITORY/faststeer@$digest"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-name: ${{ env.CHART_REPOSITORY }}/faststeer
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-chart
+          path: assets
+          retention-days: 3
+          if-no-files-found: error
+
+  quickstart-smoke:
+    name: quickstart smoke (Getting started on kind with the published chart)
+    needs: [verify, chart]
+    if: needs.verify.outputs.rc == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: install kind
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/fetch.sh" sha256 "$KIND_SHA256" "$RUNNER_TEMP/kind" \
+            "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          sudo install -m 0755 "$RUNNER_TEMP/kind" /usr/local/bin/kind
+      - name: the published chart is readable without credentials
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          if ! helm show chart "oci://$CHART_REPOSITORY/faststeer" --version "$VERSION"; then
+            echo "::error::oci://$CHART_REPOSITORY/faststeer $VERSION cannot be pulled anonymously. Make the package public, then re-run the failed jobs."
+            exit 1
+          fi
+      - name: follow Getting started
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 -I .github/scripts/quickstart.py docs/getting-started.md \
+            --chart "oci://$CHART_REPOSITORY/faststeer" --chart-version "$VERSION" > "$RUNNER_TEMP/quickstart.sh"
+          mkdir -p "$RUNNER_TEMP/quickstart"
+          cd "$RUNNER_TEMP/quickstart"
+          bash "$RUNNER_TEMP/quickstart.sh" 2>&1 | tee "$RUNNER_TEMP/quickstart.log"
+          grep -q 'Example Domain' "$RUNNER_TEMP/quickstart.log" || { echo "::error::the first script did not print the page title"; exit 1; }
+      - if: failure()
+        name: diagnostics
+        run: |
+          kubectl get pods -A -o wide || true
+          kubectl -n faststeer describe pods || true
+          kubectl -n faststeer logs deploy/faststeer --tail=200 || true
+          kubectl -n faststeer-sessions get pods,events || true
+
+  release:
+    name: GitHub release
+    needs: [verify, broker-image, playwright-server, chart, quickstart-smoke]
+    if: ${{ !cancelled() && needs.chart.result == 'success' && (needs.quickstart-smoke.result == 'success' || needs.quickstart-smoke.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        with:
+          cosign-release: ${{ env.COSIGN_RELEASE }}
+      - id: syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56
+        with:
+          syft-version: ${{ env.SYFT_VERSION }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: release-*
+          path: assets
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: digests-playwright-server-*
+          path: ${{ runner.temp }}/server-digests
+          merge-multiple: true
+      - name: SBOMs of the source tree
+        env:
+          SYFT_CMD: ${{ steps.syft.outputs.cmd }}
+        run: |
+          "$SYFT_CMD" scan dir:. --exclude './assets/**' --exclude './.git/**' \
+            -o "spdx-json=assets/sbom-source.spdx.json" \
+            -o "cyclonedx-json=assets/sbom-source.cdx.json"
+      - name: checksums and signature
+        run: |
+          set -euo pipefail
+          cd assets
+          find . -maxdepth 1 -type f ! -name '*.sigstore.json' -printf '%P\n' | LC_ALL=C sort | xargs sha256sum > "$RUNNER_TEMP/SHA256SUMS"
+          mv "$RUNNER_TEMP/SHA256SUMS" SHA256SUMS
+          cat SHA256SUMS
+          bash ../.github/scripts/retry.sh cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS > /dev/null
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-checksums: assets/SHA256SUMS
+          create-storage-record: false
+      - name: notes
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          BASE: ${{ needs.verify.outputs.base }}
+          DIGEST: ${{ needs.broker-image.outputs.digest }}
+          CHART_DIGEST: ${{ needs.chart.outputs.digest }}
+        run: |
+          set -euo pipefail
+          {
+            if [ "$VERSION" != "$BASE" ]; then
+              echo "Release candidate $VERSION of FastSteer $BASE."
+              echo
+            fi
+            python3 -I .github/scripts/changelog-section.py "$BASE"
+            echo
+            echo "## Artifacts"
+            echo
+            echo "- Broker image, linux/amd64 and linux/arm64: \`$DOCKERHUB_IMAGE:$VERSION\` and \`$GHCR_IMAGE:$VERSION\`, digest \`$DIGEST\`"
+            LC_ALL=C sort -V "$RUNNER_TEMP"/server-digests/*.txt | while read -r playwright digest; do
+              echo "- Playwright server image $playwright, linux/amd64 and linux/arm64: \`$DOCKERHUB_SERVER_IMAGE:$playwright-$VERSION\` and \`$GHCR_SERVER_IMAGE:$playwright-$VERSION\`, digest \`$digest\`"
+            done
+            echo "- Helm chart: \`oci://$CHART_REPOSITORY/faststeer\` version \`$VERSION\`, digest \`$CHART_DIGEST\`; its default values pin the images above by digest"
+            echo "- SBOMs (SPDX and CycloneDX) of every image platform and of the source tree, and \`SHA256SUMS\` with its signature"
+            echo
+            echo "Images, chart and \`SHA256SUMS\` are signed with Sigstore keyless signing and carry SBOM and build provenance attestations."
+            echo "How to verify them: https://faststeer.franshub.io/releases/"
+          } > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          flags=(--draft --verify-tag --title "FastSteer ${TAG#v}" --notes-file "$RUNNER_TEMP/notes.md")
+          if [ "$PRERELEASE" = true ]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$TAG" "${flags[@]}" assets/*
+          gh release edit "$TAG" --draft=false

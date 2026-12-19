@@ -7,6 +7,7 @@ on:
   schedule:
     - cron: "17 2 * * *"
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -84,6 +85,11 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck -x tests/kind/*.sh tests/e2e/*/run.sh images/playwright-server/make-browsers-path.sh .github/scripts/*.sh
+      - name: the Getting started trial is a valid shell script
+        run: |
+          python3 -I .github/scripts/quickstart.py docs/getting-started.md > "$RUNNER_TEMP/quickstart.sh"
+          bash -n "$RUNNER_TEMP/quickstart.sh"
+          shellcheck -s bash "$RUNNER_TEMP/quickstart.sh"
       - name: node syntax
         run: |
           for f in tests/e2e/*/*.mjs tests/e2e/security/suites/*.mjs images/playwright-server/*.cjs; do
@@ -102,7 +108,9 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: python syntax
-        run: python -I -m py_compile tests/e2e/cdp-clients/browser_use_cdp.py .github/scripts/check-dashboard.py
+        run: python -I -m py_compile tests/e2e/cdp-clients/browser_use_cdp.py .github/scripts/check-dashboard.py .github/scripts/changelog-section.py .github/scripts/quickstart.py .github/scripts/pin-chart-images.py
+      - name: release helper scripts
+        run: python -I -m unittest discover -s .github/scripts -p 'test_*.py'
       - name: Grafana dashboard
         run: python -I .github/scripts/check-dashboard.py "$GITHUB_WORKSPACE"
       - name: dry run of the slice
@@ -298,6 +306,47 @@ jobs:
           path: ${{ runner.temp }}/images.tar
           retention-days: 2
           compression-level: 1
+
+  images-arm64:
+    name: broker and Playwright server images (arm64)
+    needs: detect
+    if: needs.detect.outputs.workspace == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: build the broker image
+        env:
+          DOCKER_BUILDKIT: "1"
+        run: |
+          docker build \
+            --build-arg VERSION="0.0.0-ci.${GITHUB_RUN_NUMBER}" \
+            --build-arg REVISION="$GITHUB_SHA" \
+            -t faststeer:ci-arm64 .
+          test "$(docker image inspect -f '{{.Architecture}}' faststeer:ci-arm64)" = "arm64"
+      - name: build the Playwright server images
+        env:
+          DOCKER_BUILDKIT: "1"
+        run: |
+          for v in $(cat images/playwright-server/versions.txt); do
+            docker build -t "faststeer-playwright-server:$v-arm64" \
+              --build-arg PLAYWRIGHT_VERSION="$v" --build-arg REVISION="$GITHUB_SHA" images/playwright-server
+            test "$(docker image inspect -f '{{.Architecture}}' "faststeer-playwright-server:$v-arm64")" = "arm64"
+            docker run --rm --entrypoint /bin/sh "faststeer-playwright-server:$v-arm64" -c \
+              'test -x /opt/faststeer/bin/make-browsers-path.sh && test -f /opt/faststeer/node_modules/playwright-core/cli.js'
+          done
+      - name: the broker and its DevTools forwarder run on arm64
+        run: |
+          docker run --rm faststeer:ci-arm64 openapi > "$RUNNER_TEMP/openapi.json"
+          diff -u schemas/openapi.json "$RUNNER_TEMP/openapi.json"
+          out="$RUNNER_TEMP/forwarder"
+          mkdir -p "$out"
+          chmod 0777 "$out"
+          docker run --rm --user 65534:65534 --read-only -v "$out:/faststeer-forwarder" faststeer:ci-arm64 install-forwarder /faststeer-forwarder
+          test -x "$out/faststeer"
+          file "$out/faststeer" | grep -q 'ARM aarch64'
 
   ui:
     name: UI lint, types, unit tests, e2e and axe
