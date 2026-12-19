@@ -3,9 +3,9 @@ Session pods run in namespace {{ include "faststeer.sessionsNamespace" . }}.
 
 Reach the broker from your workstation:
 
-  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "faststeer.fullname" . }} 18080:{{ .Values.service.port }}
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "faststeer.fullname" . }} 8080:{{ .Values.service.port }}
 
-Playwright clients connect to ws://127.0.0.1:18080/playwright with the header
+Playwright clients connect to ws://127.0.0.1:8080/playwright with the header
 Authorization: Bearer <token>.
 {{- if not .Values.networkPolicy.sessions.enabled }}
 

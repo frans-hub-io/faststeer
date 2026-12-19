@@ -15,8 +15,9 @@ pre-releases.
 | SBOMs, checksums | the [GitHub release](https://github.com/frans-hub-io/faststeer/releases) | |
 
 A final release also moves the `<major>.<minor>` tag of the broker image. Tags of a release are never overwritten by a
-later one, and the chart's default values pin every image by digest. The [release notes](release-notes.md) and the
-GitHub release list the digests.
+later one, and the chart's default values pin every image by digest. The digests of the images and the chart are listed
+under **Artifacts** in the [GitHub release](https://github.com/frans-hub-io/faststeer/releases) of each version; the
+[release notes](release-notes.md) on this site link to it.
 
 ## Verify the signatures
 
@@ -37,13 +38,17 @@ cosign verify --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISS
   ghcr.io/frans-hub-io/charts/faststeer:$VERSION
 ```
 
-For the files of the GitHub release, check the checksums and their signature:
+For the files of the GitHub release, download the ones you need together with `SHA256SUMS` and
+`SHA256SUMS.sigstore.json`. Verify the signature of `SHA256SUMS` first, then check the downloaded files against it;
+`--ignore-missing` skips the files of the release you did not download:
 
 ```sh
-sha256sum -c SHA256SUMS
 cosign verify-blob --bundle SHA256SUMS.sigstore.json \
   --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER" SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS
 ```
+
+On macOS without GNU coreutils, use `shasum -a 256 --ignore-missing -c SHA256SUMS`.
 
 ## SBOMs and provenance
 
@@ -69,5 +74,5 @@ gh attestation verify SHA256SUMS --repo frans-hub-io/faststeer
 ## Check the chart digest
 
 `helm pull oci://ghcr.io/frans-hub-io/charts/faststeer --version $VERSION` prints the digest of the chart it
-downloaded; it must equal the chart digest in the release notes. The images the chart uses are pinned by digest in
+downloaded; it must equal the chart digest listed in the GitHub release. The images the chart uses are pinned by digest in
 its default values, so `helm show values` of a verified chart names exactly the verified images.

@@ -89,6 +89,7 @@ helm install faststeer oci://ghcr.io/frans-hub-io/charts/faststeer --version 0.1
   --set-string "tokens.static[0]=me:admin:sha256:$HASH"
 kubectl -n faststeer rollout status deploy/faststeer --timeout=300s
 kubectl -n faststeer port-forward svc/faststeer 8080:8080 > /dev/null 2>&1 &
+sleep 3
 ```
 
 The `memory` store keeps tokens only in the broker's memory, which is right for a trial and wrong for anything else.
@@ -136,15 +137,23 @@ Run it. It prints `Example Domain`:
 node first.mjs
 ```
 
-The session and its pod are gone once the script closes the browser. `GET /api/v1/sessions?ended=true` lists the
-sessions that ended recently:
+When the script closes the browser, the broker ends the session and removes its pod. That takes a few seconds; until
+the pod is gone the session is `ending`, and then `GET /api/v1/sessions?ended=true` lists it among the sessions that
+ended recently. Wait for it and print it:
 
 ```sh
-curl -fsS -H "Authorization: Bearer $FASTSTEER_TOKEN" "http://127.0.0.1:8080/api/v1/sessions?ended=true" | jq '.items[0]'
+for _ in $(seq 30); do
+  curl -fsS -H "Authorization: Bearer $FASTSTEER_TOKEN" "http://127.0.0.1:8080/api/v1/sessions?ended=true" \
+    | jq -e '.items[0] // empty' && break
+  sleep 2
+done
 ```
 
+It prints the session with `"state": "ended"` and `"endReason": "client_closed"`.
+
 The web interface and its [live view](live-view.md) need people to sign in with OIDC, which this token-only trial does
-not configure; see [Teams and quotas](teams.md#sign-in-and-tokens). [Playwright](playwright.md) covers test runners
+not configure: opening `http://127.0.0.1:8080/` shows a page that says so and how to turn it on (see
+[Teams and quotas](teams.md#sign-in-and-tokens)). [Playwright](playwright.md) covers test runners
 and options, [CDP and agents](clients.md) covers Puppeteer and browser agents, and [MCP server](mcp.md) lets an agent
 create sessions itself.
 

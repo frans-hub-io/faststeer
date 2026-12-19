@@ -31,6 +31,14 @@ may change between minor versions; the release notes say how.
 - Without OIDC the web interface (and a `viewUrl`) shows a page that explains that sign-in is not configured and how
   to turn it on, instead of the raw JSON `sso_disabled`. Scripts that call `/auth/login` still get the JSON error.
 
+### Documentation
+
+- Getting started waits for the session to be listed as ended instead of printing `null`, and waits a moment for the
+  port-forward before the first request.
+- The chart's notes use the same local port as Getting started (`8080`).
+- Releases and verification checks the downloaded files with `sha256sum --ignore-missing -c` after verifying the
+  signature of `SHA256SUMS`, and says that the digests are listed in the GitHub release.
+
 ## [0.1.0] - 2026-12-19
 
 First release of FastSteer, a Kubernetes-native browser session broker for Playwright tests and AI agents.

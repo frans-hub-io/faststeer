@@ -5,8 +5,8 @@
 Published as `docker.io/franshub/faststeer:0.1.0` and `ghcr.io/frans-hub-io/faststeer:0.1.0`, and
 `docker.io/franshub/faststeer-playwright-server` (mirrored to `ghcr.io/frans-hub-io/faststeer-playwright-server`) with
 the tags `1.63.0-0.1.0`, `1.64.1-0.1.0` and `1.65.1-0.1.0`; every image for linux/amd64 and linux/arm64. Helm chart
-`oci://ghcr.io/frans-hub-io/charts/faststeer` 0.1.0. The digests are in the
-[GitHub release](https://github.com/frans-hub-io/faststeer/releases/tag/v0.1.0).
+`oci://ghcr.io/frans-hub-io/charts/faststeer` 0.1.0. The digests of the images and the chart are listed under
+**Artifacts** in the [GitHub release](https://github.com/frans-hub-io/faststeer/releases/tag/v0.1.0).
 
 The first release of FastSteer: a broker that gives Playwright tests and AI agents a fresh browser pod per session in
 your own Kubernetes cluster, with teams, quotas, sign-in, egress control and an audit trail, installed with one Helm
