@@ -6,6 +6,14 @@ on:
     paths:
       - docs/**
       - mkdocs.yml
+      - wrangler.jsonc
+      - .github/requirements/**
+      - .github/workflows/docs.yml
+  pull_request:
+    paths:
+      - docs/**
+      - mkdocs.yml
+      - wrangler.jsonc
       - .github/requirements/**
       - .github/workflows/docs.yml
   workflow_dispatch:
@@ -15,10 +23,11 @@ permissions:
 
 concurrency:
   group: docs-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   NO_MKDOCS_2_WARNING: "1"
+  WRANGLER_VERSION: 4.158.0
 
 jobs:
   build:
@@ -38,3 +47,28 @@ jobs:
           name: site
           path: site
           retention-days: 3
+
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: docs
+      url: https://faststeer.franshub.io/
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: wrangler.jsonc
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: site
+          path: site
+      - uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          wranglerVersion: ${{ env.WRANGLER_VERSION }}
+          command: deploy --message "${{ github.sha }}"
