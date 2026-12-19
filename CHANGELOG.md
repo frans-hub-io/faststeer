@@ -1,0 +1,55 @@
+# Changelog
+
+All notable changes to FastSteer are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html). Until 1.0, the REST API, the MCP tools and the chart values
+may change between minor versions; the release notes say how.
+
+## [Unreleased]
+
+## [0.1.0]
+
+First release of FastSteer, a Kubernetes-native browser session broker for Playwright tests and AI agents.
+
+### Sessions and clients
+
+- One fresh browser pod per session in a namespace of its own, created on demand or claimed from a warm pool
+  (`config.defaults.warmPool`), and removed when the session ends.
+- Playwright sessions on `/playwright` for `browserType.connect`, with Chromium, Firefox and WebKit; the broker picks
+  the pod by the client's minor version and answers `428` with the supported versions for any other.
+- CDP sessions for Puppeteer, `connectOverCDP`, browser-use and Playwright MCP: explicit (`POST /api/v1/sessions`)
+  with a session token that also works in the URL path, or implicit on `/cdp`.
+- An MCP server at `/mcp` (Streamable HTTP, stateless) with the tools `list_browsers`, `create_session`,
+  `list_sessions`, `get_session` and `end_session`, authorised exactly like the REST API.
+- Session lifetimes (idle and maximum), `ref` and labels, `GET /r/{ref}`, and end reasons on every session.
+
+### Teams, access and isolation
+
+- Teams with session limits, queues, lifetimes, allowed browsers and kinds, resources and egress rules.
+- Sign-in with OIDC, managed API tokens, static tokens and roles per team (`viewer`, `user`, `lead`, `admin`, and
+  your own).
+- Default-deny egress per team with NetworkPolicy (and Cilium policies when enabled); the broker verifies with a probe
+  pod that a session cannot reach the cluster before it starts sessions.
+- Hardened session pods (non-root, no service account token, read-only root file system, size-limited volumes),
+  sealed by a key only the broker holds, and admission policies against look-alike pods and `exec`, `attach`,
+  `port-forward` and ephemeral containers on session pods.
+- Limits on every input, and failed sign-in and token checks limited per client address.
+
+### Web interface and observability
+
+- A web interface with sessions and their events, a live view, teams and API tokens.
+- Structured audit events, Prometheus metrics, a Grafana dashboard, and OTLP export.
+- Optional reporting of browser failures to FastProof.
+
+### Deployment
+
+- One Helm chart for Kubernetes 1.33 and newer, with Gateway API `HTTPRoute` or Ingress, a pre-pull DaemonSet, and a
+  PodDisruptionBudget for more than one replica. Broker replicas share session state through the Kubernetes API;
+  managed tokens and sign-in sessions are kept in Kubernetes Secrets (the default) or PostgreSQL.
+- Images for linux/amd64 and linux/arm64: the broker, and a Playwright server image per supported Playwright version
+  (1.63.0, 1.64.1 and 1.65.1), tagged `<Playwright version>-<FastSteer version>` so that a later release never
+  replaces them.
+- Signed images and chart (Sigstore keyless), SBOM and build provenance attestations, and default chart values that
+  pin every image by digest.
+- Tested in CI on kind with Kubernetes 1.35, 1.36 and 1.37, with Cilium, Calico and kindnet, and under Kyverno with
+  Pod Security `restricted`.
