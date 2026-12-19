@@ -15,7 +15,7 @@ if [ -z "${FASTSTEER_SKIP_PIP:-}" ]; then
   "$venv/bin/python" -m pip install --quiet --disable-pip-version-check --require-hashes --no-deps -r "$here/requirements.txt" >&2 || exit 1
 fi
 
-for script in puppeteer playwright-cdp playwright-mcp; do
+for script in puppeteer playwright-cdp playwright-mcp faststeer-mcp; do
   echo "# $script"
   if ! node "$here/$script.mjs"; then
     status=1
