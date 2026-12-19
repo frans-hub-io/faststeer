@@ -17,6 +17,7 @@ pub mod hooks;
 pub mod info;
 pub mod live_view;
 pub mod mcp;
+pub mod netsettle;
 pub mod openapi;
 pub mod ops;
 pub mod playwright;

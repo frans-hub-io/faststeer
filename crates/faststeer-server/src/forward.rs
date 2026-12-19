@@ -17,6 +17,8 @@ use faststeer_proxy::devtools::{PodUidSource, add_uid_source, set_signer};
 use faststeer_proxy::devtools_forward::{ForwardConfig, ForwardStats, serve};
 use tokio_util::sync::CancellationToken;
 
+use crate::netsettle;
+
 /// Name of the installed binary in the target directory.
 pub const INSTALLED_NAME: &str = "faststeer";
 /// How often the forwarder reports refused connections (one line per period at most).
@@ -123,17 +125,38 @@ async fn report(stats: Arc<ForwardStats>, stop: CancellationToken) {
 }
 
 /// `install-forwarder <dir>`: copies the running executable to `<dir>/faststeer`, mode 0555.
-pub fn install_forwarder(dir: &Path) -> ExitCode {
+/// With `wait_network_seconds` above 0 it then waits for the pod's network to settle
+/// ([`crate::netsettle`]); the browser starts after this init container, on a settled network.
+/// Not settling in time is reported, not an error.
+pub fn install_forwarder(dir: &Path, wait_network_seconds: u64) -> ExitCode {
     match install(dir) {
         Ok(p) => {
             eprintln!("faststeer install-forwarder: installed {}", p.display());
-            ExitCode::SUCCESS
         }
         Err(e) => {
             eprintln!("faststeer install-forwarder: {e}");
-            ExitCode::from(1)
+            return ExitCode::from(1);
         }
     }
+    if wait_network_seconds > 0 {
+        let max = Duration::from_secs(wait_network_seconds);
+        let src = netsettle::Sources::default();
+        match netsettle::wait(&src, max, netsettle::QUIET, netsettle::POLL) {
+            netsettle::Settle::Settled(t) => eprintln!(
+                "faststeer install-forwarder: the network settled after {} ms",
+                t.as_millis()
+            ),
+            netsettle::Settle::TimedOut(tentative) => eprintln!(
+                "faststeer install-forwarder: the network did not settle within {wait_network_seconds} s (tentative: {}); starting the browser anyway",
+                if tentative.is_empty() {
+                    "none".to_string()
+                } else {
+                    tentative.join(", ")
+                }
+            ),
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn install(dir: &Path) -> Result<PathBuf, String> {

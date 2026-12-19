@@ -195,6 +195,9 @@ tests:
           pattern: "c.args == \\['install-forwarder', '/faststeer-forwarder'\\]"
       - matchRegex:
           path: spec.validations[9].expression
+          pattern: "c.args == \\['install-forwarder', '/faststeer-forwarder', '--wait-network-seconds', '10'\\]"
+      - matchRegex:
+          path: spec.validations[9].expression
           pattern: "c.args\\[0\\] == 'probe-egress'"
       - matchRegex:
           path: spec.validations[9].expression

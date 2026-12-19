@@ -57,7 +57,7 @@ spec:
       message: containers must be unprivileged, drop all capabilities, use a read-only root filesystem, bind no host ports, reference no Secret or ConfigMap and use an allowed image
     - expression: {{ printf "!has(object.spec.initContainers) || object.spec.initContainers.all(c, %s)" $containerRule | quote }}
       message: init containers must satisfy the same rules as containers
-    - expression: {{ "(has(object.spec.initContainers) ? object.spec.containers + object.spec.initContainers : object.spec.containers).all(c, c.image != variables.brokerImage || (!has(c.command) && has(c.args) && (c.args == ['install-forwarder', '/faststeer-forwarder'] || (size(c.args) > 0 && c.args[0] == 'probe-egress'))))" | quote }}
+    - expression: {{ "(has(object.spec.initContainers) ? object.spec.containers + object.spec.initContainers : object.spec.containers).all(c, c.image != variables.brokerImage || (!has(c.command) && has(c.args) && (c.args == ['install-forwarder', '/faststeer-forwarder'] || c.args == ['install-forwarder', '/faststeer-forwarder', '--wait-network-seconds', '10'] || (size(c.args) > 0 && c.args[0] == 'probe-egress'))))" | quote }}
       message: the broker image only installs the DevTools forwarder or runs the egress probe in session pods
 ---
 apiVersion: admissionregistration.k8s.io/v1

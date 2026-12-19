@@ -96,7 +96,10 @@ await step('FS-N19 every DevTools pod runs the forwarder from the broker image w
     assert(env.every((e) => !e.valueFrom || e.name === 'FASTSTEER_POD_UID'), `${kind}: another valueFrom`);
     const init = (pod.spec.initContainers ?? []).find((c) => c.name === 'devtools-forwarder');
     assert(init, `${kind}: no devtools-forwarder init container`);
-    assert(JSON.stringify(init.args) === JSON.stringify(['install-forwarder', '/faststeer-forwarder']), `${kind}: init args ${JSON.stringify(init.args)}`);
+    const initArgs = kind === 'CDP'
+      ? ['install-forwarder', '/faststeer-forwarder', '--wait-network-seconds', '10']
+      : ['install-forwarder', '/faststeer-forwarder'];
+    assert(JSON.stringify(init.args) === JSON.stringify(initArgs), `${kind}: init args ${JSON.stringify(init.args)}`);
     for (const probe of [browser.readinessProbe, browser.livenessProbe, browser.startupProbe].filter(Boolean)) {
       assert(!probe.httpGet && !probe.exec, `${kind}: probe ${JSON.stringify(probe)}`);
     }

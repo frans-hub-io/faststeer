@@ -58,6 +58,8 @@ pub const FORWARDER_ARGS: &[&str] = &[
     "127.0.0.1:6000",
 ];
 const FORWARDER_VOLUME: &str = "forwarder";
+/// Longest wait of a CDP pod's forwarder init container for the pod's network to settle.
+pub const NETWORK_SETTLE_SECONDS: u64 = 10;
 const FORWARDER_VOLUME_SIZE: &str = "128Mi";
 /// Name of the session port of Playwright pods.
 pub const PLAYWRIGHT_PORT_NAME: &str = "playwright";
@@ -423,13 +425,22 @@ pub fn has_ephemeral_containers(pod: &Pod) -> bool {
         .is_some_and(|e| !e.is_empty())
 }
 
-/// The init container that puts the forwarder binary into [`FORWARDER_DIR`].
-fn forwarder_init(image: &str) -> Container {
+/// The init container that puts the forwarder binary into [`FORWARDER_DIR`]. With
+/// `wait_network` (CDP pods, whose browser starts with the pod) it then waits up to
+/// [`NETWORK_SETTLE_SECONDS`] for the pod's network to settle, so that Chromium does not start
+/// while the kernel still changes an address: Chromium would report that change to the client's
+/// first navigation as `net::ERR_NETWORK_CHANGED`.
+fn forwarder_init(image: &str, wait_network: bool) -> Container {
+    let mut args = strings(&["install-forwarder", FORWARDER_DIR]);
+    if wait_network {
+        args.push("--wait-network-seconds".into());
+        args.push(NETWORK_SETTLE_SECONDS.to_string());
+    }
     Container {
         name: FORWARDER_INIT_CONTAINER.into(),
         image: Some(image.to_string()),
         image_pull_policy: Some("IfNotPresent".into()),
-        args: Some(strings(&["install-forwarder", FORWARDER_DIR])),
+        args: Some(args),
         resources: Some(requirements(
             &[("cpu", "10m"), ("memory", "16Mi")],
             &[("cpu", "200m"), ("memory", "128Mi")],
@@ -594,7 +605,7 @@ fn pod_shape(
         .filter(|_| devtools)
         .map(|f| f.public_key.to_hex());
     if let (true, Some(f)) = (devtools, forwarder) {
-        init_containers.push(forwarder_init(f.image));
+        init_containers.push(forwarder_init(f.image, spec.kind == SessionKind::Cdp));
         volume_mounts.push(mount(FORWARDER_VOLUME, FORWARDER_DIR, true));
         volumes.push(empty_dir(FORWARDER_VOLUME, None, FORWARDER_VOLUME_SIZE));
     }
@@ -791,11 +802,15 @@ mod tests {
     }
 
     fn forwarder_init_json() -> serde_json::Value {
+        forwarder_init_json_with(&["install-forwarder", "/faststeer-forwarder"])
+    }
+
+    fn forwarder_init_json_with(args: &[&str]) -> serde_json::Value {
         json!({
             "name": "devtools-forwarder",
             "image": BROKER,
             "imagePullPolicy": "IfNotPresent",
-            "args": ["install-forwarder", "/faststeer-forwarder"],
+            "args": args,
             "resources": {"requests": {"cpu": "10m", "memory": "16Mi"}, "limits": {"cpu": "200m", "memory": "128Mi"}},
             "securityContext": {"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true, "capabilities": {"drop": ["ALL"]}},
             "volumeMounts": [{"name": "forwarder", "mountPath": "/faststeer-forwarder"}],
@@ -1112,7 +1127,12 @@ mod tests {
         let s = pod.spec.as_ref().unwrap();
         assert_eq!(
             serde_json::to_value(s.init_containers.as_ref().unwrap()).unwrap(),
-            json!([forwarder_init_json()])
+            json!([forwarder_init_json_with(&[
+                "install-forwarder",
+                "/faststeer-forwarder",
+                "--wait-network-seconds",
+                "10"
+            ])])
         );
         let c = &s.containers[0];
         assert_eq!(c.command.as_deref().unwrap(), ["/bin/sh"]);
@@ -1160,6 +1180,65 @@ mod tests {
         assert_eq!(
             serde_json::to_value(s.volumes.as_ref().unwrap().last().unwrap()).unwrap(),
             json!({"name": "forwarder", "emptyDir": {"sizeLimit": "128Mi"}})
+        );
+    }
+
+    /// M2 of the 0.1.0 acceptance: a CDP pod's browser starts with the pod and the client
+    /// navigates as soon as it answers, so the forwarder init container (which runs before the
+    /// browser container) waits for the pod's network to settle; otherwise the end of duplicate
+    /// address detection on the pod's interface fails the first navigation with
+    /// `net::ERR_NETWORK_CHANGED`. Playwright pods start their browser when the client connects,
+    /// long after, and do not wait.
+    #[test]
+    fn cdp_pods_start_the_browser_on_a_settled_network() {
+        let cfg = config();
+        let wait = |pod: &Pod| {
+            pod.spec
+                .as_ref()
+                .unwrap()
+                .init_containers
+                .iter()
+                .flatten()
+                .find(|c| c.name == FORWARDER_INIT_CONTAINER)
+                .map(|c| {
+                    let args = c.args.as_deref().unwrap();
+                    args.windows(2)
+                        .find(|w| w[0] == "--wait-network-seconds")
+                        .map(|w| w[1].clone())
+                })
+        };
+        let cdp = cdp_spec("web", "alice@example.com");
+        let ten = Some(Some(NETWORK_SETTLE_SECONDS.to_string()));
+        assert_eq!(
+            wait(&build_session_pod_with(&cdp, &cfg, at(), fwd()).unwrap()),
+            ten
+        );
+        assert_eq!(
+            wait(
+                &build_warm_pod_with("cdp-chromium", &cfg, "fs-warm-a-0", "faststeer-0", fwd())
+                    .unwrap()
+            ),
+            ten
+        );
+        let mut from_pw = cfg.clone();
+        from_pw.cdp.from_playwright = Some("1.65".parse().unwrap());
+        assert_eq!(
+            wait(&build_session_pod_with(&cdp, &from_pw, at(), fwd()).unwrap()),
+            ten
+        );
+        let mut live = cfg.clone();
+        live.playwright.live_view = true;
+        let pw = playwright_spec("web");
+        assert_eq!(
+            wait(&build_session_pod_with(&pw, &live, at(), fwd()).unwrap()),
+            Some(None)
+        );
+        let s = build_session_pod_with(&cdp, &cfg, at(), fwd()).unwrap();
+        let inits = s.spec.as_ref().unwrap().init_containers.as_ref().unwrap();
+        assert_eq!(
+            inits.last().unwrap().name,
+            FORWARDER_INIT_CONTAINER,
+            "the wait runs right before the browser container"
         );
     }
 

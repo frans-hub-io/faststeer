@@ -14,6 +14,12 @@ may change between minor versions; the release notes say how.
   it was restarted. Secrets you manage yourself (`tokens.existingSecret` and the other `existingSecret` values) still
   need `kubectl rollout restart`, as the new section
   [Rotate secrets](https://faststeer.franshub.io/upgrade/#rotate-secrets) explains.
+- The first navigation in a new CDP session (as MCP `create_session` creates them) could fail with
+  `net::ERR_NETWORK_CHANGED`. The browser started while the pod's network was still settling: the kernel finishes
+  duplicate address detection on the pod's IPv6 link-local address a second or two after the pod starts, and Chromium
+  reports such an address change to the requests in flight. The init container of a CDP pod now waits until no address
+  is tentative and the addresses and links have stayed the same for half a second (at most 10 seconds) before the
+  browser starts. The chart's admission policy allows the new arguments of that init container.
 
 ## [0.1.0] - 2026-12-19
 

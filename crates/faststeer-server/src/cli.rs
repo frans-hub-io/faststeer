@@ -69,6 +69,11 @@ pub enum Command {
     InstallForwarder {
         /// Target directory.
         dir: PathBuf,
+        /// Then wait up to this many seconds for the pod's network to settle (no tentative
+        /// IPv6 address, no address or link change for a moment), so the browser does not start
+        /// while it still changes; 0 does not wait.
+        #[arg(long, default_value_t = 0)]
+        wait_network_seconds: u64,
     },
 }
 
@@ -116,7 +121,10 @@ pub fn main() -> ExitCode {
             to,
             max_connections,
         } => crate::forward::devtools_forward(listen, to, max_connections),
-        Command::InstallForwarder { dir } => crate::forward::install_forwarder(&dir),
+        Command::InstallForwarder {
+            dir,
+            wait_network_seconds,
+        } => crate::forward::install_forwarder(&dir, wait_network_seconds),
         Command::CheckConfig => match check_config(env) {
             Ok(summary) => {
                 print!("{summary}");
