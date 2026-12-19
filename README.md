@@ -15,7 +15,7 @@ per session inside your own cluster, with sign-in, quotas, egress control and au
 Requirements: Kubernetes 1.33 or newer with a CNI that enforces NetworkPolicy, and Helm 3.18 or newer.
 
 ```sh
-helm install faststeer oci://ghcr.io/frans-hub-io/charts/faststeer --version 0.1.0 \
+helm install faststeer oci://ghcr.io/frans-hub-io/charts/faststeer --version 0.1.1 \
   --namespace faststeer --create-namespace --values values.yaml
 ```
 
@@ -60,8 +60,8 @@ covers the production settings.
 
 | | |
 |---|---|
-| Broker | `docker.io/franshub/faststeer:0.1.0`, mirrored to `ghcr.io/frans-hub-io/faststeer` |
-| Playwright server | `docker.io/franshub/faststeer-playwright-server:<Playwright version>-0.1.0`, mirrored to `ghcr.io/frans-hub-io/faststeer-playwright-server` |
+| Broker | `docker.io/franshub/faststeer:0.1.1`, mirrored to `ghcr.io/frans-hub-io/faststeer` |
+| Playwright server | `docker.io/franshub/faststeer-playwright-server:<Playwright version>-0.1.1`, mirrored to `ghcr.io/frans-hub-io/faststeer-playwright-server` |
 | Helm chart | `oci://ghcr.io/frans-hub-io/charts/faststeer` |
 
 Images and chart are signed with Sigstore and carry SBOM and provenance attestations; see

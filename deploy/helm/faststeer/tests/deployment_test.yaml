@@ -99,7 +99,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.containers[0].image
-          value: docker.io/franshub/faststeer:0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          value: docker.io/franshub/faststeer:0.1.1@sha256:0000000000000000000000000000000000000000000000000000000000000000
 
   - it: derives container ports from the configured listen addresses
     template: templates/deployment.yaml

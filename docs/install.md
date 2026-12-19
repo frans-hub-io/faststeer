@@ -12,7 +12,7 @@ The chart is published as a signed OCI artifact, `oci://ghcr.io/frans-hub-io/cha
 Docker Hub (`docker.io/franshub/faststeer` and `docker.io/franshub/faststeer-playwright-server`) and mirrored to GHCR.
 
 ```sh
-helm install faststeer oci://ghcr.io/frans-hub-io/charts/faststeer --version 0.1.0 \
+helm install faststeer oci://ghcr.io/frans-hub-io/charts/faststeer --version 0.1.1 \
   --namespace faststeer --create-namespace \
   --values values.yaml
 ```
@@ -131,7 +131,7 @@ server image of each configured version, the Playwright and CDP browser images a
 you override must be pinned too. The chart's `values-release.yaml` switches it on and nothing else.
 
 The Playwright server images are tagged `<Playwright version>-<FastSteer version>`, for example
-`docker.io/franshub/faststeer-playwright-server:1.65.1-0.1.0`. A release never overwrites the tags of an earlier
+`docker.io/franshub/faststeer-playwright-server:1.65.1-0.1.1`. A release never overwrites the tags of an earlier
 release. Each release publishes a server image for every Playwright version it supports (see the
 [release notes](release-notes.md)); to add one of them to `config.playwright.versions`, take its digest from the
 release notes or with `docker buildx imagetools inspect`, as [Upgrade](upgrade.md) shows.

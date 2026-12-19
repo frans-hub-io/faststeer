@@ -26,7 +26,7 @@ signature names the release workflow and the tag that ran it. With [cosign](http
 (cosign 2.x does not find signatures made by cosign 3):
 
 ```sh
-VERSION=0.1.0
+VERSION=0.1.1
 IDENTITY="https://github.com/frans-hub-io/faststeer/.github/workflows/release.yml@refs/tags/v$VERSION"
 ISSUER=https://token.actions.githubusercontent.com
 

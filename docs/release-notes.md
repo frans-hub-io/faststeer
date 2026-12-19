@@ -1,5 +1,30 @@
 # Release notes
 
+## 0.1.1
+
+Published as `docker.io/franshub/faststeer:0.1.1` and `ghcr.io/frans-hub-io/faststeer:0.1.1`, and
+`docker.io/franshub/faststeer-playwright-server` (mirrored to `ghcr.io/frans-hub-io/faststeer-playwright-server`) with
+the tags `1.63.0-0.1.1`, `1.64.1-0.1.1` and `1.65.1-0.1.1`; every image for linux/amd64 and linux/arm64. Helm chart
+`oci://ghcr.io/frans-hub-io/charts/faststeer` 0.1.1. The digests of the images and the chart are listed under
+**Artifacts** in the [GitHub release](https://github.com/frans-hub-io/faststeer/releases/tag/v0.1.1).
+
+A bug-fix release of FastSteer 0.1.0. Upgrade with `helm upgrade`; no values change.
+
+- **Static token changes take effect on upgrade.** Changing `tokens.static` (or an inline `postgres.url`) now rolls the
+  broker, so a token you remove stops working when the rollout finishes. Secrets you manage yourself
+  (`tokens.existingSecret`, `oidc.existingSecret`, `postgres.existingSecret`, `sessionSeal.existingSecret`) still need
+  `kubectl rollout restart`; see [Rotate secrets](upgrade.md#rotate-secrets).
+- **Reliable first navigation in CDP sessions.** The first page load in a new CDP session, as MCP `create_session`
+  creates them, could fail with `net::ERR_NETWORK_CHANGED`. The browser now starts only after the pod's network has
+  settled, which adds up to about two seconds to the start of a CDP session without a warm pool.
+- **MCP.** `end_session` is marked destructive, and a session reads `ending` as soon as `end_session` (or
+  `DELETE /api/v1/sessions/{id}`) has answered. Request bodies over 256 KiB get the JSON error `413 payload_too_large`.
+- **Sessions keep `readyAt`** after they end, for Playwright sessions too.
+- **Web interface without OIDC** shows a page that explains how to turn sign-in on, instead of a JSON error.
+- **Documentation.** Getting started waits for the ended session, the chart notes use port 8080, and Releases and
+  verification checks downloaded files with `sha256sum --ignore-missing -c` and points to the digests in the GitHub
+  release.
+
 ## 0.1.0
 
 Published as `docker.io/franshub/faststeer:0.1.0` and `ghcr.io/frans-hub-io/faststeer:0.1.0`, and

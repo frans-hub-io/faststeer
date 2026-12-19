@@ -66,7 +66,7 @@ RUN triple="$(cat /target-triple)" \
  && install -D -m 0755 "target/${triple}/release/faststeer" /out/usr/local/bin/faststeer
 
 FROM ${RUNTIME_IMAGE}
-ARG VERSION=0.1.0
+ARG VERSION=0.1.1
 ARG REVISION=unknown
 LABEL org.opencontainers.image.title="FastSteer" \
       org.opencontainers.image.description="Kubernetes-native browser session broker for Playwright tests and AI agents" \

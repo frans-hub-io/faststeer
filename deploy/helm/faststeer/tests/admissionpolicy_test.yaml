@@ -81,10 +81,10 @@ tests:
     asserts:
       - matchRegex:
           path: spec.variables[0].expression
-          pattern: 'docker.io/franshub/faststeer:0.1.0'
+          pattern: 'docker.io/franshub/faststeer:0.1.1'
       - matchRegex:
           path: spec.variables[0].expression
-          pattern: 'faststeer-playwright-server:1.65.1-0.1.0'
+          pattern: 'faststeer-playwright-server:1.65.1-0.1.1'
       - matchRegex:
           path: spec.variables[0].expression
           pattern: 'headless-shell:159'
@@ -186,7 +186,7 @@ tests:
     asserts:
       - equal:
           path: spec.variables[1].expression
-          value: '"docker.io/franshub/faststeer:0.1.0"'
+          value: '"docker.io/franshub/faststeer:0.1.1"'
       - matchRegex:
           path: spec.validations[9].expression
           pattern: "c.image != variables.brokerImage \\|\\| \\(!has\\(c.command\\) && has\\(c.args\\)"
@@ -210,7 +210,7 @@ tests:
     asserts:
       - equal:
           path: spec.variables[1].expression
-          value: '"docker.io/franshub/faststeer:0.1.0@sha256:1111111111111111111111111111111111111111111111111111111111111111"'
+          value: '"docker.io/franshub/faststeer:0.1.1@sha256:1111111111111111111111111111111111111111111111111111111111111111"'
 
   - it: guards against look-alike session pods from anyone but the broker
     documentIndex: 2

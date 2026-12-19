@@ -5,7 +5,7 @@ hide:
 
 # API reference
 
-Generated from `schemas/openapi.json` (OpenAPI 3.1, version 0.1.0). A running broker serves the same description at `/api/openapi.json` and an interactive viewer at `/api/docs`.
+Generated from `schemas/openapi.json` (OpenAPI 3.1, version 0.1.1). A running broker serves the same description at `/api/openapi.json` and an interactive viewer at `/api/docs`.
 
 Errors share one body, [ApiErrorBody](#apierrorbody). The [error codes](errors.md) page lists the codes.
 
