@@ -7,7 +7,7 @@ may change between minor versions; the release notes say how.
 
 ## [Unreleased]
 
-## [0.1.0]
+## [0.1.0] - 2026-12-19
 
 First release of FastSteer, a Kubernetes-native browser session broker for Playwright tests and AI agents.
 
@@ -53,3 +53,6 @@ First release of FastSteer, a Kubernetes-native browser session broker for Playw
   pin every image by digest.
 - Tested in CI on kind with Kubernetes 1.35, 1.36 and 1.37, with Cilium, Calico and kindnet, and under Kyverno with
   Pod Security `restricted`.
+
+[Unreleased]: https://github.com/frans-hub-io/faststeer/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/frans-hub-io/faststeer/releases/tag/v0.1.0
