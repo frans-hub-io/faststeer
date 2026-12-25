@@ -41,7 +41,7 @@ export function Shell({ children }: { children: ReactNode }) {
   );
 
   return (
-    <AppShellLayout productName="FastSteer" logo={<img src="/favicon.svg" alt="" width={28} height={28} />} navItems={navItems} commands={commands} onNavigate={(href) => void navigate(href)} homeHref="/sessions">
+    <AppShellLayout productName="FastSteer" navItems={navItems} commands={commands} onNavigate={(href) => void navigate(href)} homeHref="/sessions">
       {children}
       <Footer />
     </AppShellLayout>
