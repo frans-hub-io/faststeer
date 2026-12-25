@@ -5,8 +5,6 @@ hide:
 
 <div class="fs-hero" markdown>
 
-<p class="fs-hero__eyebrow">FastSteer by FransHub</p>
-
 # FastSteer documentation
 
 FastSteer is a Kubernetes-native browser session broker for Playwright tests and AI agents, written in Rust. Each
