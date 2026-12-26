@@ -1,5 +1,20 @@
 # Release notes
 
+## 0.1.2
+
+Published as `docker.io/franshub/faststeer:0.1.2` and `ghcr.io/frans-hub-io/faststeer:0.1.2`, and
+`docker.io/franshub/faststeer-playwright-server` (mirrored to `ghcr.io/frans-hub-io/faststeer-playwright-server`) with
+the tags `1.63.0-0.1.2`, `1.64.1-0.1.2` and `1.65.1-0.1.2`; every image for linux/amd64 and linux/arm64. Helm chart
+`oci://ghcr.io/frans-hub-io/charts/faststeer` 0.1.2. The digests of the images and the chart are listed under
+**Artifacts** in the [GitHub release](https://github.com/frans-hub-io/faststeer/releases/tag/v0.1.2).
+
+Upgrade with `helm upgrade`; no values change.
+
+- **New look of the web interface.** Colours, type, the product mark and icons follow the new FransHub design, in the
+  dark and the light theme.
+- **Phones.** The header is compact, the navigation opens in a drawer, and buttons are at least 44 px high.
+- **Documentation.** The start page, [Teams and quotas](teams.md) and the README show the web interface.
+
 ## 0.1.1
 
 Published as `docker.io/franshub/faststeer:0.1.1` and `ghcr.io/frans-hub-io/faststeer:0.1.1`, and

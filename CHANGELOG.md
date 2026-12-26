@@ -7,6 +7,14 @@ may change between minor versions; the release notes say how.
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-26
+
+Upgrade with `helm upgrade`; no values change.
+
+### Changed
+
+- The web interface follows the new FransHub design and has a compact header and a navigation drawer on phones.
+
 ## [0.1.1] - 2026-12-19
 
 Fixes from following 0.1.0 as a new user. Upgrade with `helm upgrade`; no values change.
@@ -90,6 +98,7 @@ First release of FastSteer, a Kubernetes-native browser session broker for Playw
 - Tested in CI on kind with Kubernetes 1.35, 1.36 and 1.37, with Cilium, Calico and kindnet, and under Kyverno with
   Pod Security `restricted`.
 
-[Unreleased]: https://github.com/frans-hub-io/faststeer/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/frans-hub-io/faststeer/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/frans-hub-io/faststeer/releases/tag/v0.1.2
 [0.1.1]: https://github.com/frans-hub-io/faststeer/releases/tag/v0.1.1
 [0.1.0]: https://github.com/frans-hub-io/faststeer/releases/tag/v0.1.0

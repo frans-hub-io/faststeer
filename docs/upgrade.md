@@ -69,13 +69,13 @@ by digest), and upgrade. Every FastSteer release publishes a Playwright server i
 [release notes](release-notes.md), tagged `<Playwright version>-<FastSteer version>`. Take the digests like this:
 
 ```sh
-docker buildx imagetools inspect docker.io/franshub/faststeer-playwright-server:1.64.1-0.1.1 \
+docker buildx imagetools inspect docker.io/franshub/faststeer-playwright-server:1.64.1-0.1.2 \
   --format '{{json .Manifest}}' | jq -r .digest
 docker buildx imagetools inspect mcr.microsoft.com/playwright:v1.64.1-noble --format '{{json .Manifest}}' | jq -r .digest
 ```
 
 Helm replaces lists as a whole, so repeat the entries you keep. `helm show values
-oci://ghcr.io/frans-hub-io/charts/faststeer --version 0.1.1` prints the default entry with its digests.
+oci://ghcr.io/frans-hub-io/charts/faststeer --version 0.1.2` prints the default entry with its digests.
 
 ```yaml
 config:
@@ -83,13 +83,13 @@ config:
     versions:
       - minor: "1.65"
         image: mcr.microsoft.com/playwright:v1.65.1-noble@sha256:<digest>
-        serverImage: docker.io/franshub/faststeer-playwright-server:1.65.1-0.1.1@sha256:<digest>
+        serverImage: docker.io/franshub/faststeer-playwright-server:1.65.1-0.1.2@sha256:<digest>
         browsers: [chromium, firefox, webkit]
         channels: [chromium, chromium-headless-shell]
         runAsUser: 1001
       - minor: "1.64"
         image: mcr.microsoft.com/playwright:v1.64.1-noble@sha256:<digest>
-        serverImage: docker.io/franshub/faststeer-playwright-server:1.64.1-0.1.1@sha256:<digest>
+        serverImage: docker.io/franshub/faststeer-playwright-server:1.64.1-0.1.2@sha256:<digest>
         browsers: [chromium, firefox, webkit]
         channels: [chromium, chromium-headless-shell]
         runAsUser: 1001

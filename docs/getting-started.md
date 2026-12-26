@@ -83,7 +83,7 @@ Install the chart with the node range and your token's hash, and reach the broke
 running in the background:
 
 ```sh
-helm install faststeer oci://ghcr.io/frans-hub-io/charts/faststeer --version 0.1.1 \
+helm install faststeer oci://ghcr.io/frans-hub-io/charts/faststeer --version 0.1.2 \
   --namespace faststeer --create-namespace --values values.yaml \
   --set-string "networkPolicy.sessions.nodeCIDRs[0]=$NODE_CIDR" \
   --set-string "tokens.static[0]=me:admin:sha256:$HASH"

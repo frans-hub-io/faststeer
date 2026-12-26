@@ -66,7 +66,7 @@ tests:
           value: mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579
       - equal:
           path: spec.template.spec.containers[1].image
-          value: docker.io/franshub/faststeer-playwright-server:1.65.1-0.1.1
+          value: docker.io/franshub/faststeer-playwright-server:1.65.1-0.1.2
       - equal:
           path: spec.template.spec.containers[2].image
           value: docker.io/chromedp/headless-shell:159.0.8154.59@sha256:61b560cea3966a0a935563cc1c4a17b92541bde7b75901301aef75576644d496
@@ -131,7 +131,7 @@ tests:
     documentIndex: 1
     set:
       prepull.extraImages:
-        - docker.io/franshub/faststeer-playwright-server:1.65.1-0.1.1
+        - docker.io/franshub/faststeer-playwright-server:1.65.1-0.1.2
         - example.com/extra:1
     asserts:
       - lengthEqual:
