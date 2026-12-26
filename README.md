@@ -10,6 +10,8 @@ per session inside your own cluster, with sign-in, quotas, egress control and au
 - A web interface with a live view, an audit trail, Prometheus metrics and a Grafana dashboard.
 - One Helm chart; signed images for linux/amd64 and linux/arm64.
 
+![FastSteer sessions: state, team, owner, browser and age of each browser session](docs/assets/screens/sessions.webp)
+
 ## Quick start
 
 Requirements: Kubernetes 1.33 or newer with a CNI that enforces NetworkPolicy, and Helm 3.18 or newer.

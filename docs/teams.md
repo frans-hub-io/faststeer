@@ -1,5 +1,7 @@
 # Teams and quotas
 
+![FastSteer teams: sessions in use against the quota, browsers, lifetimes and egress of each team](assets/screens/teams.webp)
+
 A team is the unit of quota, policy and network rules. Define teams in the chart values:
 
 ```yaml

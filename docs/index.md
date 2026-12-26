@@ -21,6 +21,8 @@ the Chrome DevTools Protocol, and agents that speak MCP through its MCP server. 
 
 </div>
 
+![FastSteer sessions: state, team, owner, browser and age of each browser session](assets/screens/sessions.webp)
+
 ## Why FastSteer
 
 <div class="grid cards fs-cards" markdown>
