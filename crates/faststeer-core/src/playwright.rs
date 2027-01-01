@@ -498,7 +498,7 @@ mod tests {
 
     #[test]
     fn user_agent_random_bytes_never_panic() {
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
         let mut rng = rand::rngs::StdRng::seed_from_u64(7);
         for _ in 0..5000 {
             let len = rng.random_range(0..400);
