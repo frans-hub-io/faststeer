@@ -320,6 +320,24 @@ async fn token_names_are_unique_among_active_tokens() {
 }
 
 #[tokio::test]
+async fn only_ended_tokens_are_deleted_one_by_one() {
+    let (s, shared) = store().await;
+    let at = now();
+    let a = token("a", at, 1);
+    let b = token("b", at, 30);
+    for t in [&a, &b] {
+        assert!(TokenStore::create(&s, t, at).await.unwrap());
+    }
+    assert!(!s.delete_ended(a.id, at).await.unwrap());
+    assert!(!s.delete_ended(Uuid::new_v4(), at).await.unwrap());
+    assert!(s.delete_ended(a.id, a.expires_at).await.unwrap());
+    assert!(s.revoke(b.id, at).await.unwrap());
+    assert!(s.delete_ended(b.id, at).await.unwrap());
+    assert!(s.list_all().await.unwrap().is_empty());
+    assert!(shared.lock().unwrap().items.is_empty(), "no name claims");
+}
+
+#[tokio::test]
 async fn token_purge() {
     let (s, _) = store().await;
     let at = now();

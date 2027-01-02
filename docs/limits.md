@@ -71,21 +71,27 @@ Team settings (`queue`, `ttl`, `maxSessions`, `maxSessionsPerUser`) go under `co
 
 Each broker replica counts failed credentials per client address (an IPv6 address counts by its /64 network), session
 tokens apart from sign-in cookies and API tokens. Requests with a valid credential do not count, however many run at
-once. A credential that was accepted from an address in the last 15 minutes, and a session token that was given to
-it, keep working when failures of somebody else at the same address have used up its limit. They are checked as
-always, so a revoked or expired one stops working. Any other credential from that address gets `429` with
-`Retry-After` until the limit refills.
+once. A credential that was accepted from an address in the last 25 hours, and a sign-in, API token or session token
+that was given to it, keep working when failures of somebody else at the same address have used up its limit. They are
+checked as always, so a revoked or expired one stops working. Any other credential from that address gets `429` with
+`Retry-After` until the limit refills. Each replica remembers on its own, at most 10 000 credentials, and forgets them
+when it restarts.
 
-Behind an ingress or gateway the client address is known only with `config.server.trustedProxies`; see
-[Install](install.md#behind-an-ingress).
+Behind an ingress or gateway the client address is known only with `config.server.trustedProxies`, and behind a Service
+of type `NodePort` or `LoadBalancer` only when the Service keeps it; see [Install](install.md#behind-an-ingress).
 
 ## API tokens
 
 `limits.tokensPerCreator` counts the active managed tokens that one person or static token created, together with the
 tokens that those tokens created; `limits.tokensTotal` counts all active managed tokens. A creator can also create at
-most ten times `limits.tokensPerCreator` in 24 hours, revoked and expired tokens included. Revoke tokens that are no
-longer used to make room. Existing tokens above a cap keep working; only new ones are refused. Replicas do not wait
-for each other, so creates at the same moment can go over a cap by a few.
+most ten times `limits.tokensPerCreator` in 24 hours, revoked and expired tokens included. Creates also have the rate
+of session creates (`limits.createsPerSecond`, `limits.createsBurst`), again for the creator together with its tokens.
+Revoke tokens that are no longer used to make room. Existing tokens above a cap keep working; only new ones are
+refused. Replicas do not wait for each other, so creates at the same moment can go over a cap by a few.
+
+Revoked and expired tokens stay in the list for up to 90 days. Of those older than 24 hours FastSteer keeps the newest
+`limits.tokensPerCreator` of each creator, and the store holds at most twice `limits.tokensTotal` tokens; the oldest
+ended ones are deleted first. Active tokens are never deleted this way.
 
 Identifier formats are fixed too. A session id is 26 characters of `a-z` and `2-7`. A session token is `fss_` and
 43 base64url characters. A CDP target id is 32 hexadecimal characters or a 36-character UUID. A wrong format answers

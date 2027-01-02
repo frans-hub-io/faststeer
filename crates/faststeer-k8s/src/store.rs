@@ -782,6 +782,22 @@ impl TokenStore for KubeSecretStore {
         Ok(out)
     }
 
+    async fn list_all(&self) -> anyhow::Result<Vec<ApiToken>> {
+        self.tokens().await
+    }
+
+    async fn delete_ended(&self, id: Uuid, now: DateTime<Utc>) -> anyhow::Result<bool> {
+        let Some(s) = self.token_secret_by_id(id).await? else {
+            return Ok(false);
+        };
+        let t = decode::<StoredToken>(&s)?;
+        if (!t.revoked && t.expires_at > now) || !self.delete(&s.metadata, true).await? {
+            return Ok(false);
+        }
+        self.release_name(&t.name, t.id).await?;
+        Ok(true)
+    }
+
     async fn revoke(&self, id: Uuid, at: DateTime<Utc>) -> anyhow::Result<bool> {
         let name = self
             .update_token(id, |t| {

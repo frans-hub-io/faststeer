@@ -828,3 +828,86 @@ async fn screencast_needs_a_browser() {
     .unwrap_err();
     assert!(matches!(e, ProxyError::Connect(_)), "{e:?}");
 }
+
+/// A browser that sends the head and 5 bytes of a ping, and the rest of its payload on a signal.
+async fn slow_ping_browser(rest: Vec<u8>, go: CancellationToken) -> SocketAddr {
+    use tokio::io::AsyncWriteExt;
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let (rest, go) = (rest.clone(), go.clone());
+            tokio::spawn(async move {
+                let head = read_head(&mut s).await;
+                if !head.starts_with("GET /devtools/") {
+                    let v = r#"{"webSocketDebuggerUrl":"ws://x/devtools/browser/b"}"#;
+                    let r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{v}", v.len());
+                    let _ = s.write_all(r.as_bytes()).await;
+                    return;
+                }
+                let key = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("sec-websocket-key: "))
+                    .unwrap();
+                let accept = faststeer_proxy::accept_key(key.trim().as_bytes());
+                let r = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                    accept.to_str().unwrap()
+                );
+                s.write_all(r.as_bytes()).await.unwrap();
+                s.write_all(&[0x89, 125, b'a', b'b', b'c', b'd', b'e'])
+                    .await
+                    .unwrap();
+                go.cancelled().await;
+                let _ = s.write_all(&rest).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+        }
+    });
+    addr
+}
+
+async fn read_head(s: &mut TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    while !buf.ends_with(b"\r\n\r\n") {
+        match s.read_u8().await {
+            Ok(b) => buf.push(b),
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// After the client closed it gets the close frame only, also when the broker was reading a
+/// control frame of the browser.
+#[tokio::test]
+async fn the_rest_of_a_control_frame_is_not_sent_to_the_client() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let text = br#"{"id":1,"result":{}}"#;
+    let mut rest = vec![0x81, text.len() as u8];
+    rest.extend_from_slice(text);
+    rest.resize(120, b' ');
+    let go = CancellationToken::new();
+    let pod = slow_ping_browser(rest, go.clone()).await;
+    let f = cdp_front(pod, CdpPolicy::default(), limits(), Stop::default()).await;
+    let mut s = TcpStream::connect(f.addr).await.unwrap();
+    s.write_all(
+        b"GET /cdp/devtools/browser HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let head = read_head(&mut s).await;
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // A close frame with code 1000, masked with zeros.
+    s.write_all(&[0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8])
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    go.cancel();
+    let mut got = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut got)).await;
+    assert_eq!(got.first(), Some(&0x88), "{got:?}");
+    assert_eq!(got.len(), 2 + usize::from(got[1]), "{got:?}");
+}

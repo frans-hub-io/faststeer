@@ -175,8 +175,8 @@ pub(crate) struct FrameReader<R> {
     end: usize,
     /// Bytes of the current frame not taken yet, its header included.
     left: u64,
-    /// The current frame was taken in part.
-    started: bool,
+    /// The current frame was passed on in part.
+    passing: bool,
 }
 
 pub(crate) enum CopyError {
@@ -193,7 +193,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             start: 0,
             end: 0,
             left: 0,
-            started: false,
+            passing: false,
         }
     }
 
@@ -220,7 +220,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         loop {
             if let Some(h) = parse(&self.buf[self.start..self.end], self.peer)? {
                 self.left = h.len.saturating_add(h.header as u64);
-                self.started = false;
+                self.passing = false;
                 return Ok(h);
             }
             self.fill().await?;
@@ -230,12 +230,11 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     fn take(&mut self, n: usize) {
         self.start += n;
         self.left -= n as u64;
-        self.started = true;
     }
 
     /// Whether the current frame was passed on only in part.
     pub(crate) fn mid_frame(&self) -> bool {
-        self.started && self.left > 0
+        self.passing && self.left > 0
     }
 
     /// Appends the unmasked payload of frame `h` to `out`.
@@ -290,7 +289,10 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             let n = self.left.min((self.end - self.start) as u64) as usize;
             match w.io.write(&self.buf[self.start..self.start + n]).await {
                 Ok(0) | Err(_) => return Err(CopyError::Write),
-                Ok(n) => self.take(n),
+                Ok(n) => {
+                    self.take(n);
+                    self.passing = true;
+                }
             }
             if self.start == self.end || self.left == 0 {
                 w.io.flush().await.map_err(|_| CopyError::Write)?;

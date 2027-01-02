@@ -55,6 +55,21 @@ fn api_csp() -> Option<Csp> {
 /// read lets the send buffer grow to several MiB, which count against the memory limit.
 const UNSENT_PER_CONNECTION: u32 = 256 * 1024;
 
+/// Receive buffer of a client connection: what the kernel holds of data the broker has not read
+/// yet. Without it the kernel lets the buffer of a fast sender grow to several MiB.
+const RECEIVE_BUFFER: usize = 256 * 1024;
+
+/// Bounds the kernel buffers of the connections that `listener` accepts, which inherit them.
+fn bound_kernel_buffers(listener: &TcpListener) {
+    let s = socket2::SockRef::from(listener);
+    if let Err(e) = s.set_recv_buffer_size(RECEIVE_BUFFER) {
+        tracing::debug!(error = %e, "SO_RCVBUF could not be set");
+    }
+    if let Err(e) = s.set_tcp_notsent_lowat(UNSENT_PER_CONNECTION) {
+        tracing::debug!(error = %e, "TCP_NOTSENT_LOWAT is not available");
+    }
+}
+
 /// The main router: Playwright, CDP, the REST API, the live view, MCP, the platform routes, the
 /// OpenAPI document and the embedded UI (its catch-all route serves the UI's client-side routes;
 /// every API route above takes precedence).
@@ -161,10 +176,7 @@ pub async fn serve(
     let main = TcpListener::bind(cfg.server.listen)
         .await
         .with_context(|| format!("server.listen: cannot listen on {}", cfg.server.listen))?;
-    // Accepted connections inherit it.
-    if let Err(e) = socket2::SockRef::from(&main).set_tcp_notsent_lowat(UNSENT_PER_CONNECTION) {
-        tracing::debug!(error = %e, "TCP_NOTSENT_LOWAT is not available");
-    }
+    bound_kernel_buffers(&main);
     let ops_listener = TcpListener::bind(cfg.server.metrics_listen)
         .await
         .with_context(|| {
@@ -215,4 +227,22 @@ pub async fn serve(
     let _ = ops_task.await;
     tracing::info!("stopped");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Linux doubles the value it is given for its own bookkeeping.
+    #[tokio::test]
+    async fn accepted_connections_have_bounded_receive_buffers() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        bound_kernel_buffers(&l);
+        let _client = tokio::net::TcpStream::connect(l.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (s, _) = l.accept().await.unwrap();
+        let size = socket2::SockRef::from(&s).recv_buffer_size().unwrap();
+        assert!((1..=2 * RECEIVE_BUFFER).contains(&size), "{size}");
+    }
 }

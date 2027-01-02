@@ -961,12 +961,14 @@ impl Config {
             ));
         }
         for (i, c) in s.trusted_proxies.iter().enumerate() {
-            if c.parse::<ipnet::IpNet>().is_err() {
-                return Err(invalid(
-                    format!("server.trustedProxies[{i}]"),
-                    "must be a CIDR such as 10.0.0.0/8 or fd00::/8",
-                ));
-            }
+            let why = match c.parse::<ipnet::IpNet>() {
+                Err(_) => "must be a CIDR such as 10.0.0.0/8 or fd00::/8",
+                Ok(n) if n.prefix_len() == 0 => {
+                    "must hold your proxies only, not every address: clients could then choose their own address"
+                }
+                Ok(_) => continue,
+            };
+            return Err(invalid(format!("server.trustedProxies[{i}]"), why));
         }
         Ok(())
     }
@@ -1875,6 +1877,26 @@ fn check_policy(at: &str, s: &TeamSettings, p: &TeamPolicy) -> Result<(), Config
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trusted_proxies_are_not_every_address() {
+        let m = minimal();
+        for (cidr, ok) in [
+            ("198.51.100.0/24", true),
+            ("2001:db8::/32", true),
+            ("0.0.0.0/0", false),
+            ("::/0", false),
+            ("198.51.100.7", false),
+        ] {
+            let yaml = m.replacen(
+                "server:",
+                &format!("server:\n  trustedProxies: [\"{cidr}\"]"),
+                1,
+            );
+            let r = Config::from_yaml_with_env(&yaml, |_| None);
+            assert_eq!(r.is_ok(), ok, "{cidr}: {:?}", r.err());
+        }
+    }
 
     #[test]
     fn fastproof_http_only_on_loopback_or_when_allowed() {

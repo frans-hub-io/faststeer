@@ -14,6 +14,12 @@
 
 Look at these points before you upgrade:
 
+- **Do not use `--reuse-values`.** Helm then takes the defaults of the old chart and the new ones are missing. Pass
+  your values file, or use `--reset-then-reuse-values` (Helm 3.14 or later). Where a value is missing anyway, the chart
+  keeps the protection on: the policies are rendered, the default denied ranges hold and the checks below run. A switch
+  that is neither `true` nor `false` stops the render.
+- **`config.server.trustedProxies` must not hold every address.** `0.0.0.0/0` and `::/0` are refused, by the chart and
+  by the broker. Name the ranges of your proxies.
 - **Ingress and HTTPRoute need `config.server.trustedProxies`.** With `ingress.enabled` or `httpRoute.enabled` and an
   empty list the chart stops with a message. Set the CIDRs of your ingress or gateway, or accept the old behaviour with
   `security.requireTrustedProxies: false`; see [Install](install.md#behind-an-ingress).
@@ -21,8 +27,10 @@ Look at these points before you upgrade:
   token in the values with its hash (`printf %s "$TOKEN" | sha256sum`); clients keep their token. A Secret of your own
   (`tokens.existingSecret`) is read as before.
 - **The role `user` manages its own API tokens only.** The tokens of a team are for `lead` and `admin`. A role of your
-  own with `tokens:*` keeps the whole team; one that lists `tokens:read` and `tokens:write` now covers own tokens, so add
-  `tokens:manage` where it should cover the team. Callers see other tokens as not found.
+  own with `tokens:*` keeps the whole team; one that lists `tokens:read` and `tokens:write` now covers own tokens, so
+  add `tokens:manage` where it should cover the team. Callers see other tokens as not found. Tokens created before the
+  upgrade belong to the person with the name of the creator. Those that a static token created, or a person with the
+  name of a static token, can only be managed with `tokens:manage`; they keep working.
 - **API tokens have caps**: 100 active tokens per creator and 5 000 in the installation, and a limit of creates.
   Existing tokens keep working. Raise `config.limits.tokensPerCreator` or `tokensTotal` if you need more; see
   [Limits](limits.md#api-tokens).
@@ -63,9 +71,9 @@ These defaults are stricter. Check them before you upgrade:
 - **Admission policies.** `security.admissionPolicy.enabled` is now `true`, so `helm template` renders the policies too.
   The identity that applies the chart needs the right to create `ValidatingAdmissionPolicy` objects and their bindings.
   With `auto` the render fails when Helm cannot see the API. Set `false` to go on without the policies.
-- **Denied ranges.** `168.63.129.16/32`, `::/96`, `::ffff:0:0:0/96` and `fec0::/10` are new in the defaults. If you
-  override `deniedCIDRs` or `deniedCIDRsV6`, add them: the egress probe now tries `168.63.129.16` and refuses the sessions
-  of a team that can reach it.
+- **Denied ranges.** `168.63.129.16/32`, `::/96`, `::ffff:0:0:0/96` and `fec0::/10` are new in the defaults, and
+  the chart adds them to lists of your own too. To reach such an address, name it in an `allow` rule; the egress probe
+  tries `168.63.129.16` and refuses the sessions of a team that can reach it.
 - **IPv6.** `networkPolicy.sessions.ipv6: true` now needs an IPv6 range in `nodeCIDRs`.
 - **Broker memory.** Large messages wait for room in `config.limits.messageMemoryBytes`, which follows the memory limit
   of the broker. The render fails when it does not fit that limit; see [Sizing](sizing.md#broker-memory).

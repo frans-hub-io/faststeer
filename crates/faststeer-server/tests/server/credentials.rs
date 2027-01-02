@@ -421,6 +421,139 @@ async fn the_holder_of_a_session_token_is_not_refused_for_requests_of_others() {
     assert_eq!(app.send(with_token(&path, &token)).await.0, StatusCode::OK);
 }
 
+/// A new sign-in and a new API token work from the address that got them, also over its limit.
+#[tokio::test]
+async fn new_credentials_pass_over_the_limit_of_the_address_that_got_them() {
+    let app = limited_app();
+    let create = bearer(req("POST", "/api/v1/tokens"), CI_TOKEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(json_body(
+            serde_json::json!({"name": "new", "role": "user", "scopes": ["web"]}),
+        ))
+        .unwrap();
+    let (s, _, text) = app.send(from(SHARED, create)).await;
+    assert_eq!(s, StatusCode::CREATED, "{text}");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let token = v["token"].as_str().unwrap();
+    exhaust(&app, SHARED).await;
+    let get = |t: &str| from(SHARED, with_token("/api/v1/sessions", t));
+    assert_eq!(app.send(get(token)).await.0, StatusCode::OK);
+    assert_eq!(
+        app.send(get(ADMIN_TOKEN)).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    let (app, sessions, _) = oidc_app();
+    let mut answer = axum::http::HeaderMap::new();
+    for c in [
+        "__Host-franshub_login=; Path=/; Max-Age=0".to_string(),
+        format!("__Host-franshub_session={}; Path=/; Secure", secret(1)),
+    ] {
+        answer.append(header::SET_COOKIE, c.parse().unwrap());
+    }
+    faststeer_server::session_auth::remember_sign_in(&app.state, SHARED.into(), &answer);
+    exhaust(&app, SHARED).await;
+    let me = |i: usize| {
+        let r = req("GET", "/api/v1/me")
+            .header(
+                header::COOKIE,
+                format!("__Host-franshub_session={}", secret(i)),
+            )
+            .body(Body::empty())
+            .unwrap();
+        from(SHARED, r)
+    };
+    assert_eq!(app.send(me(2)).await.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(sessions.session.load(SeqCst), 0);
+    // It is looked up; here the store does not know it.
+    assert_eq!(app.send(me(1)).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(sessions.session.load(SeqCst), 1);
+}
+
+/// Tokens that a token created share its limit of creates.
+#[tokio::test]
+async fn a_chain_of_tokens_has_one_limit_of_creates() {
+    let app = TestApp::with_config(
+        &config_yaml().replace(
+            "platform:\n  store: memory",
+            "limits: {createsPerSecond: 1, createsBurst: 3}\nplatform:\n  store: memory",
+        ),
+        FakeKnobs::default(),
+        FakeProxy::new(Mode::Accept),
+    );
+    let mut by = CI_TOKEN.to_string();
+    for i in 0..3 {
+        let (s, b) = create_token(&app, &by, &format!("t{i}")).await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        by = b["token"].as_str().unwrap().to_string();
+    }
+    let (s, b) = create_token(&app, &by, "t3").await;
+    assert_eq!(
+        (s, &b["code"]),
+        (StatusCode::TOO_MANY_REQUESTS, &"rate_limited".into()),
+        "{b}"
+    );
+}
+
+/// Releasing a user name ends what the person had, unless it stays the same person.
+#[tokio::test]
+async fn releasing_a_name_revokes_the_tokens_of_the_person() {
+    use faststeer_server::cli::end_access;
+    let stores = Stores::memory();
+    let now = Utc::now();
+    let mut ids = Vec::new();
+    for (name, by, parent) in [
+        ("a", "alice\u{1f}user", None),
+        ("child", "a\u{1f}apiToken", Some(0)),
+        ("of-token", "alice\u{1f}token", None),
+        ("old", "alice", None),
+        ("b", "bob\u{1f}user", None),
+    ] {
+        let t = ApiToken {
+            id: uuid::Uuid::now_v7(),
+            name: name.into(),
+            sha256: franshub_auth::hash_token(name),
+            role: "user".into(),
+            scopes: vec!["web".into()],
+            global: false,
+            description: None,
+            created_by: by.into(),
+            created_at: now,
+            expires_at: now + chrono::Duration::days(1),
+            last_used_at: None,
+            revoked_at: None,
+            revoked: false,
+            parent_id: parent.map(|i: usize| ids[i]),
+        };
+        ids.push(t.id);
+        assert!(stores.tokens.create(&t, now).await.unwrap());
+    }
+    let active = || async {
+        let all = stores.tokens.list_all().await.unwrap();
+        let mut n: Vec<String> = all
+            .into_iter()
+            .filter(|t| !t.revoked)
+            .map(|t| t.name)
+            .collect();
+        n.sort();
+        n
+    };
+    let none = StaticTokens::default();
+    end_access(&stores, &none, "alice", true).await.unwrap();
+    assert_eq!(active().await.len(), 5);
+
+    let catalog = Arc::new(setup::catalog().unwrap());
+    let policy = AccessPolicy::parse(catalog, "bindings: []\n").unwrap();
+    let statics = StaticTokens::parse("alice:user:0123456789abcdef-alice\n", &policy).unwrap();
+    let done = end_access(&stores, &statics, "alice", false).await.unwrap();
+    assert_eq!((done.tokens, done.unclear.len()), (2, 1));
+    assert_eq!(done.subjects.len(), 2);
+    assert_eq!(active().await, ["b", "of-token", "old"]);
+    let done = end_access(&stores, &none, "alice", false).await.unwrap();
+    assert_eq!((done.tokens, done.unclear.len()), (1, 0));
+    assert_eq!(active().await, ["b", "of-token"]);
+}
+
 async fn names(app: &TestApp, token: &str) -> Vec<String> {
     let (s, _, text) = app.send(with_token("/api/v1/tokens", token)).await;
     assert_eq!(s, StatusCode::OK, "{text}");

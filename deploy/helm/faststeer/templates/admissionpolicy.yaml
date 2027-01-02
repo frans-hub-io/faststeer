@@ -11,7 +11,7 @@
 {{- end -}}
 {{- $cdp := default dict .Values.config.cdp -}}
 {{- if $cdp.image -}}{{- $images = append $images $cdp.image -}}{{- end -}}
-{{- $images = uniq (concat $images $ap.extraImages) -}}
+{{- $images = uniq (concat $images (default list $ap.extraImages)) -}}
 {{- $name := printf "%s-%s-session-pods" $fullname .Release.Namespace -}}
 {{- $lbl := "faststeer.franshub.io" -}}
 {{- $warmReseal := printf "(request.operation == 'UPDATE' && has(oldObject.metadata.labels) && '%s/warm' in oldObject.metadata.labels && oldObject.metadata.labels['%s/warm'] == 'true' && !('%s/team' in oldObject.metadata.labels) && !('%s/session-id' in oldObject.metadata.labels) && object.metadata.labels == oldObject.metadata.labels && object.spec == oldObject.spec && has(object.metadata.annotations) && has(oldObject.metadata.annotations) && object.metadata.annotations.all(k, k == '%s/seal' || (k in oldObject.metadata.annotations && oldObject.metadata.annotations[k] == object.metadata.annotations[k])) && oldObject.metadata.annotations.all(k, k == '%s/seal' || k in object.metadata.annotations))" $lbl $lbl $lbl $lbl $lbl $lbl -}}
@@ -69,12 +69,12 @@ metadata:
 spec:
   policyName: {{ $name }}
   validationActions:
-    {{- toYaml $ap.validationActions | nindent 4 }}
+    {{- include "faststeer.validationActions" $ | nindent 4 }}
   matchResources:
     namespaceSelector:
       matchLabels:
         kubernetes.io/metadata.name: {{ $sessionsNs }}
-{{- if $ap.lookalikePods.enabled }}
+{{- if include "faststeer.on" (list . "security.admissionPolicy.lookalikePods.enabled") }}
 {{- $guard := printf "%s-%s-lookalike-pods" $fullname .Release.Namespace -}}
 {{- $sessionKeys := list (printf "%s/session" $lbl) (printf "%s/session-id" $lbl) (printf "%s/warm" $lbl) (printf "%s/probe" $lbl) -}}
 {{- $selector := include "faststeer.selector" . | fromYaml -}}
@@ -109,9 +109,9 @@ spec:
   validations:
     - expression: {{ printf "request.namespace != %s || request.userInfo.username == %s || !variables.sessionLike" ($sessionsNs | squote) ($brokerUser | squote) | quote }}
       message: only the FastSteer broker creates or changes session, warm and probe pods in this namespace
-    - expression: {{ printf "request.namespace != %s || request.userInfo.username in %s || !variables.brokerLike || variables.wasBrokerLike" (.Release.Namespace | squote) ($ap.lookalikePods.brokerPodCreators | toJson) | quote }}
+    - expression: {{ printf "request.namespace != %s || request.userInfo.username in %s || !variables.brokerLike || variables.wasBrokerLike" (.Release.Namespace | squote) (default list $ap.lookalikePods.brokerPodCreators | toJson) | quote }}
       message: only the ReplicaSet controller creates pods with the FastSteer broker's labels in this namespace
-    - expression: {{ printf "request.namespace != %s || request.operation != 'CREATE' || !variables.brokerAccount || (variables.brokerLike && request.userInfo.username in %s)" (.Release.Namespace | squote) ($ap.lookalikePods.brokerPodCreators | toJson) | quote }}
+    - expression: {{ printf "request.namespace != %s || request.operation != 'CREATE' || !variables.brokerAccount || (variables.brokerLike && request.userInfo.username in %s)" (.Release.Namespace | squote) (default list $ap.lookalikePods.brokerPodCreators | toJson) | quote }}
       message: only the FastSteer broker's own pods may run as its service account
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -123,7 +123,7 @@ metadata:
 spec:
   policyName: {{ $guard }}
   validationActions:
-    {{- toYaml $ap.validationActions | nindent 4 }}
+    {{- include "faststeer.validationActions" $ | nindent 4 }}
   matchResources:
     namespaceSelector:
       matchExpressions:
@@ -161,7 +161,7 @@ spec:
     - name: deployer
       expression: {{ printf "request.userInfo.username in %s || (has(request.userInfo.groups) && request.userInfo.groups.exists(g, g in %s))" (default list $deployers.users | toJson) (default list $deployers.groups | toJson) | quote }}
   validations:
-    - expression: {{ printf "!variables.brokerTemplate || !variables.templateChanged || variables.deployer || (request.kind.kind == 'ReplicaSet' && request.userInfo.username in %s)" ($ap.lookalikePods.deploymentControllers | toJson) | quote }}
+    - expression: {{ printf "!variables.brokerTemplate || !variables.templateChanged || variables.deployer || (request.kind.kind == 'ReplicaSet' && request.userInfo.username in %s)" (default list $ap.lookalikePods.deploymentControllers | toJson) | quote }}
       message: only the FastSteer deployers create or change workloads whose pods carry the broker's labels or run as its service account
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -173,14 +173,14 @@ metadata:
 spec:
   policyName: {{ $workloads }}
   validationActions:
-    {{- toYaml $ap.validationActions | nindent 4 }}
+    {{- include "faststeer.validationActions" $ | nindent 4 }}
   matchResources:
     namespaceSelector:
       matchLabels:
         kubernetes.io/metadata.name: {{ .Release.Namespace }}
 {{- end }}
 {{- end }}
-{{- if and $ap.secrets (include "faststeer.storeIsKube" .) }}
+{{- if and (include "faststeer.on" (list . "security.admissionPolicy.secrets")) (include "faststeer.storeIsKube" .) }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -214,13 +214,13 @@ metadata:
 spec:
   policyName: {{ $fullname }}-{{ .Release.Namespace }}-store-secrets
   validationActions:
-    {{- toYaml $ap.validationActions | nindent 4 }}
+    {{- include "faststeer.validationActions" $ | nindent 4 }}
   matchResources:
     namespaceSelector:
       matchLabels:
         kubernetes.io/metadata.name: {{ .Release.Namespace }}
 {{- end }}
-{{- if $ap.sessionAccess.enabled }}
+{{- if include "faststeer.on" (list . "security.admissionPolicy.sessionAccess.enabled") }}
 {{- $access := printf "%s-%s-session-access" $fullname .Release.Namespace -}}
 {{- $bg := $ap.sessionAccess.breakGlass }}
 ---
@@ -260,7 +260,7 @@ metadata:
 spec:
   policyName: {{ $access }}
   validationActions:
-    {{- toYaml $ap.validationActions | nindent 4 }}
+    {{- include "faststeer.validationActions" $ | nindent 4 }}
   matchResources:
     namespaceSelector:
       matchLabels:

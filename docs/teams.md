@@ -127,9 +127,13 @@ because the account was created again, release it:
 kubectl -n faststeer exec deploy/faststeer -- faststeer release-user alice@example.com
 ```
 
-That ends the sign-ins of the name; the next identity that signs in with it gets the name, with the bindings and the
-running browser sessions that belong to it. End those sessions first if they are not meant for the new owner. Replicas
-follow within ten seconds.
+That ends the sign-ins and the running browser sessions of the name, revokes the API tokens that the person created,
+with those that they created, and then gives the name free. The next identity that signs in with it gets the name and
+its bindings. When it is the same person with a new account, `--same-person` keeps the API tokens and browser sessions.
+Replicas follow within ten seconds.
+
+API tokens of earlier releases do not say whether a person or a static token created them. When a static token has the
+same name, the command prints them instead of revoking them; revoke them as the next section shows.
 
 `oidc.bindIdentity: false` turns this off, for a provider without a stable `sub`. `oidc.pairwiseSubjects: true` is for
 a provider that gives one person another `sub` for every client: access tokens and sign-ins are then recorded apart.

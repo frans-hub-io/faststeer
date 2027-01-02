@@ -24,6 +24,9 @@ use tokio::net::{TcpSocket, TcpStream};
 /// to several MiB, which count against the broker's memory limit while a client does not read.
 const POD_RECEIVE_BUFFER: u32 = 256 * 1024;
 
+/// Kernel send buffer of a connection to a session pod, for a pod that does not read.
+const POD_SEND_BUFFER: u32 = 256 * 1024;
+
 /// Where the broker finds the pod UID of a session pod address.
 pub trait PodUidSource: Send + Sync {
     /// The UID of the pod that answers at `addr`, if this source knows exactly one.
@@ -93,6 +96,7 @@ pub async fn connect_pod(addr: SocketAddr) -> io::Result<TcpStream> {
         SocketAddr::V6(_) => TcpSocket::new_v6()?,
     };
     let _ = socket.set_recv_buffer_size(POD_RECEIVE_BUFFER);
+    let _ = socket.set_send_buffer_size(POD_SEND_BUFFER);
     let mut tcp = socket.connect(addr).await?;
     let _ = tcp.set_nodelay(true);
     if let Some((uid, signer)) = auth {

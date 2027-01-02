@@ -93,9 +93,10 @@ piece and does not count.
 With the defaults 6 clients can send a message of 16 MiB at the same moment in one team, and 12 in all teams
 together; the next one waits. Clients that upload large files over CDP at the same time need a higher memory limit.
 
-The rest of the limit is for the broker itself and its connections. Plan 0.6 MiB for a connection whose client does
-not read, with the buffers of the kernel; other connections take much less. The chart refuses a message memory above
-three quarters of the memory limit, and one that has no room for two of the largest client messages.
+The rest of the limit is for the broker itself and its connections. Plan 0.6 MiB for a connection whose client does not
+read, with the buffers of the kernel; other connections take much less. The kernel holds about 0.5 MiB at most for each
+direction on each side, so a connection that is stuck both ways can take about 2 MiB. The chart refuses a message
+memory above three quarters of the memory limit, and one that has no room for two of the largest client messages.
 
 ## Timeouts
 

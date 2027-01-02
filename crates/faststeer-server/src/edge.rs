@@ -8,7 +8,7 @@
 //! - [`sign_in_limit`]: the sign-out and the sign-in callback look a cookie up in the store only
 //!   within the failure limit of the client address (S2-09), like every authentication
 //!   ([`session_auth::authenticate`]).
-//! - [`token_create_limit`]: new managed tokens are limited per principal.
+//! - [`token_create_limit`]: new managed tokens are limited per creator.
 //! - [`login_limit`]: unauthenticated `GET /auth/login` is limited per client address (S1 K-09).
 //!   The pending sign-in is an encrypted cookie, so a start writes nothing to the store.
 
@@ -16,7 +16,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
-use axum::http::{HeaderMap, Method, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use faststeer_core::error::{ErrorCode, ErrorReply};
@@ -235,12 +235,22 @@ fn unknown_to_the_store(resp: &Response) -> bool {
 }
 
 /// Holds the failure limit of [`session_auth::authenticate`] on the sign-out and the sign-in
-/// callback, which look a cookie up themselves (S2-09).
+/// callback, which look a cookie up themselves (S2-09), and remembers the cookie of a new sign-in
+/// for the client address.
 pub async fn sign_in_limit(State(s): State<AppState>, req: Request, next: Next) -> Response {
-    let Some(credential) = sign_in_lookup(&s, &req) else {
+    let remote = remote_of(req.extensions());
+    let callback = req.uri().path() == CALLBACK_PATH;
+    let resp = limited_sign_in(&s, remote, req, next).await;
+    if callback {
+        session_auth::remember_sign_in(&s, remote, resp.headers());
+    }
+    resp
+}
+
+async fn limited_sign_in(s: &AppState, remote: IpAddr, req: Request, next: Next) -> Response {
+    let Some(credential) = sign_in_lookup(s, &req) else {
         return next.run(req).await;
     };
-    let remote = remote_of(req.extensions());
     match s.credential_failures.enter(remote, &credential).await {
         Ok(lookup) => {
             let resp = next.run(req).await;
@@ -260,8 +270,9 @@ pub async fn sign_in_limit(State(s): State<AppState>, req: Request, next: Next) 
     }
 }
 
-/// Limits `POST /api/v1/tokens` per principal like session creates (`limits.createsPerSecond`,
-/// `limits.createsBurst`).
+/// Limits `POST /api/v1/tokens` like session creates (`limits.createsPerSecond`,
+/// `limits.createsBurst`), per creator: a token counts for whoever started its chain of tokens. A
+/// new token is remembered for the client address that got it.
 pub async fn token_create_limit(State(s): State<AppState>, req: Request, next: Next) -> Response {
     if req.method() != Method::POST || req.uri().path() != TOKENS_PATH {
         return next.run(req).await;
@@ -271,8 +282,10 @@ pub async fn token_create_limit(State(s): State<AppState>, req: Request, next: N
         Ok(a) => a,
         Err(e) => return e.into_response(),
     };
-    let owner = session_auth::owner_of(&auth.principal);
-    let key = owner.subject.unwrap_or(owner.name);
+    let key = match s.platform.token_creator(&auth.principal).await {
+        Ok(k) => k,
+        Err(e) => return e.into_response(),
+    };
     if let Err(seconds) = s.token_creates.take(&key) {
         let l = &s.cfg.limits;
         let r = ErrorReply::new(
@@ -285,8 +298,29 @@ pub async fn token_create_limit(State(s): State<AppState>, req: Request, next: N
         .with_retry_after(seconds);
         return refusal::json(&r);
     }
-    next.run(Request::from_parts(parts, body)).await
+    let remote = remote_of(&parts.extensions);
+    let resp = next.run(Request::from_parts(parts, body)).await;
+    if resp.status() != StatusCode::CREATED {
+        return resp;
+    }
+    let (parts, body) = resp.into_parts();
+    let bytes = match axum::body::to_bytes(body, CREATED_TOKEN_MAX).await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::error!(error = %e, "reading the answer with a new API token failed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(value) = v["token"].as_str()
+    {
+        session_auth::remember_managed_token(&s, remote, value);
+    }
+    Response::from_parts(parts, axum::body::Body::from(bytes))
 }
+
+/// Largest answer of a token create: a description, scopes and names within the body limit.
+const CREATED_TOKEN_MAX: usize = 4 * 1024 * 1024;
 
 /// The collection of managed tokens.
 const TOKENS_PATH: &str = "/api/v1/tokens";

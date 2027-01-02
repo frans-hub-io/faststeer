@@ -89,7 +89,7 @@ spec:
             - name: FASTSTEER_ACCESS_FILE
               value: /etc/faststeer/access.yaml
             - name: FASTSTEER_SESSION_SEAL_KEY_FILE
-              value: {{ printf "/etc/faststeer/seal/%s" .Values.sessionSeal.key | quote }}
+              value: {{ printf "/etc/faststeer/seal/%s" (include "faststeer.sealKey" .) | quote }}
             {{- if include "faststeer.tokensEnabled" . }}
             - name: FASTSTEER_STATIC_TOKENS_FILE
               value: {{ printf "/etc/faststeer/tokens/%s" .Values.tokens.key | quote }}
@@ -139,9 +139,9 @@ spec:
               value: {{ . | quote }}
             {{- end }}
             - name: FASTSTEER_OIDC_BIND_IDENTITY
-              value: {{ .Values.oidc.bindIdentity | quote }}
+              value: {{ ternary "true" "false" (eq (include "faststeer.on" (list . "oidc.bindIdentity")) "true") | quote }}
             - name: FASTSTEER_OIDC_PAIRWISE_SUBJECTS
-              value: {{ .Values.oidc.pairwiseSubjects | quote }}
+              value: {{ default false .Values.oidc.pairwiseSubjects | quote }}
             {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
@@ -215,8 +215,8 @@ spec:
             secretName: {{ include "faststeer.sealSecretName" . }}
             defaultMode: 0440
             items:
-              - key: {{ .Values.sessionSeal.key }}
-                path: {{ .Values.sessionSeal.key }}
+              - key: {{ include "faststeer.sealKey" . }}
+                path: {{ include "faststeer.sealKey" . }}
         {{- if .Values.oidc.enabled }}
         - name: oidc
           secret:

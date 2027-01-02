@@ -30,6 +30,7 @@ service:
   port: 8080
   metricsPort: 9090
   annotations: {}
+  externalTrafficPolicy: ""
 
 ingress:
   enabled: false

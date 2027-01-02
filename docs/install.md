@@ -125,11 +125,15 @@ config:
       - 198.51.100.0/24
 ```
 
-The list should hold the proxies only: the broker believes the client address that these senders report. If your proxy
-keeps the client address of the connection, leave the list empty and set `security.requireTrustedProxies: false`.
+The list should hold the proxies only: the broker believes the client address that these senders report. A range of
+every address (`0.0.0.0/0`, `::/0`) is refused. If your proxy keeps the client address of the connection, leave the
+list empty and set `security.requireTrustedProxies: false`.
 
 With `service.type` `NodePort` or `LoadBalancer` the metrics port stays inside the cluster, on the Service
-`<fullname>-metrics`.
+`<fullname>-metrics`. Kubernetes by default replaces the client address of such connections with the address of a node,
+so clients share their limits. `service.externalTrafficPolicy: Local` keeps the address; a proxy in front that
+`trustedProxies` names reports it. With `Local` only the nodes that run a broker replica answer. Look at the client
+addresses in the audit log to check.
 
 ## Image digests
 

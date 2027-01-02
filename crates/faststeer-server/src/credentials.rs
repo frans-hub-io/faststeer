@@ -23,8 +23,9 @@ use tokio::time::Instant;
 use crate::edge::client_key;
 use crate::ratelimit::Buckets;
 
-/// How long an accepted credential skips the failure budget of its address; every use renews it.
-pub const ACCEPTED_TTL: Duration = Duration::from_secs(15 * 60);
+/// How long an accepted credential skips the failure budget of its address; every use renews it. A
+/// job that runs once a day stays remembered.
+pub const ACCEPTED_TTL: Duration = Duration::from_secs(25 * 3600);
 /// Most accepted credentials remembered; the one used longest ago is forgotten first.
 pub const ACCEPTED_MAX: usize = 10_000;
 /// Longest wait for lookups of the same address that are not decided yet.

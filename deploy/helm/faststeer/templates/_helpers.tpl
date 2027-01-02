@@ -99,6 +99,34 @@ app.kubernetes.io/component: broker
 {{- end -}}
 {{- end -}}
 
+{{- define "faststeer.on" -}}
+{{- $path := index . 1 -}}
+{{- $v := (index . 0).Values -}}
+{{- range splitList "." $path -}}
+{{- $v = ternary (get (ternary $v dict (kindIs "map" $v)) .) "" (kindIs "map" $v) -}}
+{{- end -}}
+{{- $s := ternary "" (toString $v) (kindIs "invalid" $v) -}}
+{{- if has $s (list "" "true") -}}true
+{{- else if ne $s "false" -}}{{- fail (printf "%s must be true or false, got %q" $path $s) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "faststeer.dnsNamespace" -}}
+{{- default "kube-system" .Values.networkPolicy.sessions.dns.namespace -}}
+{{- end -}}
+
+{{- define "faststeer.dnsLabels" -}}
+{{- default (dict "k8s-app" "kube-dns") .Values.networkPolicy.sessions.dns.podLabels | toYaml -}}
+{{- end -}}
+
+{{- define "faststeer.validationActions" -}}
+{{- default (list "Deny") .Values.security.admissionPolicy.validationActions | toYaml -}}
+{{- end -}}
+
+{{- define "faststeer.sealKey" -}}
+{{- default "seal-key" .Values.sessionSeal.key -}}
+{{- end -}}
+
 {{- define "faststeer.validate" -}}
 {{- if not (and .Values.config.server .Values.config.server.publicUrl) -}}
 {{- fail "config.server.publicUrl is required" -}}
@@ -112,20 +140,22 @@ app.kubernetes.io/component: broker
 {{- if and .Values.sessions.createNamespace (eq (include "faststeer.sessionsNamespace" .) .Release.Namespace) -}}
 {{- fail "sessions.createNamespace needs sessions.namespace different from the release namespace" -}}
 {{- end -}}
-{{- if and .Values.security.requireSeparateSessionsNamespace (eq (include "faststeer.sessionsNamespace" .) .Release.Namespace) -}}
+{{- if and (include "faststeer.on" (list . "security.requireSeparateSessionsNamespace")) (eq (include "faststeer.sessionsNamespace" .) .Release.Namespace) -}}
 {{- fail "session pods run in the release namespace: anyone who can create workloads or read pods there controls every session. Set sessions.namespace to a separate namespace (recommended), or set security.requireSeparateSessionsNamespace=false to accept the shared layout" -}}
 {{- end -}}
-{{- if and .Values.security.requireTrustedProxies (or .Values.ingress.enabled .Values.httpRoute.enabled) (empty .Values.config.server.trustedProxies) -}}
+{{- if and (include "faststeer.on" (list . "security.requireTrustedProxies")) (or .Values.ingress.enabled .Values.httpRoute.enabled) (empty .Values.config.server.trustedProxies) -}}
 {{- fail "ingress.enabled or httpRoute.enabled needs config.server.trustedProxies: the addresses (CIDRs) from which the ingress or gateway connects to the broker. Without them every client has the address of the proxy and they all share one failure limit, and the audit log does not show who connected. Set security.requireTrustedProxies=false to accept this, for example when the proxy keeps the client address" -}}
 {{- end -}}
-{{- if .Values.security.requireImageDigests -}}
+{{- if not (kindIs "invalid" .Values.security.requireImageDigests) -}}
+{{- if include "faststeer.on" (list . "security.requireImageDigests") -}}
 {{- include "faststeer.requireDigests" . -}}
+{{- end -}}
 {{- end -}}
 {{- if .Values.networkPolicy.sessions.ipv6 -}}
 {{- $sp := .Values.networkPolicy.sessions -}}
-{{- $v6 := include "faststeer.splitCIDRs" (concat $sp.clusterCIDRs) | fromJson -}}
-{{- $sv6 := include "faststeer.splitCIDRs" (concat $sp.serviceCIDRs) | fromJson -}}
-{{- $nv6 := include "faststeer.splitCIDRs" (concat $sp.nodeCIDRs) | fromJson -}}
+{{- $v6 := include "faststeer.splitCIDRs" (default list $sp.clusterCIDRs) | fromJson -}}
+{{- $sv6 := include "faststeer.splitCIDRs" (default list $sp.serviceCIDRs) | fromJson -}}
+{{- $nv6 := include "faststeer.splitCIDRs" (default list $sp.nodeCIDRs) | fromJson -}}
 {{- if or (empty $v6.v6) (empty $sv6.v6) (empty $nv6.v6) -}}
 {{- fail "networkPolicy.sessions.ipv6 needs IPv6 CIDRs in clusterCIDRs, serviceCIDRs and nodeCIDRs so that pods, services and nodes stay unreachable from sessions" -}}
 {{- end -}}
@@ -144,25 +174,30 @@ app.kubernetes.io/component: broker
 {{- if and .Values.config.sessions (hasKey .Values.config.sessions "sealKeyFile") -}}
 {{- fail "config.sessions.sealKeyFile is set by the chart from sessionSeal; use sessionSeal.existingSecret and sessionSeal.key" -}}
 {{- end -}}
+{{- range list "networkPolicy.sessions.enabled" "networkPolicy.broker.enabled" "security.admissionPolicy.secrets" "security.admissionPolicy.lookalikePods.enabled" "security.admissionPolicy.sessionAccess.enabled" "oidc.bindIdentity" -}}
+{{- $_ := include "faststeer.on" (list $ .) -}}
+{{- end -}}
 {{- if and .Values.fastproof.url (not .Values.fastproof.existingSecret) -}}
 {{- fail "fastproof.url needs fastproof.existingSecret with the FastProof API token" -}}
 {{- end -}}
 {{- end -}}
 
 {{- define "faststeer.bytes" -}}
-{{- $q := toString . -}}
-{{- $units := dict "" 1 "k" 1000 "M" 1000000 "G" 1000000000 "T" 1000000000000 "Ki" 1024 "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776 -}}
+{{- $q := ternary (toString (int64 .)) (toString .) (or (kindIs "float64" .) (kindIs "int64" .) (kindIs "int" .)) -}}
+{{- $units := dict "" 1 "m" 0.001 "k" 1000 "M" 1000000 "G" 1000000000 "T" 1000000000000 "Ki" 1024 "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776 "P" 1000000000000000 "Pi" 1125899906842624 "E" 1000000000000000000 "Ei" 1152921504606846976 -}}
 {{- $unit := regexFind "[A-Za-z]*$" $q -}}
 {{- $number := trimSuffix $unit $q -}}
 {{- if and (hasKey $units $unit) (regexMatch "^[0-9]+([.][0-9]+)?$" $number) -}}
-{{- mulf (float64 $number) (float64 (get $units $unit)) | floor | int64 -}}
-{{- else -}}0{{- end -}}
+{{- mulf (float64 $number) (float64 (get $units $unit)) | floor | min 1152921504606846976 | int64 -}}
+{{- else -}}{{- fail (printf "resources.limits.memory %q is not a quantity the chart can read: use a number with Mi or Gi" $q) -}}{{- end -}}
 {{- end -}}
 
 {{- define "faststeer.messageMemory" -}}
 {{- $limits := default dict .Values.config.limits -}}
 {{- $cdp := default dict .Values.config.cdp -}}
-{{- $memory := include "faststeer.bytes" (default "" (default dict (default dict .Values.resources).limits).memory) | int64 -}}
+{{- $quantity := (default dict (default dict .Values.resources).limits).memory -}}
+{{- $memory := int64 0 -}}
+{{- if $quantity -}}{{- $memory = include "faststeer.bytes" $quantity | int64 -}}{{- end -}}
 {{- $set := int64 (default 0 $limits.messageMemoryBytes) -}}
 {{- if and (not $set) $memory -}}
 {{- $client := int64 (default 16777216 $cdp.maxClientMessageBytes) -}}
@@ -243,13 +278,12 @@ ports:
 {{- range .Values.config.playwright.versions -}}
 {{- $images = concat $images (list .image .serverImage) -}}
 {{- end -}}
-{{- $cdp := default dict .Values.config.cdp -}}
-{{- if $cdp.image -}}{{- $images = append $images $cdp.image -}}{{- end -}}
+{{- $images = append $images (default "" (default dict .Values.config.cdp).image) -}}
 {{- $images = append $images .Values.prepull.toolImage -}}
 {{- $images = concat $images .Values.prepull.extraImages -}}
 {{- range $images -}}
-{{- if not (contains "@sha256:" .) -}}
-{{- fail (printf "security.requireImageDigests: image %q has no @sha256 digest" .) -}}
+{{- if not (contains "@sha256:" (default "" .)) -}}
+{{- fail (printf "security.requireImageDigests: image %q has no @sha256 digest" (default "" .)) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -265,13 +299,22 @@ ports:
 
 {{- define "faststeer.egressExcept" -}}
 {{- $sp := .Values.networkPolicy.sessions -}}
-{{- $all := concat (default (list) $sp.deniedCIDRs) (default (list) $sp.deniedCIDRsV6) (default (list) $sp.clusterCIDRs) (default (list) $sp.serviceCIDRs) (default (list) $sp.nodeCIDRs) -}}
+{{- $v4 := $sp.deniedCIDRs -}}
+{{- if kindIs "invalid" $v4 -}}
+{{- $v4 = list "0.0.0.0/8" "10.0.0.0/8" "100.64.0.0/10" "127.0.0.0/8" "169.254.0.0/16" "172.16.0.0/12" "192.0.0.0/24" "192.168.0.0/16" "198.18.0.0/15" "224.0.0.0/4" "240.0.0.0/4" -}}
+{{- end -}}
+{{- $v6 := $sp.deniedCIDRsV6 -}}
+{{- if kindIs "invalid" $v6 -}}
+{{- $v6 = list "::/128" "::1/128" "::ffff:0:0/96" "64:ff9b::/96" "64:ff9b:1::/48" "100::/64" "2001::/32" "2002::/16" "fc00::/7" "fe80::/10" "ff00::/8" -}}
+{{- end -}}
+{{- $always := list "168.63.129.16/32" "::/96" "::ffff:0:0:0/96" "fec0::/10" -}}
+{{- $all := concat $v4 $v6 $always (default (list) $sp.clusterCIDRs) (default (list) $sp.serviceCIDRs) (default (list) $sp.nodeCIDRs) -}}
 {{- include "faststeer.splitCIDRs" $all -}}
 {{- end -}}
 
 {{- define "faststeer.sessionPorts" -}}
 {{- $sp := .Values.networkPolicy.sessions -}}
-{{- toJson (uniq (append (default (list) $sp.ports) $sp.cdpPort)) -}}
+{{- toJson (uniq (append (default (list) $sp.ports) (default 6665 $sp.cdpPort))) -}}
 {{- end -}}
 
 {{- define "faststeer.ipv4Int" -}}
@@ -294,11 +337,11 @@ ports:
 {{- end -}}
 
 {{- define "faststeer.admissionEnabled" -}}
-{{- $e := toString .Values.security.admissionPolicy.enabled -}}
-{{- if eq $e "auto" -}}
+{{- $e := .Values.security.admissionPolicy.enabled -}}
+{{- if eq (toString $e) "auto" -}}
 {{- if not (.Capabilities.APIVersions.Has "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy") -}}
 {{- fail "security.admissionPolicy.enabled is auto, but Helm sees no ValidatingAdmissionPolicy API (helm template does not ask a cluster). Set it to true, which every supported Kubernetes version serves, or to false to install without the admission policies" -}}
 {{- end -}}
 true
-{{- else if eq $e "true" -}}true{{- end -}}
+{{- else -}}{{- include "faststeer.on" (list . "security.admissionPolicy.enabled") -}}{{- end -}}
 {{- end -}}

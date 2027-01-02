@@ -8,7 +8,7 @@
 //! counted per client address ([`crate::edge::ClientAddr`]), session tokens and principal
 //! credentials apart. Over the limit the request answers `429 rate_limited` before its credential
 //! is evaluated (S1-05), so a correct guess is refused like a wrong one until the budget refills.
-//! Only a credential that this address used with success or was given in the last minutes is
+//! Only a credential that this address used with success or was given in the last day is
 //! evaluated anyway ([`crate::credentials`]). There is no limit per session id: anybody who knows
 //! the id could use it up, and a token has 256 random bits.
 //!
@@ -260,6 +260,28 @@ pub async fn authenticate(s: &AppState, parts: &Parts) -> Result<Auth, AuthFailu
 pub fn remember_token(s: &AppState, remote: IpAddr, id: &SessionId, token: &SessionToken) {
     s.token_failures
         .accepted(remote, &session_credential(id.as_str(), token.expose()));
+}
+
+/// Remembers the sign-in cookie that an answer to `remote` sets, like [`remember_token`].
+pub fn remember_sign_in(s: &AppState, remote: IpAddr, answer: &HeaderMap) {
+    for v in answer.get_all(header::SET_COOKIE) {
+        let Some(pair) = v.as_bytes().split(|b| *b == b';').next() else {
+            continue;
+        };
+        let mut h = HeaderMap::new();
+        if let Ok(v) = header::HeaderValue::from_bytes(pair) {
+            h.insert(header::COOKIE, v);
+        }
+        if let Some(c) = sign_in_cookie(s, &h) {
+            s.credential_failures.accepted(remote, &c);
+        }
+    }
+}
+
+/// Remembers a new managed token that `remote` was just given, like [`remember_token`].
+pub fn remember_managed_token(s: &AppState, remote: IpAddr, value: &str) {
+    s.credential_failures
+        .accepted(remote, &Credential::new("bearer", value));
 }
 
 fn session_credential(raw_id: &str, value: &str) -> Credential {

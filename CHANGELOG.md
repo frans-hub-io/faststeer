@@ -15,11 +15,13 @@ Read [Upgrade](https://faststeer.franshub.io/upgrade/) first: some chart default
   live view frames, `/json` answers), shared fairly between teams and sessions. The chart derives it from the broker's
   memory limit (192 MiB for 512Mi) and refuses a value that does not fit. A message that finds no room within 30
   seconds closes its connection with 1013.
+- `service.externalTrafficPolicy` for Services of type `NodePort` and `LoadBalancer`.
 - The egress probe also tries `168.63.129.16` (Azure platform address), and it logs a warning when sessions reach the
   kubelet of their node or the broker pod.
 - A weekly workflow opens an issue when the default browser images have newer builds.
 - **API token limits.** `limits.tokensPerCreator` (100), `limits.tokensTotal` (5000), and the create limit that
-  sessions have. New error code `token_limit`.
+  sessions have, for a creator together with its tokens. New error code `token_limit`. Revoked and expired tokens over
+  these numbers are deleted after a day.
 - **`platform.tokenMaxDays`** (365) sets the longest lifetime of API tokens.
 - **Web interface.** A sign-in that failed shows the reason and a button to try again.
 
@@ -28,13 +30,16 @@ Read [Upgrade](https://faststeer.franshub.io/upgrade/) first: some chart default
 - **Ingress and HTTPRoute need `config.server.trustedProxies`.** The chart stops with a message when `ingress.enabled`
   or `httpRoute.enabled` is set and the list is empty. `security.requireTrustedProxies: false` accepts an empty list.
 - **Limits of failed credentials.** Requests with a valid credential never count as failures, however many wait at
-  once. A credential in use at an address keeps working there when others use up the limit of the address. The limit
-  holds on every route that looks a credential up. There is no limit per session id any more.
+  once. A credential that was used at an address in the last 25 hours, or given to it, keeps working there when others
+  use up the limit of the address. The limit holds on every route that looks a credential up. There is no limit per
+  session id any more.
 - **API tokens per role.** `user` lists and revokes its own API tokens, `lead` those of the team. New permission
-  `tokens:manage`; a role of your own that lists `tokens:read` and `tokens:write` needs it to cover the team.
+  `tokens:manage`; a role of your own that lists `tokens:read` and `tokens:write` needs it to cover the team. A person
+  and a static token with the same name have tokens of their own.
 - **User names belong to one identity.** With OIDC a user name belongs to the identity that signed in with it first.
-  `faststeer release-user <name>` gives it free; `oidc.bindIdentity` and `oidc.pairwiseSubjects` are for providers
-  that need them.
+  `faststeer release-user <name>` ends the sign-ins and browser sessions of the name, revokes its API tokens and gives
+  it free (`--same-person` keeps the tokens and sessions); `oidc.bindIdentity` and `oidc.pairwiseSubjects` are for
+  providers that need them.
 - **Chart.** `tokens.static` takes `sha256:` hashes only. With `service.type` `NodePort` or `LoadBalancer` the metrics
   port is on the Service `<fullname>-metrics` inside the cluster. An inline `postgres.url` no longer rolls the broker
   by itself.
@@ -42,7 +47,12 @@ Read [Upgrade](https://faststeer.franshub.io/upgrade/) first: some chart default
   and traces cost it no memory. Their size limit stays `config.cdp.maxBrowserMessageBytes`.
 - `security.admissionPolicy.enabled` is `true` by default, so the policies are also rendered by `helm template`. With
   `auto` the render fails when Helm cannot see the API.
-- The default denied ranges also have `168.63.129.16/32`, `::/96`, `::ffff:0:0:0/96` and `fec0::/10`.
+- The denied ranges always have `168.63.129.16/32`, `::/96`, `::ffff:0:0:0/96` and `fec0::/10`; an `allow` rule still
+  reaches them.
+- A chart value of a protection that is missing or empty counts as its default, also with `--reuse-values`, and one that
+  is neither `true` nor `false` stops the render.
+- `server.trustedProxies` refuses a range of every address.
+- The kernel buffers of client and session pod connections have a limit in both directions.
 - `networkPolicy.sessions.ipv6: true` needs an IPv6 range in `nodeCIDRs`. The install notes ask for the cluster ranges
   when none is set.
 - `/json` answers have a fixed set of fields, statuses and content types. A list has at most 1 MiB and 1 024 entries,
