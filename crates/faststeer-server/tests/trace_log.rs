@@ -237,7 +237,7 @@ fn s2_01_no_session_token_in_trace_logs_through_the_real_start_path() {
     }
 }
 
-/// Control: the same child without the pinned filter does log a token (`rmcp` at debug), so the
+/// Control: the same child without the pinned filter does log a token (`rmcp` at trace), so the
 /// test above can see one.
 #[test]
 fn s2_control_unpinned_trace_filter_logs_the_mcp_token() {

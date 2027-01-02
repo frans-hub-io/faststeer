@@ -1092,7 +1092,7 @@ mod tests {
 
     #[test]
     fn launch_options_random_input_never_panics() {
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
         let mut rng = rand::rngs::StdRng::seed_from_u64(11);
         let alphabet = br#"{}[]":,0123456789.-eE truefalsnulheadlsimoutchanproxy\"#;
         let t = team();

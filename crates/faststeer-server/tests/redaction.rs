@@ -317,11 +317,11 @@ async fn s2_01_mcp_token_not_logged_at_debug_or_trace() {
     }
 }
 
-/// Control: without the pinned targets a debug filter logs the token (rmcp's `response message`),
-/// so the test above would see it.
+/// Control: without the pinned targets an rmcp trace filter logs the token (rmcp's `response message
+/// payload`), so the test above would see it.
 #[tokio::test]
-async fn s2_control_unpinned_debug_filter_logs_the_mcp_token() {
-    let (token, logs) = mcp_create_logged("debug").await;
+async fn s2_control_unpinned_trace_filter_logs_the_mcp_token() {
+    let (token, logs) = mcp_create_logged("debug,rmcp=trace").await;
     assert!(logs.contains(&token), "rmcp no longer logs tool results");
 }
 

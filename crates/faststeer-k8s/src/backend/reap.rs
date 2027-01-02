@@ -11,7 +11,7 @@ use faststeer_core::labels::annotation;
 use faststeer_core::metrics as m;
 use faststeer_core::{EndReason, SessionId, SessionState};
 use k8s_openapi::api::core::v1::{Node, Pod};
-use rand::Rng;
+use rand::RngExt;
 use tokio_util::sync::CancellationToken;
 
 use super::{CallError, KubeBackend};
