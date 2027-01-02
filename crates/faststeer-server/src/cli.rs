@@ -1,4 +1,4 @@
-//! The `faststeer` command line: `serve` (default), `check-config`, `openapi`.
+//! The `faststeer` command line: `serve` (default), `check-config`, `release-user`, `openapi`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -14,7 +14,7 @@ use faststeer_k8s::{KubeBackend, KubeSecretStore, StartOptions};
 use tokio_util::sync::CancellationToken;
 
 use crate::audit::{AuditOut, LineAudit};
-use crate::cdp_proxy::Cdp;
+use crate::cdp_proxy::{BudgetLimits, Cdp, MessageBudget};
 use crate::proxy::Proxy;
 use crate::state::Wiring;
 use crate::stores::Stores;
@@ -36,6 +36,17 @@ pub enum Command {
     Serve,
     /// Check the configuration, access and static tokens files; exit 1 with the first error.
     CheckConfig,
+    /// Give a user name free for another identity of the provider. Ends the sign-ins and browser
+    /// sessions of the name and revokes the API tokens it created. The next identity that signs in
+    /// with the name gets it, with the bindings of the name.
+    ReleaseUser {
+        /// The user name, as the access file and the audit log show it.
+        name: String,
+        /// The next identity is the same person (the account was created again): keep the API
+        /// tokens and the browser sessions.
+        #[arg(long)]
+        same_person: bool,
+    },
     /// Print the OpenAPI document.
     Openapi {
         /// Write it to this file instead of standard output.
@@ -135,6 +146,16 @@ pub fn main() -> ExitCode {
                 ExitCode::from(EXIT_INVALID)
             }
         },
+        Command::ReleaseUser { name, same_person } => match release_user(&name, same_person) {
+            Ok(summary) => {
+                println!("{summary}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("faststeer: {e:#}");
+                ExitCode::from(EXIT_INVALID)
+            }
+        },
         Command::Openapi { out } => {
             let doc = openapi::json();
             match out {
@@ -152,6 +173,119 @@ pub fn main() -> ExitCode {
             }
         }
     }
+}
+
+/// `release-user`: runs in a broker pod, where the configuration and the service account are.
+fn release_user(name: &str, same_person: bool) -> anyhow::Result<String> {
+    let loaded = setup::load(env)?;
+    let replica = ReplicaEnv::from_lookup(env)?;
+    if loaded.cfg.platform.store != StoreKind::Kube {
+        anyhow::bail!(
+            "platform.store: user names are kept by the kube store only; a restart releases them here"
+        );
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let client = kube::Client::try_default()
+                .await
+                .context("connecting to the Kubernetes API")?;
+            let stores = platform_stores(&client, &replica, &loaded.cfg);
+            let namespace = match loaded.cfg.sessions.namespace.as_str() {
+                "" => replica.namespace.as_str(),
+                n => n,
+            };
+            let done = end_access(&stores, &loaded.static_tokens, name, same_person).await?;
+            let sessions = match same_person {
+                true => 0,
+                false => {
+                    faststeer_k8s::end_sessions_of(
+                        client,
+                        namespace,
+                        &loaded.cfg.sessions.instance,
+                        name,
+                        &done.subjects,
+                    )
+                    .await?
+                }
+            };
+            // Last: from here on the name can be taken.
+            let released = stores.identities.release_name(name).await? > 0;
+            let mut out = format!(
+                "{name}: {}; sign-ins ended: {}; API tokens revoked: {}; browser sessions ended: {sessions}",
+                if released {
+                    "released"
+                } else {
+                    "belongs to no identity"
+                },
+                done.sign_ins,
+                done.tokens,
+            );
+            if same_person {
+                out.push_str("\nkept for the same person: API tokens and browser sessions");
+            }
+            for t in &done.unclear {
+                out.push_str(&format!("\nnot revoked, created by the person or by the static token with this name: API token {t}"));
+            }
+            Ok(out)
+        })
+}
+
+/// What [`end_access`] did.
+#[derive(Debug, Default)]
+pub struct EndedAccess {
+    /// Sign-ins ended.
+    pub sign_ins: u64,
+    /// API tokens revoked.
+    pub tokens: u64,
+    /// Owner subjects of the person's API tokens, for their browser sessions.
+    pub subjects: Vec<String>,
+    /// Active API tokens (`id name`) that a static token with the same name may have created.
+    pub unclear: Vec<String>,
+}
+
+/// Ends the sign-ins of the person `name` and, unless the name stays with the same person, revokes
+/// the API tokens the person created and those that they created.
+pub async fn end_access(
+    stores: &Stores,
+    static_tokens: &franshub_auth::StaticTokens,
+    name: &str,
+    same_person: bool,
+) -> anyhow::Result<EndedAccess> {
+    let mut done = EndedAccess {
+        sign_ins: stores.sessions.delete_sessions_of(name).await?.unwrap_or(0),
+        ..EndedAccess::default()
+    };
+    if same_person {
+        return Ok(done);
+    }
+    let now = franshub_auth::stored_precision(chrono::Utc::now());
+    // Again until nothing is left: a token that is still valid can create another one meanwhile.
+    let of = loop {
+        let all = stores.tokens.list_all().await?;
+        let of = franshub_auth::tokens_of_user(&all, static_tokens, name);
+        let before = done.tokens;
+        for t in &of.own {
+            if stores.tokens.revoke(t.id, now).await? {
+                done.tokens += 1;
+            }
+            let subject = format!("apiToken:{}", t.id);
+            if !done.subjects.contains(&subject) {
+                done.subjects.push(subject);
+            }
+        }
+        if done.tokens == before {
+            break of;
+        }
+    };
+    done.unclear = of
+        .unclear
+        .iter()
+        .filter(|t| t.status(now) == franshub_auth::TokenStatus::Active)
+        .map(|t| format!("{} {}", t.id, t.name))
+        .collect();
+    Ok(done)
 }
 
 /// `check-config`: the summary on success, the first error otherwise.
@@ -388,12 +522,19 @@ async fn run(loaded: setup::Loaded, replica: ReplicaEnv) -> anyhow::Result<()> {
             backend.namespace()
         );
     }
+    let budget = MessageBudget::new(BudgetLimits::new(
+        cfg.limits.message_memory_bytes as usize,
+        cfg.cdp.max_client_message_bytes as usize,
+    ));
     let wiring = Wiring {
         backend,
         proxy: Arc::new(Proxy::default()),
-        cdp: Arc::new(Cdp::default()),
+        cdp: Arc::new(Cdp {
+            budget: budget.clone(),
+            ..Cdp::default()
+        }),
         replica: replica.replica,
-        live_view: Arc::new(crate::live_view::RealLiveView),
+        live_view: Arc::new(crate::live_view::RealLiveView { budget }),
         fastproof: crate::fastproof::Signals::from_config(&cfg, stop.clone()),
     };
     let metrics = franshub_observe::metrics_router(telemetry.prometheus.clone());

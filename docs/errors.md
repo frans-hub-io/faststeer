@@ -23,6 +23,7 @@ plain-text body that Playwright and CDP clients print.
 | `queue_full` | 429 | The team's queue is full. |
 | `user_limit` | 429 | The per-user session limit is reached. |
 | `rate_limited` | 429 | Too many requests. Wait for the `Retry-After` time. |
+| `token_limit` | 429 | Too many API tokens of one creator or in the installation. `details.limit` is the limit; revoke tokens that are not used. |
 | `startup_failed` | 502 | The pod did not become ready. `details.reason` and `details.message` say why. |
 | `upstream_unavailable` | 502 | The pod could not be reached after it was ready. |
 | `queue_timeout` | 503 | Waited the maximum for a slot. Wait for `Retry-After`. |

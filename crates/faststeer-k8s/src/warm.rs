@@ -33,7 +33,8 @@ pub const WARM_POD_PREFIX: &str = "fs-warm-";
 pub const CLAIMED_AT_ANNOTATION: &str = faststeer_core::labels::annotation::CLAIMED_AT;
 /// SHA-256 of the pod spec a warm pod was built with (without `activeDeadlineSeconds`). A
 /// request claims only a warm pod whose shape equals the pod it would get, so team placement,
-/// resources, image fallbacks and live view always match.
+/// resources, image fallbacks and live view always match. On a session pod it holds the digest
+/// of the session fields instead ([`crate::seal::session_digest`]).
 pub const WARM_SHAPE_ANNOTATION: &str = faststeer_core::labels::annotation::WARM_SHAPE;
 /// Warm pods tried by one claim before the request starts a pod of its own.
 pub const MAX_CLAIM_ATTEMPTS: usize = 4;
@@ -683,9 +684,8 @@ pub fn claim_patch(
     let labels_t = meta.labels;
     let mut ann_t = meta.annotations;
     ann_t.insert(CLAIMED_AT_ANNOTATION.into(), format_time(now));
-    if let Some(s) = get(live.metadata.annotations.as_ref(), WARM_SHAPE_ANNOTATION) {
-        ann_t.insert(WARM_SHAPE_ANNOTATION.into(), s.to_string());
-    }
+    let digest = crate::seal::session_digest(&labels_t, &ann_t);
+    ann_t.insert(WARM_SHAPE_ANNOTATION.into(), digest);
     let deadline = claim_deadline(live, spec.ttl.max, now);
     let mut claimed = live.clone();
     claimed.metadata.labels = Some(labels_t.clone());

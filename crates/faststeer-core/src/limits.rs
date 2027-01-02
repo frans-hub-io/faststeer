@@ -13,6 +13,8 @@ pub enum Unit {
     Items,
     /// Seconds.
     Seconds,
+    /// Days.
+    Days,
     /// Milliseconds.
     Milliseconds,
     /// Per second.
@@ -34,6 +36,7 @@ impl Unit {
             Unit::Bytes => "bytes",
             Unit::Items => "items",
             Unit::Seconds => "seconds",
+            Unit::Days => "days",
             Unit::Milliseconds => "milliseconds",
             Unit::PerSecond => "per second",
             Unit::PerMinute => "per minute",
@@ -159,6 +162,26 @@ pub const CDP_CLIENT_MESSAGE: Limit =
 /// CDP browser-to-client message.
 pub const CDP_BROWSER_MESSAGE: Limit =
     limit("CDP browser message", 64 * MIB, KIB, 256 * MIB, Unit::Bytes);
+/// Memory of a replica for messages it holds whole.
+pub const MESSAGE_MEMORY: Limit = limit(
+    "message memory",
+    192 * MIB,
+    32 * MIB,
+    16 * 1024 * MIB,
+    Unit::Bytes,
+);
+/// Body of a `/json/list` answer of a browser (fixed).
+pub const JSON_LIST_BODY: Limit = limit("/json/list answer", MIB, MIB, MIB, Unit::Bytes);
+/// Entries of a `/json/list` answer (fixed).
+pub const JSON_LIST_ENTRIES: Limit = limit("/json/list entries", 1024, 1024, 1024, Unit::Items);
+/// Params of a CDP command that the broker rewrites (fixed).
+pub const CDP_REWRITTEN_PARAMS: Limit = limit(
+    "rewritten CDP params",
+    64 * KIB,
+    64 * KIB,
+    64 * KIB,
+    Unit::Bytes,
+);
 /// CDP messages per second per connection (delayed, never dropped).
 pub const CDP_MESSAGE_RATE: Limit = limit("CDP messages", 2_000, 1, 20_000, Unit::PerSecond);
 /// Control connections per CDP session.
@@ -185,8 +208,14 @@ pub const QUEUE_WAIT: Limit = limit("queue wait", 120, 0, 600, Unit::Seconds);
 pub const CREATES_PER_SECOND: Limit = limit("session creates", 10, 1, 10_000, Unit::PerSecond);
 /// Burst of session creates.
 pub const CREATES_BURST: Limit = limit("session create burst", 20, 1, 10_000, Unit::Items);
-/// Session-token failures per client address and per session id.
+/// Session-token failures per client address.
 pub const TOKEN_FAILURES: Limit = limit("session token failures", 20, 1, 10_000, Unit::PerMinute);
+/// Active managed tokens per creator, with the tokens that those created.
+pub const TOKENS_PER_CREATOR: Limit = limit("API tokens per creator", 100, 1, 1_000, Unit::Items);
+/// Active managed tokens in the installation.
+pub const TOKENS_TOTAL: Limit = limit("API tokens", 5_000, 1, 10_000, Unit::Items);
+/// Longest lifetime of a managed token.
+pub const TOKEN_MAX_DAYS: Limit = limit("API token lifetime", 365, 1, 3_650, Unit::Days);
 /// Idle TTL.
 pub const IDLE_TTL: Limit = limit("idle TTL", 300, 1, 3600, Unit::Seconds);
 /// Max TTL.
@@ -244,6 +273,10 @@ pub const ALL: &[Limit] = &[
     JSON_NEW_URL,
     CDP_CLIENT_MESSAGE,
     CDP_BROWSER_MESSAGE,
+    MESSAGE_MEMORY,
+    JSON_LIST_BODY,
+    JSON_LIST_ENTRIES,
+    CDP_REWRITTEN_PARAMS,
     CDP_MESSAGE_RATE,
     CDP_CONTROL_CONNECTIONS,
     VIEWERS_PER_SESSION,
@@ -258,6 +291,9 @@ pub const ALL: &[Limit] = &[
     CREATES_PER_SECOND,
     CREATES_BURST,
     TOKEN_FAILURES,
+    TOKENS_PER_CREATOR,
+    TOKENS_TOTAL,
+    TOKEN_MAX_DAYS,
     IDLE_TTL,
     MAX_TTL,
     STARTUP_TIMEOUT,

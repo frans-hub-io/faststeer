@@ -312,6 +312,8 @@ impl TestApp {
             policy: Arc::new(policy),
             static_tokens,
             oidc: None,
+            bind_identity: true,
+            pairwise_subjects: false,
             seal_key: None,
         };
         let tokens = Arc::new(MemoryTokenStore::default());
@@ -338,9 +340,9 @@ impl TestApp {
                     pod_name: "faststeer-0".into(),
                     pod_uid: "6f1c1f3e-8a5b-4b6c-9d2e-0a1b2c3d4e5f".into(),
                 },
-                live_view: extras
-                    .live_view
-                    .unwrap_or_else(|| Arc::new(faststeer_server::live_view::RealLiveView)),
+                live_view: extras.live_view.unwrap_or_else(|| {
+                    Arc::new(faststeer_server::live_view::RealLiveView::default())
+                }),
                 fastproof: extras.fastproof,
             },
         );

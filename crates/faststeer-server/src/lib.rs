@@ -8,6 +8,7 @@ pub mod audit;
 pub mod cdp;
 pub mod cdp_proxy;
 pub mod cli;
+pub mod credentials;
 pub mod edge;
 pub mod events;
 pub mod fastproof;

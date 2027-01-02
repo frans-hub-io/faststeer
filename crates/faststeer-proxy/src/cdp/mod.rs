@@ -15,6 +15,7 @@ use http::{Method, StatusCode};
 use url::Url;
 
 use crate::ProxyError;
+use crate::budget::MessageBudget;
 use crate::pod_http;
 
 mod inspect;
@@ -27,10 +28,10 @@ pub use inspect::{
     download_path_allowed, inspect, is_pod_local, upload_path_allowed,
 };
 pub use json::{
-    JsonEndpoint, MAX_JSON_BODY, RewriteError, decode_new_url, proxy_json, rewrite_discovery,
-    rewrite_ws_url,
+    JsonEndpoint, RewriteError, decode_new_url, proxy_json, rewrite_discovery, rewrite_ws_url,
 };
 pub use ws::proxy_ws;
+pub(crate) use ws::{UpstreamFailure, connect_upstream};
 
 /// The CDP rules and limits of one session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,6 +81,8 @@ pub struct CdpTarget {
     pub ws_base: Url,
     /// Filter rules and limits.
     pub policy: Arc<CdpPolicy>,
+    /// Memory for messages of every session of this replica.
+    pub budget: MessageBudget,
 }
 
 /// The WebSocket base of a session as clients reach it: `wss://<publicUrl host and path>/cdp/<id>`
@@ -135,18 +138,22 @@ pub(crate) async fn browser_ws_path(
     addr: SocketAddr,
     timeout: Duration,
 ) -> Result<String, ProxyError> {
-    let r = pod_http::request(addr, Method::GET, "/json/version", MAX_JSON_BODY, timeout).await?;
+    let r = pod_http::request(
+        addr,
+        Method::GET,
+        "/json/version",
+        json::MAX_VERSION_BODY,
+        timeout,
+    )
+    .await?;
     if r.status != StatusCode::OK {
         return Err(ProxyError::Status(r.status.as_u16()));
     }
-    let v: serde_json::Value = serde_json::from_slice(&r.body)
-        .map_err(|_| ProxyError::BadResponse("/json/version is not JSON"))?;
-    let url = v
-        .get("webSocketDebuggerUrl")
-        .and_then(|u| u.as_str())
-        .ok_or(ProxyError::BadResponse(
-            "/json/version has no webSocketDebuggerUrl",
-        ))?;
+    let v: json::Entry<'_> = serde_json::from_slice(&r.body)
+        .map_err(|_| ProxyError::BadResponse("/json/version is not valid JSON"))?;
+    let url = v.ws_url().ok_or(ProxyError::BadResponse(
+        "/json/version has no webSocketDebuggerUrl",
+    ))?;
     let path = json::devtools_path(url).ok_or(ProxyError::BadResponse(
         "/json/version has an unexpected webSocketDebuggerUrl",
     ))?;

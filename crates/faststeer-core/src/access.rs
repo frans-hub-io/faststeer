@@ -14,9 +14,12 @@ pub const SESSIONS_WATCH: &str = "sessions:watch";
 pub const AUDIT_READ: &str = "audit:read";
 /// `/api/v1/info` details beyond versions (global only).
 pub const SETTINGS_READ: &str = "settings:read";
-/// Platform permission: list managed tokens.
+/// Reach managed tokens that other people created.
+pub const TOKENS_MANAGE: &str = "tokens:manage";
+/// Platform permission: list managed tokens, the caller's own without [`TOKENS_MANAGE`].
 pub const TOKENS_READ: &str = "tokens:read";
-/// Platform permission: create and revoke managed tokens.
+/// Platform permission: create managed tokens and revoke them, the caller's own without
+/// [`TOKENS_MANAGE`].
 pub const TOKENS_WRITE: &str = "tokens:write";
 
 /// Whether a permission is granted per team or only globally.
@@ -67,6 +70,11 @@ pub const PERMISSIONS: &[PermissionDef] = &[
         description: "Query the audit log of the team",
     },
     PermissionDef {
+        name: TOKENS_MANAGE,
+        scope: PermissionScope::Team,
+        description: "List and revoke API tokens that other team members created",
+    },
+    PermissionDef {
         name: SETTINGS_READ,
         scope: PermissionScope::Global,
         description: "Read egress, pre-pull and configuration details of the installation",
@@ -94,15 +102,17 @@ pub const ROLES: &[RoleDef] = &[
     RoleDef {
         name: "user",
         description: "Creates sessions and manages own API tokens",
-        permissions: &[SESSIONS_READ, SESSIONS_CREATE, "tokens:*"],
+        permissions: &[SESSIONS_READ, SESSIONS_CREATE, TOKENS_READ, TOKENS_WRITE],
     },
     RoleDef {
         name: "lead",
-        description: "A user who can also end and watch teammates' sessions and read the audit log",
+        description: "A user who can also end and watch teammates' sessions, manage the team's API tokens and read the audit log",
         permissions: &[
             SESSIONS_READ,
             SESSIONS_CREATE,
-            "tokens:*",
+            TOKENS_READ,
+            TOKENS_WRITE,
+            TOKENS_MANAGE,
             SESSIONS_END,
             SESSIONS_WATCH,
             AUDIT_READ,
@@ -208,6 +218,7 @@ mod tests {
                 "sessions:end",
                 "sessions:watch",
                 "audit:read",
+                "tokens:manage",
                 "settings:read"
             ]
         );
@@ -233,10 +244,12 @@ mod tests {
             assert!(role("lead").contains(p));
         }
         assert_eq!(role("admin"), &["*"]);
+        assert!(!role("user").contains(&TOKENS_MANAGE));
+        assert!(role("lead").contains(&TOKENS_MANAGE));
         let known: Vec<_> = PERMISSIONS
             .iter()
             .map(|p| p.name)
-            .chain([TOKENS_READ, TOKENS_WRITE, "tokens:*", "*"])
+            .chain([TOKENS_READ, TOKENS_WRITE, "*"])
             .collect();
         for r in ROLES {
             for p in r.permissions {

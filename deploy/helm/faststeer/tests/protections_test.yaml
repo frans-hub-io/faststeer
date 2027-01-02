@@ -1,0 +1,157 @@
+suite: protections with missing and unknown values
+templates:
+  - templates/validate.yaml
+  - templates/routes.yaml
+  - templates/networkpolicy.yaml
+  - templates/networkpolicy-teams.yaml
+  - templates/admissionpolicy.yaml
+  - templates/deployment.yaml
+  - templates/configmap.yaml
+  - templates/secrets.yaml
+release:
+  name: fs
+  namespace: qa
+values:
+  - ../ci/minimal-values.yaml
+tests:
+  - it: asks for trusted proxies when the switch is missing
+    template: templates/validate.yaml
+    set:
+      ingress.enabled: true
+      security.requireTrustedProxies: null
+    asserts:
+      - failedTemplate:
+          errorPattern: needs config.server.trustedProxies
+
+  - it: asks for a separate sessions namespace when the switch is missing
+    template: templates/validate.yaml
+    set:
+      security.requireSeparateSessionsNamespace: null
+      sessions.namespace: ""
+      sessions.createNamespace: false
+    asserts:
+      - failedTemplate:
+          errorPattern: session pods run in the release namespace
+
+  - it: renders every admission policy when the switches are missing
+    template: templates/admissionpolicy.yaml
+    set:
+      security.admissionPolicy.enabled: null
+      security.admissionPolicy.secrets: null
+      security.admissionPolicy.validationActions: null
+      security.admissionPolicy.lookalikePods.enabled: null
+      security.admissionPolicy.sessionAccess.enabled: null
+    asserts:
+      - hasDocuments:
+          count: 6
+      - equal:
+          path: spec.validationActions
+          value: [Deny]
+        documentIndex: 1
+
+  - it: keeps the network policies when the switches are missing
+    template: templates/networkpolicy.yaml
+    set:
+      networkPolicy.sessions.enabled: null
+      networkPolicy.broker.enabled: null
+      networkPolicy.sessions.cdpPort: null
+      networkPolicy.sessions.dns.podLabels: null
+    asserts:
+      - equal:
+          path: spec.egress[0].to[0].podSelector.matchLabels
+          value:
+            k8s-app: kube-dns
+        documentIndex: 0
+      - hasDocuments:
+          count: 2
+      - contains:
+          path: spec.ingress[0].ports
+          content:
+            port: 6665
+            protocol: TCP
+        documentIndex: 0
+
+  - it: keeps the denied ranges when the lists are missing
+    template: templates/networkpolicy-teams.yaml
+    set:
+      networkPolicy.sessions.enabled: null
+      networkPolicy.sessions.deniedCIDRs: null
+      networkPolicy.sessions.deniedCIDRsV6: null
+    asserts:
+      - contains:
+          path: spec.egress[0].to[0].ipBlock.except
+          content: 10.0.0.0/8
+      - contains:
+          path: spec.egress[0].to[0].ipBlock.except
+          content: 169.254.0.0/16
+      - contains:
+          path: spec.egress[0].to[0].ipBlock.except
+          content: 168.63.129.16/32
+
+  - it: adds the platform ranges to a list of its own
+    template: templates/networkpolicy-teams.yaml
+    set:
+      networkPolicy.sessions.deniedCIDRs: [10.0.0.0/8]
+    asserts:
+      - equal:
+          path: spec.egress[0].to[0].ipBlock.except
+          value:
+            - 10.0.0.0/8
+            - 168.63.129.16/32
+
+  - it: keeps user names bound and the seal key mounted when the values are missing
+    template: templates/deployment.yaml
+    set:
+      oidc.enabled: true
+      oidc.issuer: https://idp.example.com
+      oidc.clientId: faststeer
+      oidc.existingSecret: oidc
+      oidc.bindIdentity: null
+      oidc.pairwiseSubjects: null
+      sessionSeal.key: null
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FASTSTEER_OIDC_BIND_IDENTITY
+            value: "true"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FASTSTEER_OIDC_PAIRWISE_SUBJECTS
+            value: "false"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FASTSTEER_SESSION_SEAL_KEY_FILE
+            value: /etc/faststeer/seal/seal-key
+
+  - it: reads every form of a memory limit
+    template: templates/configmap.yaml
+    set:
+      resources.limits.memory: 536870912000m
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "messageMemoryBytes: 201326592"
+
+  - it: refuses an image without a digest when the CDP image is missing
+    template: templates/validate.yaml
+    set:
+      security.requireImageDigests: true
+      image.digest: sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579
+      config.playwright.versions:
+        - minor: "1.65"
+          image: example.com/a@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579
+          serverImage: example.com/b@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579
+      config.cdp.image: null
+    asserts:
+      - failedTemplate:
+          errorPattern: has no @sha256 digest
+
+  - it: refuses a trusted proxy range of every address
+    template: templates/validate.yaml
+    set:
+      config.server.trustedProxies: [0.0.0.0/0]
+    asserts:
+      - failedTemplate: {}

@@ -1,12 +1,14 @@
 //! `KubeSecretStore` (`30-interfaces.md` §10): the platform's managed-token store
-//! ([`TokenStore`]) and sign-in session store ([`SessionStore`]) on labelled Secrets, so every
-//! broker replica shares them without a database.
+//! ([`TokenStore`]), sign-in session store ([`SessionStore`]) and record of who a user name
+//! belongs to ([`IdentityStore`]) on labelled Secrets, so every broker replica shares them without
+//! a database.
 //!
 //! Layout: Secrets labelled `faststeer.franshub.io/instance` and `faststeer.franshub.io/store`;
 //! `fs-tok-<token sha256>` (`store: token`, label `token-id`), `fs-tokname-<sha256 of the
 //! name>` (`store: token-name`, the id of the token that holds the name, so two replicas never
-//! create two active tokens with one name), `fs-ses-<key>` (`store: session`) and
-//! `fs-login-<key>` (`store: login`); the record is JSON in `data.record`, sessions and logins
+//! create two active tokens with one name), `fs-ses-<key>` (`store: session`), `fs-login-<key>`
+//! (`store: login`) and `fs-identity-<sha256 of the user name>` (`store: identity`, the subjects
+//! that own the name, one Secret per name so that deleting it releases the name); the record is JSON in `data.record`, sessions and logins
 //! carry their expiry in the `faststeer.franshub.io/expires-at` annotation. Every update is a
 //! replace conditioned on `resourceVersion`, every delete carries a UID precondition. Errors and
 //! logs never contain record contents or Secret names.
@@ -31,6 +33,7 @@ use chrono::{DateTime, Utc};
 use faststeer_core::ids::is_sha256_hex;
 use faststeer_core::labels::{self, format_time, label};
 use franshub_auth::{ApiToken, TokenStatus, TokenStore};
+use franshub_oidc::IdentityStore;
 use franshub_oidc::session::{PendingLogin, SessionRecord, SessionStore};
 use k8s_openapi::ByteString;
 use k8s_openapi::api::core::v1::Secret;
@@ -53,6 +56,7 @@ const KIND_TOKEN: &str = "token";
 const KIND_TOKEN_NAME: &str = "token-name";
 const KIND_SESSION: &str = "session";
 const KIND_LOGIN: &str = "login";
+const KIND_IDENTITY: &str = "identity";
 const CAS_ATTEMPTS: usize = 5;
 const LOGIN_RECOUNT: Duration = Duration::from_secs(10);
 const LIST_MAX: usize = 10_000;
@@ -195,6 +199,21 @@ struct NameClaim {
     id: Uuid,
 }
 
+/// Who owns a user name, by issuer and audience ([`IdentityStore`]).
+#[derive(Default, Serialize, Deserialize)]
+struct StoredIdentity {
+    name: String,
+    subjects: Vec<StoredSubject>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredSubject {
+    issuer: String,
+    audience: String,
+    /// SHA-256 of the subject.
+    subject: String,
+}
+
 #[derive(Default)]
 struct LoginCount {
     count: u64,
@@ -233,7 +252,7 @@ impl StoreError {
     }
 }
 
-/// [`TokenStore`] and [`SessionStore`] on Secrets.
+/// [`TokenStore`], [`SessionStore`] and [`IdentityStore`] on Secrets.
 pub struct KubeSecretStore {
     secrets: Api<Secret>,
     namespace: String,
@@ -274,6 +293,10 @@ fn session_secret_name(key: &str) -> String {
 
 fn login_secret_name(key: &str) -> String {
     format!("fs-login-{key}")
+}
+
+fn identity_secret_name(name: &str) -> String {
+    format!("fs-identity-{}", sha256_hex(name))
 }
 
 fn encode<T: Serialize>(v: &T) -> anyhow::Result<Vec<u8>> {
@@ -759,6 +782,22 @@ impl TokenStore for KubeSecretStore {
         Ok(out)
     }
 
+    async fn list_all(&self) -> anyhow::Result<Vec<ApiToken>> {
+        self.tokens().await
+    }
+
+    async fn delete_ended(&self, id: Uuid, now: DateTime<Utc>) -> anyhow::Result<bool> {
+        let Some(s) = self.token_secret_by_id(id).await? else {
+            return Ok(false);
+        };
+        let t = decode::<StoredToken>(&s)?;
+        if (!t.revoked && t.expires_at > now) || !self.delete(&s.metadata, true).await? {
+            return Ok(false);
+        }
+        self.release_name(&t.name, t.id).await?;
+        Ok(true)
+    }
+
     async fn revoke(&self, id: Uuid, at: DateTime<Utc>) -> anyhow::Result<bool> {
         let name = self
             .update_token(id, |t| {
@@ -902,6 +941,20 @@ impl SessionStore for KubeSecretStore {
         anyhow::bail!("the sign-in session kept changing concurrently")
     }
 
+    async fn delete_sessions_of(&self, name: &str) -> anyhow::Result<Option<u64>> {
+        let lp = ListParams::default().labels(&self.selector(KIND_SESSION));
+        let list = self.call("list", self.secrets.list(&lp)).await?;
+        let mut n = 0;
+        for s in list.items {
+            if decode::<SessionRecord>(&s).is_ok_and(|r| r.name == name)
+                && self.delete(&s.metadata, false).await?
+            {
+                n += 1;
+            }
+        }
+        Ok(Some(n))
+    }
+
     async fn delete_session(&self, key: &str) -> anyhow::Result<Option<SessionRecord>> {
         if !is_sha256_hex(key) {
             return Ok(None);
@@ -997,6 +1050,74 @@ impl SessionStore for KubeSecretStore {
 
     async fn purge_expired(&self, now: DateTime<Utc>) -> anyhow::Result<u64> {
         Ok(self.purge_kind(KIND_SESSION, now).await? + self.purge_kind(KIND_LOGIN, now).await?)
+    }
+}
+
+#[async_trait]
+impl IdentityStore for KubeSecretStore {
+    async fn claim_name(
+        &self,
+        issuer: &str,
+        audience: &str,
+        name: &str,
+        subject: &str,
+    ) -> anyhow::Result<String> {
+        let secret = identity_secret_name(name);
+        for _ in 0..CAS_ATTEMPTS {
+            let cur = self.get_secret(&secret, KIND_IDENTITY).await?;
+            let mut id: StoredIdentity = match &cur {
+                Some(s) => decode(s)?,
+                None => StoredIdentity {
+                    name: name.to_string(),
+                    ..StoredIdentity::default()
+                },
+            };
+            if let Some(s) = id
+                .subjects
+                .iter()
+                .find(|s| s.issuer == issuer && s.audience == audience)
+            {
+                return Ok(s.subject.clone());
+            }
+            id.subjects.push(StoredSubject {
+                issuer: issuer.to_string(),
+                audience: audience.to_string(),
+                subject: subject.to_string(),
+            });
+            let record = encode(&id)?;
+            let written = match cur {
+                Some(mut s) => {
+                    s.data = Some([(RECORD.to_string(), ByteString(record))].into());
+                    self.replace(&s).await
+                }
+                None => {
+                    let s = self.secret(secret.clone(), KIND_IDENTITY, &[], None, record);
+                    self.call("create", self.secrets.create(&PostParams::default(), &s))
+                        .await
+                }
+            };
+            match written {
+                Ok(_) => return Ok(subject.to_string()),
+                Err(e) if matches!(e.code(), Some(404 | 409)) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::bail!("the record of a user name kept changing concurrently")
+    }
+
+    async fn release_name(&self, name: &str) -> anyhow::Result<u64> {
+        let Some(s) = self
+            .get_secret(&identity_secret_name(name), KIND_IDENTITY)
+            .await?
+        else {
+            return Ok(0);
+        };
+        let n = decode::<StoredIdentity>(&s).map_or(1, |i| i.subjects.len() as u64);
+        Ok(if self.delete(&s.metadata, false).await? {
+            n
+        } else {
+            0
+        })
     }
 }
 

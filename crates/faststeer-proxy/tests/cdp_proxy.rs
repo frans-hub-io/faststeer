@@ -9,9 +9,11 @@ use std::time::Duration;
 
 use common::Ev;
 use common::cdp::{
-    BROWSER_ID, CdpFront, FRAME_B64, FakeBrowser, PAGE_A, PAGE_B, Seen, cdp_front, fake_browser,
+    BROWSER_ID, CdpFront, FRAME_B64, FakeBrowser, PAGE_A, PAGE_B, Seen, cdp_front, cdp_front_with,
+    fake_browser,
 };
 use faststeer_core::ids::TargetId;
+use faststeer_proxy::budget::{BudgetLimits, MessageBudget};
 use faststeer_proxy::cdp::{CdpPolicy, browser_ready};
 use faststeer_proxy::screencast::{self, LiveViewOptions};
 use faststeer_proxy::{CloseCause, ProxyError, ProxyLimits, Stop, UpgradeOutcome};
@@ -302,6 +304,137 @@ async fn oversized_messages_close_with_1009() {
 }
 
 #[tokio::test]
+async fn large_answers_pass_and_never_mix_with_answers_of_the_broker() {
+    let (_b, f) = setup(CdpPolicy::default(), Stop::default()).await;
+    let cfg = tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(None)
+        .max_frame_size(None);
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async_with_config(f.ws("/devtools/browser"), Some(cfg), false)
+            .await
+            .unwrap();
+    let size = 20 * 1024 * 1024;
+    send(
+        &mut ws,
+        json!({"id": 1, "method": "Test.big", "params": {"size": size}}),
+    )
+    .await;
+    for i in 0..50 {
+        send(&mut ws, json!({"id": i, "method": "Browser.crash"})).await;
+    }
+    let (mut big, mut blocked) = (0, 0);
+    while big + blocked < 51 {
+        match recv(&mut ws).await {
+            Message::Text(t) if t.len() == size => big += 1,
+            Message::Text(t) => {
+                assert!(t.contains("Browser.crash is not allowed"), "{t}");
+                blocked += 1;
+            }
+            m => panic!("{m:?}"),
+        }
+    }
+    assert_eq!((big, blocked), (1, 50));
+}
+
+#[tokio::test]
+async fn pings_are_answered_by_the_broker() {
+    let (_b, f) = setup(CdpPolicy::default(), Stop::default()).await;
+    let mut ws = open(&f, "/devtools/browser").await;
+    ws.send(Message::Ping("p1".into())).await.unwrap();
+    assert_eq!(recv(&mut ws).await, Message::Pong("p1".into()));
+}
+
+#[tokio::test]
+async fn a_command_without_room_closes_with_1013() {
+    let b = fake_browser().await;
+    let budget = MessageBudget::new(BudgetLimits {
+        total: 1024 * 1024,
+        per_team: 1024 * 1024,
+        per_session: 100 * 1024,
+        wait: Duration::from_millis(100),
+    });
+    let mut f = cdp_front_with(
+        b.addr,
+        CdpPolicy::default(),
+        limits(),
+        Stop::default(),
+        budget.clone(),
+    )
+    .await;
+    let mut ws = open(&f, "/devtools/browser").await;
+    let eval = |n: usize| json!({"id": 1, "method": "Runtime.evaluate", "params": {"expression": "x".repeat(n)}});
+    send(&mut ws, eval(90 * 1024)).await;
+    assert_eq!(recv_json(&mut ws).await["id"], 1);
+    assert_eq!(budget.reserved(), 0);
+    send(&mut ws, eval(200 * 1024)).await;
+    let (code, reason) = recv_close(&mut ws).await;
+    assert_eq!(code, 1013);
+    assert!(reason.contains("too many large messages"), "{reason}");
+    assert_eq!(close_event(&mut f).await.1, CloseCause::Busy);
+}
+
+/// A browser whose every `/json` answer has this status line, an HTML type and an HTML body.
+async fn html_browser(status: &'static str) -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut s, _)) = l.accept().await {
+            let mut buf = [0; 1024];
+            let _ = s.read(&mut buf).await;
+            let r = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nLocation: https://example.com/\r\nContent-Length: 12\r\n\r\n<h1>Hi!</h1>"
+            );
+            let _ = s.write_all(r.as_bytes()).await;
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn json_answers_have_the_status_type_and_text_of_the_broker() {
+    for (status, close, list) in [
+        ("200 OK", 200, 502),
+        ("404 Not Found", 404, 404),
+        ("302 Found", 502, 502),
+        ("401 Unauthorized", 502, 502),
+    ] {
+        let pod = html_browser(status).await;
+        let f = cdp_front(pod, CdpPolicy::default(), limits(), Stop::default()).await;
+        for (path, want) in [
+            (format!("/json/close/{PAGE_A}"), close),
+            (format!("/json/activate/{PAGE_A}"), close),
+            ("/json/list".to_string(), list),
+        ] {
+            let (head, body) = raw_get(f.addr, &format!("/cdp{path}")).await;
+            assert!(
+                head.starts_with(&format!("HTTP/1.1 {want} ")),
+                "{status} {path}: {head}"
+            );
+            assert!(
+                head.contains("content-type: text/plain; charset=utf-8"),
+                "{head}"
+            );
+            assert!(!head.contains("location") && !body.contains('<'), "{body}");
+        }
+    }
+}
+
+async fn raw_get(addr: SocketAddr, path: &str) -> (String, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let r = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    s.write_all(r.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).await.unwrap();
+    let (head, body) = out.split_once("\r\n\r\n").unwrap();
+    (
+        head.to_lowercase().replace("http/1.1", "HTTP/1.1"),
+        body.to_string(),
+    )
+}
+
+#[tokio::test]
 async fn browser_close_and_drop_reach_the_client() {
     let (mut b, mut f) = setup(CdpPolicy::default(), Stop::default()).await;
     let mut ws = open(&f, "/devtools/browser").await;
@@ -567,7 +700,14 @@ async fn screencast_follows_targets_and_acks() {
         max_fps: 15,
         ..LiveViewOptions::default()
     };
-    let (mut sc, ctl) = screencast::start(b.addr, opts).await.unwrap();
+    let (mut sc, ctl) = screencast::start(
+        b.addr,
+        opts,
+        &MessageBudget::default(),
+        common::budget_key(),
+    )
+    .await
+    .unwrap();
     let jpeg = data_encoding::BASE64.decode(FRAME_B64.as_bytes()).unwrap();
     for _ in 0..3 {
         let fr = tokio::time::timeout(Duration::from_secs(5), sc.frames.recv())
@@ -651,7 +791,14 @@ async fn screencast_frames_are_paced_by_acks() {
         max_fps: 2,
         ..LiveViewOptions::default()
     };
-    let (mut sc, ctl) = screencast::start(b.addr, opts).await.unwrap();
+    let (mut sc, ctl) = screencast::start(
+        b.addr,
+        opts,
+        &MessageBudget::default(),
+        common::budget_key(),
+    )
+    .await
+    .unwrap();
     let start = Instant::now();
     // The first ack goes at once, then one every 500 ms: frame 5 comes after 4 acks, 3 paced.
     for _ in 0..5 {
@@ -671,8 +818,96 @@ async fn screencast_needs_a_browser() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dead = l.local_addr().unwrap();
     drop(l);
-    let e = screencast::start(dead, LiveViewOptions::default())
-        .await
-        .unwrap_err();
+    let e = screencast::start(
+        dead,
+        LiveViewOptions::default(),
+        &MessageBudget::default(),
+        common::budget_key(),
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(e, ProxyError::Connect(_)), "{e:?}");
+}
+
+/// A browser that sends the head and 5 bytes of a ping, and the rest of its payload on a signal.
+async fn slow_ping_browser(rest: Vec<u8>, go: CancellationToken) -> SocketAddr {
+    use tokio::io::AsyncWriteExt;
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let (rest, go) = (rest.clone(), go.clone());
+            tokio::spawn(async move {
+                let head = read_head(&mut s).await;
+                if !head.starts_with("GET /devtools/") {
+                    let v = r#"{"webSocketDebuggerUrl":"ws://x/devtools/browser/b"}"#;
+                    let r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{v}", v.len());
+                    let _ = s.write_all(r.as_bytes()).await;
+                    return;
+                }
+                let key = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("sec-websocket-key: "))
+                    .unwrap();
+                let accept = faststeer_proxy::accept_key(key.trim().as_bytes());
+                let r = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                    accept.to_str().unwrap()
+                );
+                s.write_all(r.as_bytes()).await.unwrap();
+                s.write_all(&[0x89, 125, b'a', b'b', b'c', b'd', b'e'])
+                    .await
+                    .unwrap();
+                go.cancelled().await;
+                let _ = s.write_all(&rest).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+        }
+    });
+    addr
+}
+
+async fn read_head(s: &mut TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    while !buf.ends_with(b"\r\n\r\n") {
+        match s.read_u8().await {
+            Ok(b) => buf.push(b),
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// After the client closed it gets the close frame only, also when the broker was reading a
+/// control frame of the browser.
+#[tokio::test]
+async fn the_rest_of_a_control_frame_is_not_sent_to_the_client() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let text = br#"{"id":1,"result":{}}"#;
+    let mut rest = vec![0x81, text.len() as u8];
+    rest.extend_from_slice(text);
+    rest.resize(120, b' ');
+    let go = CancellationToken::new();
+    let pod = slow_ping_browser(rest, go.clone()).await;
+    let f = cdp_front(pod, CdpPolicy::default(), limits(), Stop::default()).await;
+    let mut s = TcpStream::connect(f.addr).await.unwrap();
+    s.write_all(
+        b"GET /cdp/devtools/browser HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let head = read_head(&mut s).await;
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // A close frame with code 1000, masked with zeros.
+    s.write_all(&[0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8])
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    go.cancel();
+    let mut got = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut got)).await;
+    assert_eq!(got.first(), Some(&0x88), "{got:?}");
+    assert_eq!(got.len(), 2 + usize::from(got[1]), "{got:?}");
 }

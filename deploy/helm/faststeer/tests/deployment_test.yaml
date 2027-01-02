@@ -148,6 +148,16 @@ tests:
           content:
             name: FASTSTEER_OIDC_REDIRECT_URL
             value: https://faststeer.example.com/auth/callback
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FASTSTEER_OIDC_BIND_IDENTITY
+            value: "true"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FASTSTEER_OIDC_PAIRWISE_SUBJECTS
+            value: "false"
 
   - it: mounts the session seal key into the broker only as a file
     template: templates/deployment.yaml
@@ -232,11 +242,10 @@ tests:
               secretName: mine
               defaultMode: 288
 
-  - it: rolls the broker when the inline PostgreSQL URL changes
+  - it: puts nothing derived from the inline PostgreSQL URL on the pod
     template: templates/deployment.yaml
     set:
       postgres.url: postgres://faststeer@db.example.com/faststeer
     asserts:
-      - equal:
+      - notExists:
           path: spec.template.metadata.annotations["checksum/postgres"]
-          value: 93572f978a42864808d6dbf6f70c3abac68107cc255e384c4cfb9f421ed4cbdf

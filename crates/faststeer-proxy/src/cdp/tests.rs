@@ -545,6 +545,33 @@ fn deep_nesting_does_not_overflow() {
 }
 
 #[test]
+fn single_fields_have_limits() {
+    let long = "x".repeat(1025);
+    for text in [
+        format!(r#"{{"id":1,"method":"{long}"}}"#),
+        format!(r#"{{"id":1,"method":"Runtime.enable","sessionId":"{long}"}}"#),
+    ] {
+        assert_eq!(msg(&text), ClientMessage::Invalid(NOT_A_COMMAND));
+    }
+    let url = format!("https://example.com/{}", "a".repeat(2 * 1024 * 1024));
+    assert_eq!(
+        blocked(&check("Page.navigate", json!({"url": url}))),
+        Some(("Page.navigate", "the URL is longer than 2 MiB"))
+    );
+    let params = json!({"downloadPath": "/var/x", "pad": "x".repeat(64 * 1024)});
+    assert_eq!(
+        blocked(&check("Browser.setDownloadBehavior", params)),
+        Some((
+            "Browser.setDownloadBehavior",
+            "the params are longer than 64 KiB"
+        ))
+    );
+    let body =
+        json!({"requestId": "1", "url": "https://example.com/", "postData": "x".repeat(3 << 20)});
+    assert_eq!(check("Fetch.continueRequest", body), Verdict::Forward);
+}
+
+#[test]
 fn size_limit_is_checked_too() {
     let small = CdpPolicy {
         max_client_message: 64,
@@ -656,6 +683,22 @@ fn rewrite_refuses_other_shapes() {
     assert!(rewrite_discovery(b"[]", &base()).is_ok());
     let deep = format!("[{}]", "[".repeat(10_000) + &"]".repeat(10_000));
     assert!(rewrite_discovery(deep.as_bytes(), &base()).is_err());
+}
+
+#[test]
+fn rewrite_keeps_only_the_strings_chrome_sends() {
+    let body = br#"[{"id":"A","title":"t\u00e9","parentId":"B","attached":true,"x":{"y":[1]},"type":5,"url":["a"]}]"#;
+    let out: Value = serde_json::from_slice(&rewrite_discovery(body, &base()).unwrap()).unwrap();
+    assert_eq!(
+        out,
+        json!([{"id": "A", "title": "t\u{e9}", "parentId": "B"}])
+    );
+    let list = |n: usize| format!("[{}]", vec!["{}"; n].join(","));
+    assert!(rewrite_discovery(list(1024).as_bytes(), &base()).is_ok());
+    assert_eq!(
+        rewrite_discovery(list(1025).as_bytes(), &base()),
+        Err(RewriteError::Shape)
+    );
 }
 
 #[test]

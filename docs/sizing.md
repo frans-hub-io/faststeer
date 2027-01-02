@@ -66,7 +66,7 @@ it on and check `faststeer_prepull_nodes_ready`.
 ## Broker replicas
 
 The chart's default is one broker replica with 100m and 128Mi requested and 1 CPU and 512Mi as limits. The broker
-copies bytes for Playwright sessions and reads each CDP message, so its CPU follows traffic more than session count.
+copies bytes for Playwright sessions and reads each CDP command, so its CPU follows traffic more than session count.
 
 - Use two or more replicas (`replicaCount`) for availability: the chart adds a PodDisruptionBudget and you can spread
   the pods with `topologySpreadConstraints`. State lives in the Kubernetes API, so any replica can serve any request.
@@ -76,6 +76,27 @@ copies bytes for Playwright sessions and reads each CDP message, so its CPU foll
   (`queue.maxLength`, `queue.maxWaitSeconds`).
 - Every session creates a pod and a slot Lease, so the Kubernetes API server sees load proportional to session churn.
   Check `faststeer_kube_requests_total` if your API server is small.
+
+### Broker memory
+
+The broker holds messages of CDP clients, live view frames and `/json` answers whole, and keeps them together within
+`config.limits.messageMemoryBytes`. The chart sets it to three eighths of `resources.limits.memory` unless you set it
+yourself: 192 MiB for the default limit of 512Mi. What browsers send, and all Playwright traffic, is passed on piece by
+piece and does not count.
+
+| Memory limit | Message memory | One team | One session |
+|---|---|---|---|
+| 256Mi | 96 MiB | 48 MiB | 16 MiB |
+| 512Mi (default) | 192 MiB | 96 MiB | 32 MiB |
+| 1Gi | 384 MiB | 192 MiB | 64 MiB |
+
+With the defaults 6 clients can send a message of 16 MiB at the same moment in one team, and 12 in all teams
+together; the next one waits. Clients that upload large files over CDP at the same time need a higher memory limit.
+
+The rest of the limit is for the broker itself and its connections. Plan 0.6 MiB for a connection whose client does not
+read, with the buffers of the kernel; other connections take much less. The kernel holds about 0.5 MiB at most for each
+direction on each side, so a connection that is stuck both ways can take about 2 MiB. The chart refuses a message
+memory above three quarters of the memory limit, and one that has no room for two of the largest client messages.
 
 ## Timeouts
 

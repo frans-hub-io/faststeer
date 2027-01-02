@@ -78,9 +78,12 @@ clients use:
 |---|---|
 | `GET /json/version`, `GET /json/list`, `GET /json` | The WebSocket URLs in the answers point at the broker, not at the pod. |
 | `PUT /json/new?<url>` | Opens a tab. The URL must be an `http`, `https` or `about:blank` address. |
-| `GET /json/activate/{target}`, `GET /json/close/{target}` | As in Chrome. |
+| `GET /json/activate/{target}`, `GET /json/close/{target}` | As in Chrome: `200`, or `404` when there is no such tab. |
 | `GET /devtools/browser` (WebSocket) | The browser socket. |
 | `GET /devtools/page/{target}` (WebSocket) | One page's socket. |
+
+The answers come from the broker: always JSON or plain text, with the fields of a tab that Chrome documents and no others.
+The broker sends one such request to a browser at a time.
 
 `/json/protocol` is not offered and answers `404`. Clients use the protocol definition they bundle, which is what
 Puppeteer, Playwright and browser-use do. A session accepts up to four connections to its browser socket at once.
@@ -89,6 +92,9 @@ The broker reads each command a client sends. It refuses navigations to schemes 
 `about:blank`, and it blocks a few commands that could reach outside the session (downloads outside the temporary
 directory, file inputs outside `/tmp`, proxies unless the team allows them). A blocked command gets a CDP error reply
 that starts with `FastSteer policy:`, and the block is counted in `faststeer_cdp_blocked_total` and audited.
+
+A connection that is closed with code 1013 met a broker without room for a large message: connect again and send it
+later. [Limits](limits.md#large-answers) says what fits.
 
 ## End a session
 

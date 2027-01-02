@@ -30,6 +30,7 @@ service:
   port: 8080
   metricsPort: 9090
   annotations: {}
+  externalTrafficPolicy: ""
 
 ingress:
   enabled: false
@@ -81,6 +82,7 @@ networkPolicy:
       - 10.0.0.0/8
       - 100.64.0.0/10
       - 127.0.0.0/8
+      - 168.63.129.16/32
       - 169.254.0.0/16
       - 172.16.0.0/12
       - 192.0.0.0/24
@@ -91,7 +93,9 @@ networkPolicy:
     deniedCIDRsV6:
       - ::/128
       - ::1/128
+      - ::/96
       - ::ffff:0:0/96
+      - ::ffff:0:0:0/96
       - 64:ff9b::/96
       - 64:ff9b:1::/48
       - 100::/64
@@ -99,6 +103,7 @@ networkPolicy:
       - 2002::/16
       - fc00::/7
       - fe80::/10
+      - fec0::/10
       - ff00::/8
     clusterCIDRs: []
     serviceCIDRs: []
@@ -126,9 +131,10 @@ rbac:
 
 security:
   requireSeparateSessionsNamespace: true
+  requireTrustedProxies: true
   requireImageDigests: false
   admissionPolicy:
-    enabled: auto
+    enabled: true
     secrets: true
     validationActions:
       - Deny
@@ -209,6 +215,8 @@ oidc:
   usernameClaim: ""
   groupsClaim: groups
   apiAudience: ""
+  bindIdentity: true
+  pairwiseSubjects: false
 
 postgres:
   url: ""

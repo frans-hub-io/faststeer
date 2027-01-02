@@ -440,9 +440,9 @@ pub async fn implicit(State(s): State<AppState>, req: Request) -> Response<Body>
     if !parts.headers.contains_key(header::AUTHORIZATION) {
         return refuse(ROUTE, ErrorReply::unauthorized());
     }
-    let auth = match s.platform.authenticate(&parts.headers, &Method::GET).await {
+    let auth = match session_auth::authenticate(&s, &parts).await {
         Ok(a) => a,
-        Err(e) => return refuse(ROUTE, refusal::from_platform(&e)),
+        Err(e) => return refuse(ROUTE, e.reply()),
     };
     if !is_websocket_upgrade(&parts.headers) {
         return refuse(

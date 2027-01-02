@@ -31,9 +31,6 @@ spec:
         {{- if and .Values.tokens.static (not .Values.tokens.existingSecret) }}
         checksum/tokens: {{ dict "key" .Values.tokens.key "static" .Values.tokens.static | toJson | sha256sum }}
         {{- end }}
-        {{- if and .Values.postgres.url (not .Values.postgres.existingSecret) }}
-        checksum/postgres: {{ dict "key" .Values.postgres.secretKey "url" .Values.postgres.url | toJson | sha256sum }}
-        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -92,7 +89,7 @@ spec:
             - name: FASTSTEER_ACCESS_FILE
               value: /etc/faststeer/access.yaml
             - name: FASTSTEER_SESSION_SEAL_KEY_FILE
-              value: {{ printf "/etc/faststeer/seal/%s" .Values.sessionSeal.key | quote }}
+              value: {{ printf "/etc/faststeer/seal/%s" (include "faststeer.sealKey" .) | quote }}
             {{- if include "faststeer.tokensEnabled" . }}
             - name: FASTSTEER_STATIC_TOKENS_FILE
               value: {{ printf "/etc/faststeer/tokens/%s" .Values.tokens.key | quote }}
@@ -141,6 +138,10 @@ spec:
             - name: FASTSTEER_OIDC_API_AUDIENCE
               value: {{ . | quote }}
             {{- end }}
+            - name: FASTSTEER_OIDC_BIND_IDENTITY
+              value: {{ ternary "true" "false" (eq (include "faststeer.on" (list . "oidc.bindIdentity")) "true") | quote }}
+            - name: FASTSTEER_OIDC_PAIRWISE_SUBJECTS
+              value: {{ default false .Values.oidc.pairwiseSubjects | quote }}
             {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
@@ -214,8 +215,8 @@ spec:
             secretName: {{ include "faststeer.sealSecretName" . }}
             defaultMode: 0440
             items:
-              - key: {{ .Values.sessionSeal.key }}
-                path: {{ .Values.sessionSeal.key }}
+              - key: {{ include "faststeer.sealKey" . }}
+                path: {{ include "faststeer.sealKey" . }}
         {{- if .Values.oidc.enabled }}
         - name: oidc
           secret:

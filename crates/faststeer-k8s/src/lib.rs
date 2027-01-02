@@ -15,6 +15,7 @@ mod pod;
 pub mod prepull;
 pub mod reaper;
 mod record;
+mod release;
 pub mod seal;
 mod store;
 pub mod warm;
@@ -41,6 +42,7 @@ pub use pod::{
     warm_deadline_seconds, warm_template,
 };
 pub use record::{pod_failure, record_from_pod, timeout_failure, try_record_from_pod};
+pub use release::end_sessions_of;
 pub use seal::SealKey;
 pub use store::{
     DEFAULT_MAX_LOGINS, EXPIRES_AT, KubeSecretStore, MAX_RECORD_BYTES, NEGATIVE_CAPACITY,

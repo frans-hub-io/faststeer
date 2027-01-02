@@ -2,7 +2,7 @@
 //!
 //! The upstream handshake runs first: the client gets `101` only after the session pod accepted,
 //! and a refusal (Playwright's own `428` on a version mismatch, or any other status) reaches the
-//! client with its status and up to 16 KiB of its body. After both handshakes the bytes are copied
+//! client with its status and up to 16 KiB of its body as plain text. After both handshakes the bytes are copied
 //! unparsed in both directions.
 
 use std::net::SocketAddr;
@@ -157,18 +157,18 @@ pub async fn proxy_upgrade<B>(
                 UpgradeOutcome::UpstreamFailed,
             );
         }
-        Ok(Ok(Handshake::Rejected {
-            status,
-            content_type,
-            body,
-        })) => {
+        Ok(Ok(Handshake::Rejected { status, body })) => {
             tracing::info!(session = %c.session, status = status.as_u16(), "browser server refused the connection");
             hooks.on_upstream_rejected(&c, status.as_u16());
             let mut r = Response::new(Body::from(body));
-            *r.status_mut() = status;
+            *r.status_mut() = if status.is_client_error() || status.is_server_error() {
+                status
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
             r.headers_mut().insert(
                 CONTENT_TYPE,
-                content_type.unwrap_or(HeaderValue::from_static("text/plain; charset=utf-8")),
+                HeaderValue::from_static("text/plain; charset=utf-8"),
             );
             r.extensions_mut()
                 .insert(UpgradeOutcome::UpstreamRejected(status.as_u16()));
@@ -357,20 +357,13 @@ pub fn truncate_body(mut b: Bytes, limit: usize) -> Bytes {
     b
 }
 
-enum Handshake {
-    Accepted {
-        io: Upgraded,
-        headers: HeaderMap,
-    },
-    Rejected {
-        status: StatusCode,
-        content_type: Option<HeaderValue>,
-        body: Bytes,
-    },
+pub(crate) enum Handshake {
+    Accepted { io: Upgraded, headers: HeaderMap },
+    Rejected { status: StatusCode, body: Bytes },
 }
 
 #[derive(Debug)]
-struct HandshakeError(String);
+pub(crate) struct HandshakeError(String);
 
 impl std::fmt::Display for HandshakeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -378,7 +371,7 @@ impl std::fmt::Display for HandshakeError {
     }
 }
 
-async fn upstream_handshake(
+pub(crate) async fn upstream_handshake(
     addr: SocketAddr,
     req: Request<Empty<Bytes>>,
     limits: ProxyLimits,
@@ -387,7 +380,8 @@ async fn upstream_handshake(
         .await
         .map_err(|_| HandshakeError("connect timed out".into()))?
         .map_err(|e| HandshakeError(io_reason(&e)))?;
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+    let (mut sender, conn) = crate::pod_http::client()
+        .handshake(TokioIo::new(tcp))
         .await
         .map_err(|e| HandshakeError(e.to_string()))?;
     let conn = AbortOnDrop(tokio::spawn(conn.with_upgrades()));
@@ -404,7 +398,6 @@ async fn upstream_handshake(
         return Ok(Handshake::Accepted { io, headers });
     }
     let status = resp.status();
-    let content_type = resp.headers().get(CONTENT_TYPE).cloned();
     let mut body = resp.into_body();
     let mut buf = BytesMut::new();
     while buf.len() <= MAX_ERROR_BODY {
@@ -420,7 +413,6 @@ async fn upstream_handshake(
     drop(conn);
     Ok(Handshake::Rejected {
         status,
-        content_type,
         body: truncate_body(buf.freeze(), MAX_ERROR_BODY),
     })
 }

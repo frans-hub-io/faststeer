@@ -1,6 +1,6 @@
 {{- $root := . -}}
 {{- $s := .Values.networkPolicy.sessions -}}
-{{- if $s.enabled }}
+{{- if include "faststeer.on" (list . "networkPolicy.sessions.enabled") }}
 {{- $except := include "faststeer.egressExcept" $root | fromJson -}}
 {{- range $team := .Values.teams }}
 {{- $egress := default dict $team.egress -}}

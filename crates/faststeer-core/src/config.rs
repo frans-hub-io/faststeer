@@ -56,6 +56,12 @@ pub mod env {
     pub const SESSION_SEAL_KEY_FILE: &str = "FASTSTEER_SESSION_SEAL_KEY_FILE";
     /// Overrides `egress.probeControl` (comma-separated `host:port`).
     pub const EGRESS_PROBE_CONTROL: &str = "FASTSTEER_EGRESS_PROBE_CONTROL";
+    /// Whether a user name belongs to the identity that signed in with it first (default `true`).
+    /// Read by the server.
+    pub const OIDC_BIND_IDENTITY: &str = "FASTSTEER_OIDC_BIND_IDENTITY";
+    /// Whether the identity provider gives one person another subject per client (default
+    /// `false`). Read by the server.
+    pub const OIDC_PAIRWISE_SUBJECTS: &str = "FASTSTEER_OIDC_PAIRWISE_SUBJECTS";
     /// Prefix of the OIDC variables read by `franshub_oidc::OidcConfig::from_env`.
     pub const OIDC_PREFIX: &str = "FASTSTEER_";
     /// Broker pod name (downward API).
@@ -649,10 +655,18 @@ pub struct LimitsConfig {
     pub creates_per_second: u32,
     /// Burst of session creates.
     pub creates_burst: u32,
-    /// Session-token failures per client address and per session id per minute per replica.
+    /// Failed checks of session tokens, and of sign-in cookies and API tokens, per client
+    /// address per minute per replica.
     pub token_failures_per_minute: u32,
     /// Largest list page.
     pub list_max: u32,
+    /// Active managed tokens per creator, with the tokens that those created.
+    pub tokens_per_creator: u32,
+    /// Active managed tokens in the installation.
+    pub tokens_total: u32,
+    /// Memory of a replica for messages it holds whole: CDP commands, live-view frames and
+    /// `/json` answers of all sessions together.
+    pub message_memory_bytes: u64,
 }
 
 impl Default for LimitsConfig {
@@ -662,6 +676,9 @@ impl Default for LimitsConfig {
             creates_burst: 20,
             token_failures_per_minute: 20,
             list_max: limits::LIST_PAGE.ceiling as u32,
+            tokens_per_creator: limits::TOKENS_PER_CREATOR.default as u32,
+            tokens_total: limits::TOKENS_TOTAL.default as u32,
+            message_memory_bytes: limits::MESSAGE_MEMORY.default,
         }
     }
 }
@@ -693,6 +710,8 @@ pub struct PlatformConfig {
     pub store: StoreKind,
     /// Prefix of managed API tokens.
     pub token_prefix: String,
+    /// Longest lifetime of a managed token, in days.
+    pub token_max_days: u32,
 }
 
 impl Default for PlatformConfig {
@@ -702,6 +721,7 @@ impl Default for PlatformConfig {
             static_tokens_file: PathBuf::from("/etc/faststeer/tokens/tokens"),
             store: StoreKind::Kube,
             token_prefix: "fst_".into(),
+            token_max_days: limits::TOKEN_MAX_DAYS.default as u32,
         }
     }
 }
@@ -941,12 +961,14 @@ impl Config {
             ));
         }
         for (i, c) in s.trusted_proxies.iter().enumerate() {
-            if c.parse::<ipnet::IpNet>().is_err() {
-                return Err(invalid(
-                    format!("server.trustedProxies[{i}]"),
-                    "must be a CIDR such as 10.0.0.0/8 or fd00::/8",
-                ));
-            }
+            let why = match c.parse::<ipnet::IpNet>() {
+                Err(_) => "must be a CIDR such as 10.0.0.0/8 or fd00::/8",
+                Ok(n) if n.prefix_len() == 0 => {
+                    "must hold your proxies only, not every address: clients could then choose their own address"
+                }
+                Ok(_) => continue,
+            };
+            return Err(invalid(format!("server.trustedProxies[{i}]"), why));
         }
         Ok(())
     }
@@ -1241,6 +1263,36 @@ impl Config {
             1,
             limits::LIST_PAGE.ceiling,
         )?;
+        for (path, value, limit) in [
+            (
+                "limits.tokensPerCreator",
+                lim.tokens_per_creator,
+                limits::TOKENS_PER_CREATOR,
+            ),
+            ("limits.tokensTotal", lim.tokens_total, limits::TOKENS_TOTAL),
+            (
+                "platform.tokenMaxDays",
+                self.platform.token_max_days,
+                limits::TOKEN_MAX_DAYS,
+            ),
+        ] {
+            check_range(path, u64::from(value), limit.min, limit.ceiling)?;
+        }
+        check_range(
+            "limits.messageMemoryBytes",
+            lim.message_memory_bytes,
+            limits::MESSAGE_MEMORY.min,
+            limits::MESSAGE_MEMORY.ceiling,
+        )?;
+        if lim.message_memory_bytes < 2 * self.cdp.max_client_message_bytes {
+            return Err(invalid(
+                "limits.messageMemoryBytes",
+                format!(
+                    "must be at least twice cdp.maxClientMessageBytes ({})",
+                    self.cdp.max_client_message_bytes
+                ),
+            ));
+        }
         if let Some(u) = &self.fastproof.url {
             if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() {
                 return Err(invalid(
@@ -1827,6 +1879,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn trusted_proxies_are_not_every_address() {
+        let m = minimal();
+        for (cidr, ok) in [
+            ("198.51.100.0/24", true),
+            ("2001:db8::/32", true),
+            ("0.0.0.0/0", false),
+            ("::/0", false),
+            ("198.51.100.7", false),
+        ] {
+            let yaml = m.replacen(
+                "server:",
+                &format!("server:\n  trustedProxies: [\"{cidr}\"]"),
+                1,
+            );
+            let r = Config::from_yaml_with_env(&yaml, |_| None);
+            assert_eq!(r.is_ok(), ok, "{cidr}: {:?}", r.err());
+        }
+    }
+
+    #[test]
     fn fastproof_http_only_on_loopback_or_when_allowed() {
         let m = minimal();
         for url in [
@@ -1990,7 +2062,7 @@ egress:
   probeIntervalSeconds: 21600
   probeTargets: []
 audit: {{stdout: true}}
-limits: {{createsPerSecond: 10, createsBurst: 20, tokenFailuresPerMinute: 20, listMax: 200}}
+limits: {{createsPerSecond: 10, createsBurst: 20, tokenFailuresPerMinute: 20, listMax: 200, tokensPerCreator: 100, tokensTotal: 5000}}
 fastproof:
   url: null
   tokenFile: null
@@ -2001,6 +2073,7 @@ platform:
   staticTokensFile: /etc/faststeer/tokens/tokens
   store: kube
   tokenPrefix: fst_
+  tokenMaxDays: 365
 "#
         );
         let c = load(&yaml).unwrap();
@@ -2212,6 +2285,17 @@ platform:
             (
                 format!("{m}defaults:\n  warmPool: {{playwright-1.64: 1}}\n"),
                 "defaults.warmPool.playwright-1.64: unknown image key",
+            ),
+            (
+                format!("{m}limits: {{messageMemoryBytes: 1048576}}\n"),
+                "limits.messageMemoryBytes: must be between 33554432 and 17179869184, got 1048576",
+            ),
+            (
+                m.replace(
+                    "cdp:\n",
+                    "limits: {messageMemoryBytes: 50331648}\ncdp:\n  maxClientMessageBytes: 33554432\n",
+                ),
+                "limits.messageMemoryBytes: must be at least twice cdp.maxClientMessageBytes",
             ),
             (
                 format!("{m}liveView: {{maxFps: 16}}\n"),

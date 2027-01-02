@@ -232,8 +232,9 @@ async fn s1_04_rotation_on_another_replica_closes_within_two_seconds() {
     assert_eq!(app.audit_of("session.detach").len(), 1);
 }
 
-/// S1-05: over the failure limit a correct credential is refused like a wrong one until the
-/// bucket refills, so the limiter stops guessing (also for API tokens on `/cdp/{id}/...`).
+/// S1-05: over the failure limit a correct credential that the address did not use before is
+/// refused like a wrong one until the budget refills, so the limiter stops guessing, for session
+/// tokens and for API tokens on `/cdp/{id}/...`; other addresses are not affected.
 #[tokio::test]
 async fn s1_05_failure_limit_stops_guessing() {
     let yaml = config_yaml().replace(
@@ -242,69 +243,39 @@ async fn s1_05_failure_limit_stops_guessing() {
     );
     let app = TestApp::with_config(&yaml, FakeKnobs::default(), FakeProxy::new(Mode::Accept));
     let (id, token, _) = create_cdp(&app, CI_TOKEN, json!({"team": "web"})).await;
-    for i in 0..10 {
-        let (s, _, _) = app
-            .send(
-                bearer(
-                    req("GET", &format!("/cdp/{id}/json/version")),
-                    &format!("guess-{i}-0123456789abcdef"),
-                )
-                .body(Body::empty())
-                .unwrap(),
-            )
-            .await;
-        assert!(s == StatusCode::UNAUTHORIZED || s == StatusCode::TOO_MANY_REQUESTS);
+    let path = format!("/cdp/{id}/json/version");
+    let get = |credential: &str, ip: [u8; 4]| {
+        let r = bearer(req("GET", &path), credential)
+            .body(Body::empty())
+            .unwrap();
+        from(r, ip)
+    };
+    let guesser = [198, 51, 100, 29];
+    for (right, guess) in [
+        (
+            token.as_str(),
+            (|_| SessionToken::generate().expose().to_string()) as fn(u32) -> String,
+        ),
+        (CI_TOKEN, |i| format!("guess-{i}-0123456789abcdef")),
+    ] {
+        for i in 0..10 {
+            let want = match i {
+                0..3 => StatusCode::UNAUTHORIZED,
+                _ => StatusCode::TOO_MANY_REQUESTS,
+            };
+            assert_eq!(app.send(get(&guess(i), guesser)).await.0, want, "{i}");
+        }
+        assert_eq!(
+            app.send(get(right, guesser)).await.0,
+            StatusCode::TOO_MANY_REQUESTS,
+            "after the failure limit the correct credential is refused"
+        );
+        assert_eq!(
+            app.send(get(right, [198, 51, 100, 30])).await.0,
+            StatusCode::OK,
+            "another address is not affected"
+        );
     }
-    let (s, _, _) = app
-        .send(
-            req("GET", &format!("/cdp/{id}/t/{token}/json/version"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-    assert_eq!(
-        s,
-        StatusCode::TOO_MANY_REQUESTS,
-        "after the failure limit a correct session token is refused"
-    );
-    let (s, _, _) = app
-        .send(
-            bearer(req("GET", &format!("/cdp/{id}/json/version")), CI_TOKEN)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-    assert_eq!(
-        s,
-        StatusCode::TOO_MANY_REQUESTS,
-        "after the failure limit a correct API token is refused on /cdp/{{id}}"
-    );
-    let (s, _, _) = app
-        .send(from(
-            req("GET", &format!("/cdp/{id}/t/{token}/json/version"))
-                .body(Body::empty())
-                .unwrap(),
-            [198, 51, 100, 30],
-        ))
-        .await;
-    assert_eq!(
-        s,
-        StatusCode::TOO_MANY_REQUESTS,
-        "the session id's bucket is over the limit too"
-    );
-    let (s, _, _) = app
-        .send(from(
-            bearer(req("GET", &format!("/cdp/{id}/json/version")), CI_TOKEN)
-                .body(Body::empty())
-                .unwrap(),
-            [198, 51, 100, 30],
-        ))
-        .await;
-    assert_eq!(
-        s,
-        StatusCode::OK,
-        "the owner's principal auth from another address is not locked out by the session's bucket"
-    );
 }
 
 /// S1-05: behind a trusted proxy the limits key on the forwarded client address; from any other

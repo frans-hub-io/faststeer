@@ -45,6 +45,8 @@ config:
     publicUrl: https://faststeer.example.com
     allowedHosts:
       - faststeer.example.com
+    trustedProxies:
+      - 198.51.100.0/24
   platform:
     store: kube
 

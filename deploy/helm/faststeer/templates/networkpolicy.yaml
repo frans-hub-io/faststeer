@@ -1,7 +1,7 @@
 {{- $fullname := include "faststeer.fullname" . -}}
 {{- $np := .Values.networkPolicy -}}
 {{- $root := . -}}
-{{- if $np.sessions.enabled }}
+{{- if include "faststeer.on" (list . "networkPolicy.sessions.enabled") }}
 {{- $s := $np.sessions -}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -35,10 +35,10 @@ spec:
     - to:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ $s.dns.namespace }}
+              kubernetes.io/metadata.name: {{ include "faststeer.dnsNamespace" $root }}
           podSelector:
             matchLabels:
-              {{- toYaml $s.dns.podLabels | nindent 14 }}
+              {{- include "faststeer.dnsLabels" $root | nindent 14 }}
       ports:
         - port: 53
           protocol: UDP
@@ -55,7 +55,7 @@ spec:
           protocol: TCP
     {{- end }}
 {{- end }}
-{{- if $np.broker.enabled }}
+{{- if include "faststeer.on" (list . "networkPolicy.broker.enabled") }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

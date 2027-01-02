@@ -3,8 +3,8 @@
 //! `Page.startScreencast` and acknowledges frames at most `max_fps` times per second. Viewers
 //! never talk to this connection; the server relays [`Frame`]s and [`TargetInfo`] lists.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
@@ -12,23 +12,39 @@ use faststeer_core::config::LiveViewConfig;
 use faststeer_core::ids::TargetId;
 use faststeer_core::limits;
 use faststeer_core::model::truncate_utf8;
-use futures::{SinkExt, StreamExt};
+use futures::{Stream, StreamExt, stream};
+use hyper::upgrade::Upgraded;
+use hyper_util::rt::TokioIo;
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
-use tokio::net::TcpStream;
+use tokio::io::WriteHalf;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::{Control, OpCode};
 use tokio_util::sync::CancellationToken;
 
-use crate::ProxyError;
-use crate::cdp::browser_ws_path;
-use crate::upgrade::io_reason;
+use crate::budget::{BudgetKey, MessageBudget, Reservation};
+use crate::cdp::{UpstreamFailure, WsPath, connect_upstream};
+use crate::frames::{
+    Event, Frame as WsFrame, FrameWriter, MessageLimits, MessageReader, Peer, close_message, frame,
+    text_frame,
+};
+use crate::text::Text;
+use crate::{ProxyError, ProxyLimits};
 
-/// Largest message read on the live-view connection (frames are JPEG in base64).
-pub const MAX_MESSAGE: usize = 32 * 1024 * 1024;
+/// Smallest limit for a message on the live-view connection; see
+/// [`LiveViewOptions::max_message`].
+const MIN_MESSAGE: usize = 4 * 1024 * 1024;
+/// Longest session id of an attached target.
+const MAX_SESSION_ID: usize = 256;
+/// Largest side of the page a frame reports, in CSS pixels.
+const MAX_SIDE: f64 = 8192.0;
+/// Longest wait for an answer to `Target.attachToTarget`.
+const ATTACH_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longest wait for one write to the browser.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Page targets tracked at most; more are ignored.
 pub const MAX_TARGETS: usize = 64;
 /// Longest `url` and `title` kept for a target, in bytes.
@@ -83,6 +99,14 @@ impl From<&LiveViewConfig> for LiveViewOptions {
             max_height: limits::LIVE_VIEW_HEIGHT.clamp(c.max_height.into()) as u32,
             connect_timeout: Duration::from_secs(10),
         }
+    }
+}
+
+impl LiveViewOptions {
+    /// Largest message read from the browser: 4 bytes per pixel of a frame, at least 4 MiB. Larger
+    /// ones are dropped.
+    pub fn max_message(&self) -> usize {
+        (self.max_width as usize * self.max_height as usize * 4).max(MIN_MESSAGE)
     }
 }
 
@@ -148,29 +172,30 @@ impl ScreencastControl {
 
 /// Connects to the browser at `cdp_addr` (its `/json/version` names the browser socket) and
 /// starts the screencast on the first page target; later pages can be chosen with
-/// [`ScreencastControl::select`]. When the selected page closes, the next one is taken.
+/// [`ScreencastControl::select`]. When the selected page closes, the next one is taken. Messages
+/// of the browser and frames not yet sent to a viewer count against `budget` for `key`.
 pub async fn start(
     cdp_addr: SocketAddr,
     opts: LiveViewOptions,
+    budget: &MessageBudget,
+    key: BudgetKey,
 ) -> Result<(Screencast, ScreencastControl), ProxyError> {
-    let ws = tokio::time::timeout(
-        opts.connect_timeout,
-        connect(cdp_addr, opts.connect_timeout),
-    )
-    .await
-    .map_err(|_| ProxyError::Timeout(opts.connect_timeout.as_secs().max(1)))??;
+    let (events, writer) =
+        tokio::time::timeout(opts.connect_timeout, connect(cdp_addr, opts, budget, key))
+            .await
+            .map_err(|_| ProxyError::Timeout(opts.connect_timeout.as_secs().max(1)))??;
     let (frames_tx, frames) = mpsc::channel(limits::LIVE_VIEW_BUFFER.default as usize);
     let (targets_tx, targets) = watch::channel(Vec::new());
     let (cmds, cmd_rx) = mpsc::channel(8);
     let cancel = CancellationToken::new();
     let mut task = Task {
-        ws,
+        writer,
         opts,
         next_id: 1,
         targets: Vec::new(),
         selected: None,
         attached: None,
-        pending: HashMap::new(),
+        pending: None,
         ack_due: None,
         last_ack: Instant::now() - Duration::from_secs(1),
         latest: None,
@@ -179,7 +204,7 @@ pub async fn start(
     task.send("Target.setDiscoverTargets", None, json!({"discover": true}))
         .await?;
     let c = cancel.clone();
-    let handle = tokio::spawn(async move { task.run(cmd_rx, frames_tx, c).await });
+    let handle = tokio::spawn(async move { task.run(events, cmd_rx, frames_tx, c).await });
     Ok((
         Screencast { frames, targets },
         ScreencastControl {
@@ -190,22 +215,159 @@ pub async fn start(
     ))
 }
 
+type Events = Pin<Box<dyn Stream<Item = Event> + Send>>;
+type Writer = FrameWriter<WriteHalf<TokioIo<Upgraded>>>;
+
 async fn connect(
     addr: SocketAddr,
-    timeout: Duration,
-) -> Result<WebSocketStream<TcpStream>, ProxyError> {
-    let path = browser_ws_path(addr, timeout).await?;
-    let tcp = crate::devtools::connect_pod(addr)
+    opts: LiveViewOptions,
+    budget: &MessageBudget,
+    key: BudgetKey,
+) -> Result<(Events, Writer), ProxyError> {
+    let limits = ProxyLimits {
+        connect_timeout: opts.connect_timeout,
+        handshake_timeout: opts.connect_timeout,
+        ..ProxyLimits::default()
+    };
+    let io = connect_upstream(addr, &WsPath::Browser, limits)
         .await
-        .map_err(|e| ProxyError::Connect(io_reason(&e)))?;
-    let cfg = WebSocketConfig::default()
-        .max_message_size(Some(MAX_MESSAGE))
-        .max_frame_size(Some(MAX_MESSAGE));
-    let (ws, _) =
-        tokio_tungstenite::client_async_with_config(format!("ws://{addr}{path}"), tcp, Some(cfg))
-            .await
-            .map_err(|_| ProxyError::WebSocket("the WebSocket handshake failed".into()))?;
-    Ok(ws)
+        .map_err(|e| match e {
+            UpstreamFailure::Rejected(s) => ProxyError::Status(s),
+            UpstreamFailure::Failed(e) => ProxyError::Connect(e),
+        })?;
+    let (r, w) = tokio::io::split(io);
+    let reader = MessageReader::new(
+        r,
+        Peer::Server,
+        budget.clone(),
+        key,
+        MessageLimits {
+            max: opts.max_message(),
+            // The message and the JPEG decoded from it.
+            charge: |n| n + n / 4 * 3,
+            skip_large: true,
+        },
+    );
+    // The reader lives inside the stream, so a select that drops `next()` loses no bytes.
+    let events = stream::unfold(reader, |mut r| async move {
+        match r.next().await {
+            Ok(e) => Some((e, r)),
+            Err(e) => {
+                tracing::debug!(error = ?e, "live-view connection ended");
+                None
+            }
+        }
+    });
+    Ok((Box::pin(events), FrameWriter::new(w)))
+}
+
+/// Messages of the browser, as far as the live view reads them.
+#[derive(Deserialize)]
+struct Message<'a> {
+    #[serde(default)]
+    id: Option<i64>,
+    #[serde(borrow, default)]
+    method: Text<'a>,
+    #[serde(borrow, default, rename = "sessionId")]
+    session: Text<'a>,
+    #[serde(borrow, default)]
+    params: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    result: Option<&'a RawValue>,
+}
+
+/// The fields used of the events' params and of the answer to `Target.attachToTarget`.
+#[derive(Deserialize)]
+struct Ids<'a> {
+    #[serde(borrow, default, rename = "targetId")]
+    target: Text<'a>,
+    #[serde(borrow, default, rename = "sessionId")]
+    session: Text<'a>,
+}
+
+#[derive(Deserialize)]
+struct TargetEvent<'a> {
+    #[serde(borrow, rename = "targetInfo")]
+    info: Info<'a>,
+}
+
+#[derive(Deserialize)]
+struct Info<'a> {
+    #[serde(borrow, default, rename = "targetId")]
+    id: Text<'a>,
+    #[serde(borrow, default, rename = "type")]
+    kind: Text<'a>,
+    #[serde(borrow, default)]
+    url: Text<'a>,
+    #[serde(borrow, default)]
+    title: Text<'a>,
+}
+
+#[derive(Deserialize)]
+struct FrameParams<'a> {
+    #[serde(borrow, default)]
+    data: Text<'a>,
+    #[serde(rename = "sessionId")]
+    number: i64,
+    #[serde(default)]
+    metadata: Metadata,
+}
+
+#[derive(Default, Deserialize)]
+struct Metadata {
+    #[serde(default, rename = "deviceWidth")]
+    width: f64,
+    #[serde(default, rename = "deviceHeight")]
+    height: f64,
+}
+
+fn parse<'a, T: Deserialize<'a>>(raw: Option<&'a RawValue>) -> Option<T> {
+    serde_json::from_str(raw?.get()).ok()
+}
+
+/// A decoded frame and the memory reserved for it until the last viewer has it.
+struct Jpeg {
+    data: Vec<u8>,
+    _reserved: Reservation,
+}
+
+impl AsRef<[u8]> for Jpeg {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+/// Width and height of a JPEG from its frame header; `None` when the data is no JPEG.
+fn jpeg_size(data: &[u8]) -> Option<(u32, u32)> {
+    let mut rest = data.strip_prefix(&[0xff, 0xd8])?;
+    loop {
+        let (&[0xff, marker], after) = rest.split_first_chunk::<2>()? else {
+            return None;
+        };
+        match marker {
+            0xff => {
+                rest = &rest[1..];
+                continue;
+            }
+            // No image without a frame header before the scan.
+            0xd8..=0xda => return None,
+            0x01 | 0xd0..=0xd7 => {
+                rest = after;
+                continue;
+            }
+            _ => {}
+        }
+        let len = usize::from(u16::from_be_bytes(*after.first_chunk()?));
+        let segment = after.get(2..len)?;
+        if matches!(marker, 0xc0..=0xcf) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+            let &[_, h1, h0, w1, w0] = segment.first_chunk()?;
+            return Some((
+                u16::from_be_bytes([w1, w0]).into(),
+                u16::from_be_bytes([h1, h0]).into(),
+            ));
+        }
+        rest = &after[len..];
+    }
 }
 
 struct Ack {
@@ -215,7 +377,7 @@ struct Ack {
 }
 
 struct Task {
-    ws: WebSocketStream<TcpStream>,
+    writer: Writer,
     opts: LiveViewOptions,
     next_id: i64,
     targets: Vec<TargetInfo>,
@@ -223,16 +385,12 @@ struct Task {
     selected: Option<TargetId>,
     /// The page attached and its flattened session id.
     attached: Option<(TargetId, String)>,
-    /// `Target.attachToTarget` calls in flight.
-    pending: HashMap<i64, TargetId>,
+    /// The one `Target.attachToTarget` in flight; the next waits for its answer.
+    pending: Option<(i64, TargetId, Instant)>,
     ack_due: Option<Ack>,
     last_ack: Instant,
     latest: Option<Frame>,
     targets_tx: watch::Sender<Vec<TargetInfo>>,
-}
-
-fn str_field<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
-    v.get(k).and_then(Value::as_str)
 }
 
 impl Task {
@@ -253,11 +411,15 @@ impl Task {
         if let Some(s) = session {
             m["sessionId"] = Value::String(s.to_string());
         }
-        self.ws
-            .send(Message::text(m.to_string()))
-            .await
-            .map_err(|_| ProxyError::Closed)?;
+        self.write(text_frame(&m.to_string(), Peer::Server)).await?;
         Ok(id)
+    }
+
+    async fn write(&mut self, f: WsFrame) -> Result<(), ProxyError> {
+        match tokio::time::timeout(WRITE_TIMEOUT, self.writer.send(f)).await {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(ProxyError::Closed),
+        }
     }
 
     fn interval(&self) -> Duration {
@@ -266,6 +428,7 @@ impl Task {
 
     async fn run(
         &mut self,
+        mut events: Events,
         mut cmds: mpsc::Receiver<TargetId>,
         frames: mpsc::Sender<Frame>,
         cancel: CancellationToken,
@@ -273,6 +436,7 @@ impl Task {
         loop {
             let ack_at = self.ack_due.as_ref().map(|a| a.due);
             let has_frame = self.latest.is_some();
+            let attach_by = self.pending.as_ref().map(|(_, _, t)| *t + ATTACH_TIMEOUT);
             let step: Result<(), ProxyError> = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
@@ -289,11 +453,23 @@ impl Task {
                 _ = tokio::time::sleep_until(ack_at.unwrap_or_else(Instant::now)), if ack_at.is_some() => {
                     self.send_ack().await
                 }
-                m = self.ws.next() => match m {
-                    Some(Ok(Message::Text(t))) => self.on_message(t.as_str()).await,
-                    Some(Ok(Message::Close(_))) | None => break,
-                    Some(Ok(_)) => Ok(()),
-                    Some(Err(_)) => break,
+                _ = tokio::time::sleep_until(attach_by.unwrap_or_else(Instant::now)), if attach_by.is_some() => break,
+                m = events.next() => match m {
+                    Some(Event::Text(t)) => match t.text() {
+                        Some(text) => match self.on_message(text).await {
+                            Ok(Some(jpeg)) => {
+                                self.keep(jpeg, t.reserved);
+                                Ok(())
+                            }
+                            r => r.map(|_| ()),
+                        },
+                        None => break,
+                    },
+                    Some(Event::Ping(p)) => {
+                        self.write(frame(OpCode::Control(Control::Pong), &p, Peer::Server)).await
+                    }
+                    Some(Event::Skipped | Event::Binary) => Ok(()),
+                    Some(Event::Close(_)) | None => break,
                 },
             };
             if step.is_err() {
@@ -310,7 +486,16 @@ impl Task {
             )
             .await;
         }
-        let _ = tokio::time::timeout(Duration::from_secs(1), self.ws.close(None)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            let _ = self.writer.send(close_message(None, Peer::Server)).await;
+            while let Some(e) = events.next().await {
+                if matches!(e, Event::Close(_)) {
+                    break;
+                }
+            }
+            self.writer.shutdown().await;
+        })
+        .await;
     }
 
     async fn send_ack(&mut self) -> Result<(), ProxyError> {
@@ -339,7 +524,15 @@ impl Task {
             return Ok(());
         }
         self.detach().await?;
-        self.selected = Some(t.clone());
+        self.selected = Some(t);
+        self.attach().await
+    }
+
+    /// Attaches to the selected page, unless an earlier attach still waits for its answer.
+    async fn attach(&mut self) -> Result<(), ProxyError> {
+        let Some(t) = self.selected.clone().filter(|_| self.pending.is_none()) else {
+            return Ok(());
+        };
         let id = self
             .send(
                 "Target.attachToTarget",
@@ -347,7 +540,7 @@ impl Task {
                 json!({"targetId": t.as_str(), "flatten": true}),
             )
             .await?;
-        self.pending.insert(id, t);
+        self.pending = Some((id, t, Instant::now()));
         Ok(())
     }
 
@@ -372,24 +565,27 @@ impl Task {
         Ok(())
     }
 
-    async fn on_message(&mut self, text: &str) -> Result<(), ProxyError> {
-        let Ok(v) = serde_json::from_str::<Value>(text) else {
-            return Ok(());
+    /// Handles one message; the base64 JPEG of a frame to keep is decoded and returned.
+    async fn on_message(&mut self, text: &str) -> Result<Option<Decoded>, ProxyError> {
+        let Ok(m) = serde_json::from_str::<Message<'_>>(text) else {
+            return Ok(None);
         };
-        if let Some(id) = v.get("id").and_then(Value::as_i64) {
-            return self.on_response(id, &v).await;
+        if let Some(id) = m.id {
+            let session = parse::<Ids<'_>>(m.result).and_then(|r| r.session.0);
+            self.on_response(id, session.as_deref()).await?;
+            return Ok(None);
         }
-        let params = v.get("params").cloned().unwrap_or(Value::Null);
-        match str_field(&v, "method").unwrap_or("") {
+        match m.method.get().unwrap_or("") {
             "Target.targetCreated" | "Target.targetInfoChanged" => {
-                if let Some(info) = params.get("targetInfo") {
-                    self.upsert(info);
+                if let Some(e) = parse::<TargetEvent<'_>>(m.params) {
+                    self.upsert(&e.info);
                     self.publish();
                     self.pick_first().await?;
                 }
             }
             "Target.targetDestroyed" => {
-                if let Some(id) = str_field(&params, "targetId") {
+                let ids = parse::<Ids<'_>>(m.params);
+                if let Some(id) = ids.as_ref().and_then(|p| p.target.get()) {
                     self.targets.retain(|t| t.id.as_str() != id);
                     self.publish();
                     if self.selected.as_ref().is_some_and(|s| s.as_str() == id) {
@@ -402,7 +598,8 @@ impl Task {
                 }
             }
             "Target.detachedFromTarget" => {
-                let sid = str_field(&params, "sessionId");
+                let ids = parse::<Ids<'_>>(m.params);
+                let sid = ids.as_ref().and_then(|p| p.session.get());
                 if sid.is_some() && self.attached.as_ref().map(|(_, s)| s.as_str()) == sid {
                     self.attached = None;
                     self.selected = None;
@@ -410,27 +607,28 @@ impl Task {
                     self.pick_first().await?;
                 }
             }
-            "Page.screencastFrame" => self.on_frame(&v, &params).await?,
+            "Page.screencastFrame" => {
+                if let Some(p) = parse::<FrameParams<'_>>(m.params) {
+                    return self.on_frame(m.session.get(), &p).await;
+                }
+            }
             _ => {}
         }
-        Ok(())
+        Ok(None)
     }
 
-    async fn on_response(&mut self, id: i64, v: &Value) -> Result<(), ProxyError> {
-        let Some(target) = self.pending.remove(&id) else {
+    async fn on_response(&mut self, id: i64, session: Option<&str>) -> Result<(), ProxyError> {
+        let Some((_, target, _)) = self.pending.take_if(|(p, _, _)| *p == id) else {
             return Ok(());
         };
-        let sid = v
-            .get("result")
-            .and_then(|r| str_field(r, "sessionId"))
-            .map(str::to_string);
-        match sid {
-            Some(sid) if self.selected.as_ref() == Some(&target) => {
-                self.attached = Some((target, sid.clone()));
+        let wanted = self.selected.as_ref() == Some(&target);
+        match session.filter(|s| s.len() <= MAX_SESSION_ID) {
+            Some(sid) if wanted => {
+                self.attached = Some((target, sid.to_string()));
                 let o = self.opts;
                 self.send(
                     "Page.startScreencast",
-                    Some(&sid),
+                    Some(sid),
                     json!({
                         "format": "jpeg",
                         "quality": o.quality,
@@ -445,26 +643,23 @@ impl Task {
                 self.send("Target.detachFromTarget", None, json!({"sessionId": sid}))
                     .await?;
             }
-            None => {
-                if self.selected.as_ref() == Some(&target) {
-                    self.selected = None;
-                }
-            }
+            None if wanted => self.selected = None,
+            None => {}
         }
-        Ok(())
+        if wanted { Ok(()) } else { self.attach().await }
     }
 
-    fn upsert(&mut self, info: &Value) {
-        if str_field(info, "type") != Some("page") {
+    fn upsert(&mut self, info: &Info<'_>) {
+        if info.kind.get() != Some("page") {
             return;
         }
-        let Some(id) = str_field(info, "targetId").and_then(|s| TargetId::parse(s).ok()) else {
+        let Some(id) = info.id.get().and_then(|s| TargetId::parse(s).ok()) else {
             return;
         };
         let t = TargetInfo {
             id,
-            url: truncate_utf8(str_field(info, "url").unwrap_or(""), MAX_URL).to_string(),
-            title: truncate_utf8(str_field(info, "title").unwrap_or(""), MAX_TITLE).to_string(),
+            url: truncate_utf8(info.url.get().unwrap_or(""), MAX_URL).to_string(),
+            title: truncate_utf8(info.title.get().unwrap_or(""), MAX_TITLE).to_string(),
             kind: "page".into(),
         };
         if let Some(x) = self.targets.iter_mut().find(|x| x.id == t.id) {
@@ -474,16 +669,18 @@ impl Task {
         }
     }
 
-    async fn on_frame(&mut self, v: &Value, params: &Value) -> Result<(), ProxyError> {
+    /// Acknowledges a frame and decodes it when it is a JPEG of about the size asked for.
+    async fn on_frame(
+        &mut self,
+        session: Option<&str>,
+        p: &FrameParams<'_>,
+    ) -> Result<Option<Decoded>, ProxyError> {
         let Some((target, sid)) = self.attached.clone() else {
-            return Ok(());
+            return Ok(None);
         };
-        if str_field(v, "sessionId") != Some(sid.as_str()) {
-            return Ok(());
+        if session != Some(sid.as_str()) {
+            return Ok(None);
         }
-        let Some(frame_no) = params.get("sessionId").and_then(Value::as_i64) else {
-            return Ok(());
-        };
         if self.ack_due.is_some() {
             self.send_ack().await?;
         }
@@ -491,35 +688,76 @@ impl Task {
         self.ack_due = Some(Ack {
             due,
             session: sid,
-            frame: frame_no,
+            frame: p.number,
         });
-        let Some(jpeg) =
-            str_field(params, "data").and_then(|d| data_encoding::BASE64.decode(d.as_bytes()).ok())
-        else {
-            return Ok(());
+        let jpeg = p
+            .data
+            .get()
+            .filter(|d| d.starts_with("/9j/"))
+            .and_then(|d| data_encoding::BASE64.decode(d.as_bytes()).ok());
+        // Chrome scales a frame to the asked size; twice that leaves room for its rounding.
+        let fits = |(w, h): (u32, u32)| {
+            (1..=2 * self.opts.max_width).contains(&w)
+                && (1..=2 * self.opts.max_height).contains(&h)
         };
-        let meta = params.get("metadata").cloned().unwrap_or(Value::Null);
-        let dim = |k: &str| {
-            meta.get(k)
-                .and_then(Value::as_f64)
-                .filter(|x| x.is_finite() && *x >= 0.0)
-                .map_or(0, |x| x.min(f64::from(u32::MAX)) as u32)
+        let Some(jpeg) = jpeg.filter(|j| jpeg_size(j).is_some_and(fits)) else {
+            return Ok(None);
         };
-        self.latest = Some(Frame {
+        Ok(Some(Decoded {
             target,
-            width: dim("deviceWidth"),
-            height: dim("deviceHeight"),
-            at: SystemTime::now(),
-            jpeg: Bytes::from(jpeg),
-        });
-        Ok(())
+            width: p.metadata.width.clamp(0.0, MAX_SIDE) as u32,
+            height: p.metadata.height.clamp(0.0, MAX_SIDE) as u32,
+            jpeg,
+        }))
     }
+
+    fn keep(&mut self, d: Decoded, mut reserved: Reservation) {
+        reserved.shrink(d.jpeg.len());
+        self.latest = Some(Frame {
+            target: d.target,
+            width: d.width,
+            height: d.height,
+            at: SystemTime::now(),
+            jpeg: Bytes::from_owner(Jpeg {
+                data: d.jpeg,
+                _reserved: reserved,
+            }),
+        });
+    }
+}
+
+/// A frame before its memory is accounted.
+struct Decoded {
+    target: TargetId,
+    width: u32,
+    height: u32,
+    jpeg: Vec<u8>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cdp::{CdpPolicy, Verdict, inspect};
+
+    #[test]
+    fn jpeg_sizes() {
+        let sof = [0xff, 0xc2, 0, 11, 8, 2, 0x58, 3, 0x20, 1, 1, 0x11, 0];
+        let app = [0xff, 0xe0, 0, 4, 0xff, 0xc0];
+        let whole = [&[0xff, 0xd8][..], &app, &[0xff], &sof, &[0xff, 0xda]].concat();
+        assert_eq!(jpeg_size(&whole), Some((800, 600)));
+        for bad in [
+            &b""[..],
+            b"\x89PNG\r\n\x1a\n",
+            &[0xff, 0xd8],
+            &[0xff, 0xd8, 0xff, 0xda, 0, 2],
+            &[0xff, 0xd8, 0xff, 0xe0, 0, 0],
+            &[0xff, 0xd8, 0xff, 0xe0, 0, 1, 0],
+            &[0xff, 0xd8, 0x00, 0xc0],
+            &whole[..16],
+        ] {
+            assert_eq!(jpeg_size(bad), None, "{bad:02x?}");
+        }
+    }
 
     #[test]
     fn only_screencast_methods_and_each_passes_the_client_filter() {

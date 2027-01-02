@@ -17,13 +17,13 @@ repository = "https://github.com/frans-hub-io/faststeer"
 faststeer-core = { path = "crates/faststeer-core" }
 faststeer-k8s = { path = "crates/faststeer-k8s" }
 faststeer-proxy = { path = "crates/faststeer-proxy" }
-franshub-access = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "5eab673d84620f8f7dd51b7e1d386b2ff0ec9eab" }
-franshub-auth = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "5eab673d84620f8f7dd51b7e1d386b2ff0ec9eab" }
-franshub-http = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "5eab673d84620f8f7dd51b7e1d386b2ff0ec9eab" }
-franshub-observe = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "5eab673d84620f8f7dd51b7e1d386b2ff0ec9eab" }
-franshub-oidc = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "5eab673d84620f8f7dd51b7e1d386b2ff0ec9eab" }
-franshub-redact = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "5eab673d84620f8f7dd51b7e1d386b2ff0ec9eab" }
-franshub-store-pg = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "5eab673d84620f8f7dd51b7e1d386b2ff0ec9eab" }
+franshub-access = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "7ec0e2ef69974339c947f94cdbf6a8714bdc7567" }
+franshub-auth = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "7ec0e2ef69974339c947f94cdbf6a8714bdc7567" }
+franshub-http = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "7ec0e2ef69974339c947f94cdbf6a8714bdc7567" }
+franshub-observe = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "7ec0e2ef69974339c947f94cdbf6a8714bdc7567" }
+franshub-oidc = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "7ec0e2ef69974339c947f94cdbf6a8714bdc7567" }
+franshub-redact = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "7ec0e2ef69974339c947f94cdbf6a8714bdc7567" }
+franshub-store-pg = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "7ec0e2ef69974339c947f94cdbf6a8714bdc7567" }
 anyhow = "1.0.104"
 async-trait = "0.1.92"
 axum = { version = "0.8.9", features = ["ws", "macros"] }
@@ -52,6 +52,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value", "preserve_order"] }
 serde_yaml_ng = "0.10.0"
 sha2 = "0.11"
+socket2 = { version = "0.6.5", features = ["all"] }
 subtle = "2.6.1"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false }

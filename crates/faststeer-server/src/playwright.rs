@@ -10,7 +10,7 @@ use std::time::Instant;
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, Method, Response, header};
+use axum::http::{HeaderMap, Response, header};
 use faststeer_core::audit::{AttachAuth, AuditRecord, DenyReason};
 use faststeer_core::error::{ErrorCode, ErrorReply};
 use faststeer_core::hooks::{ConnInfo, ConnKind, ProxyHooks};
@@ -30,7 +30,7 @@ use crate::hooks::{Release, SessionMeta, close_reason};
 use crate::proxy::{self, PlaywrightTarget, Stop, UpgradeOutcome};
 use crate::scheduler::{Admission, EndGuard};
 use crate::state::AppState;
-use crate::{guard, refusal};
+use crate::{guard, refusal, session_auth};
 
 /// Route template of the plain route (logs and metrics).
 pub const ROUTE: &str = "/playwright";
@@ -183,11 +183,9 @@ async fn prepare(
     if !h.contains_key(header::AUTHORIZATION) {
         return Err(ErrorReply::unauthorized());
     }
-    let auth = s
-        .platform
-        .authenticate(h, &Method::GET)
+    let auth = session_auth::authenticate(s, req)
         .await
-        .map_err(|e| refusal::from_platform(&e))?;
+        .map_err(|e| e.reply())?;
     if !is_websocket_upgrade(h) {
         return Err(not_websocket());
     }

@@ -311,7 +311,7 @@ async fn long_error_body_is_truncated() {
     let f = front(PlaywrightTarget::new(up), limits(), Stop::default()).await;
     let (status, headers, body) = raw_client(f.addr, "Playwright/1.65.1").await;
     assert_eq!(status, 500);
-    assert_eq!(headers["content-type"], "text/html");
+    assert_eq!(headers["content-type"], "text/plain; charset=utf-8");
     assert_eq!(body.len(), 16 * 1024);
 }
 

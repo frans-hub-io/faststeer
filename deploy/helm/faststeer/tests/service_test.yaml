@@ -39,6 +39,7 @@ tests:
       service.port: 80
       service.annotations:
         example.com/zone: a
+    documentIndex: 0
     asserts:
       - equal:
           path: spec.type
@@ -49,3 +50,47 @@ tests:
       - equal:
           path: metadata.annotations["example.com/zone"]
           value: a
+
+  - it: keeps the metrics port inside the cluster when the API is published
+    set:
+      service.type: LoadBalancer
+    asserts:
+      - hasDocuments:
+          count: 2
+      - lengthEqual:
+          path: spec.ports
+          count: 1
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: fs-faststeer-metrics
+        documentIndex: 1
+      - equal:
+          path: spec.type
+          value: ClusterIP
+        documentIndex: 1
+      - equal:
+          path: spec.ports
+          value:
+            - name: metrics
+              port: 9090
+              targetPort: metrics
+              protocol: TCP
+        documentIndex: 1
+
+  - it: keeps client addresses when asked to
+    documentIndex: 0
+    set:
+      service.type: LoadBalancer
+      service.externalTrafficPolicy: Local
+    asserts:
+      - equal:
+          path: spec.externalTrafficPolicy
+          value: Local
+
+  - it: has no external traffic policy inside the cluster
+    set:
+      service.externalTrafficPolicy: Local
+    asserts:
+      - notExists:
+          path: spec.externalTrafficPolicy

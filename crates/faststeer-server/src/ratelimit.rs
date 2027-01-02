@@ -1,6 +1,6 @@
-//! Per-replica token buckets: session creates per principal (`limits.createsPerSecond`,
-//! `limits.createsBurst`) and session-token failures per client address and per session id
-//! (`limits.tokenFailuresPerMinute`).
+//! Per-replica token buckets: session and token creates per principal (`limits.createsPerSecond`,
+//! `limits.createsBurst`) and failed credential checks per client address
+//! (`limits.tokenFailuresPerMinute`, [`crate::credentials`]).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -114,25 +114,6 @@ impl Buckets {
     /// Whether no key is held.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-}
-
-/// The broker's rate limits.
-#[derive(Debug)]
-pub struct RateLimits {
-    /// New sessions per principal.
-    pub creates: Buckets,
-    /// Session-token failures per client address (`a:<ip>`) and per session id (`s:<id>`).
-    pub token_failures: Buckets,
-}
-
-impl RateLimits {
-    /// From `limits`.
-    pub fn new(l: &faststeer_core::config::LimitsConfig) -> Self {
-        Self {
-            creates: Buckets::new(f64::from(l.creates_per_second), l.creates_burst),
-            token_failures: Buckets::per_minute(l.token_failures_per_minute),
-        }
     }
 }
 

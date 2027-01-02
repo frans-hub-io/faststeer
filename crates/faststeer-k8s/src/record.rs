@@ -240,7 +240,10 @@ fn container_failure(cs: &ContainerStatus, init: bool) -> Option<(EndReason, Str
         "container {} exited with code {} ({reason})",
         cs.name, t.exit_code
     );
-    if let Some(m) = t.message.as_deref().filter(|m| !m.is_empty()) {
+    // What ran in the browser container may have written its message, unless it never started.
+    let own_text =
+        cs.name == BROWSER_CONTAINER && !matches!(reason, "StartError" | "ContainerCannotRun");
+    if let Some(m) = t.message.as_deref().filter(|m| !m.is_empty() && !own_text) {
         message.push_str(": ");
         message.push_str(m);
     }
@@ -301,6 +304,25 @@ mod tests {
             Some(serde_json::from_value(json!("2026-12-04T10:00:00Z")).unwrap());
         pod.status = Some(serde_json::from_value(status).unwrap());
         pod
+    }
+
+    #[test]
+    fn the_end_message_has_no_text_of_the_browser_container() {
+        let message = |container: &str, reason: &str| {
+            let cs: ContainerStatus = serde_json::from_value(json!({
+                "name": container, "image": "x", "imageID": "", "ready": false, "restartCount": 0,
+                "state": {"terminated": {"exitCode": 128, "reason": reason, "message": "text"}}}))
+            .unwrap();
+            container_failure(&cs, container != BROWSER_CONTAINER)
+                .unwrap()
+                .1
+        };
+        assert_eq!(
+            message(BROWSER_CONTAINER, "Error"),
+            format!("container {BROWSER_CONTAINER} exited with code 128 (Error)")
+        );
+        assert!(message(BROWSER_CONTAINER, "StartError").ends_with(": text"));
+        assert!(message(SERVER_INIT_CONTAINER, "Error").ends_with(": text"));
     }
 
     #[test]

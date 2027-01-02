@@ -5,27 +5,29 @@
 //! - [`client_addr`]: the client address of the request ([`ClientAddr`]): the TCP peer, or the
 //!   last untrusted `X-Forwarded-For` hop when the peer is in `server.trustedProxies`. The
 //!   failure limits, the sign-in limit and audit records use it.
-//! - [`credential_limit`]: a request with a sign-in cookie or an API token takes one of its client
-//!   address's tokens before the credential is looked up in the store, and gives it back unless the
-//!   answer is 401 (S2-09), so a flood of random credentials from one address stops reading the
-//!   store after a few failures.
+//! - [`sign_in_limit`]: the sign-out and the sign-in callback look a cookie up in the store only
+//!   within the failure limit of the client address (S2-09), like every authentication
+//!   ([`session_auth::authenticate`]).
+//! - [`token_create_limit`]: new managed tokens are limited per creator.
 //! - [`login_limit`]: unauthenticated `GET /auth/login` is limited per client address (S1 K-09).
 //!   The pending sign-in is an encrypted cookie, so a start writes nothing to the store.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use faststeer_core::error::{ErrorCode, ErrorReply};
-use faststeer_core::ids::SESSION_TOKEN_PREFIX;
 use faststeer_core::limits;
+use franshub_auth::Auth;
 use ipnet::IpNet;
 
+use crate::credentials::Credential;
 use crate::ratelimit::Buckets;
-use crate::refusal;
+use crate::state::AppState;
+use crate::{refusal, session_auth};
 
 /// The client address of a request, set by [`client_addr`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,50 +202,128 @@ pub async fn login_limit(
     next.run(req).await
 }
 
-/// Whether the request carries a credential the platform looks up in the store: a cookie or an
-/// `Authorization` header that is not a session token (those are checked in memory).
-fn presents_store_credential(headers: &HeaderMap) -> bool {
-    if headers.contains_key(header::COOKIE) {
-        return true;
+/// The path of the platform's sign-in callback.
+const CALLBACK_PATH: &str = franshub_oidc::CALLBACK_PATH;
+/// The path of the platform's sign-out.
+const LOGOUT_PATH: &str = "/auth/logout";
+
+/// What the sign-in routes look up in the store by a cookie, without authenticating: the session
+/// that a sign-out ends, and the pending sign-in of a callback whose cookie is from a release that
+/// kept those in the store.
+fn sign_in_lookup(s: &AppState, req: &Request) -> Option<Credential> {
+    match req.uri().path() {
+        LOGOUT_PATH => session_auth::sign_in_cookie(s, req.headers()),
+        CALLBACK_PATH => {
+            let name = s.platform.oidc()?.oidc.login_cookie_name();
+            franshub_oidc::cookie_value(req.headers(), &name)
+                .filter(|v| franshub_oidc::session::looks_like_secret(v))
+                .map(|v| Credential::new("login", v))
+        }
+        _ => None,
     }
-    headers.get_all(header::AUTHORIZATION).iter().any(|v| {
-        let v = v.as_bytes();
-        let value = v
-            .iter()
-            .position(|b| *b == b' ')
-            .map_or(&[][..], |i| &v[i + 1..]);
-        !value.starts_with(SESSION_TOKEN_PREFIX.as_bytes())
-    })
 }
 
-/// Limits failed credential lookups per client address before the store is read (S2-09). A
-/// request that presents a sign-in cookie or an API token takes one token of its address's bucket
-/// first and is refused with `429` when none is left; the token comes back unless the answer is
-/// `401`. A flood of distinct random credentials from one address therefore costs the store about
-/// `limits.tokenFailuresPerMinute` reads a minute, and a valid credential from another address is
-/// not affected.
-pub async fn credential_limit(
-    State(buckets): State<Arc<Buckets>>,
-    req: Request,
-    next: Next,
-) -> Response {
-    if !presents_store_credential(req.headers()) {
-        return next.run(req).await;
+/// Whether the store did not know what a sign-in route asked it for.
+fn unknown_to_the_store(resp: &Response) -> bool {
+    if let Some(r) = resp.extensions().get::<franshub_oidc::LogoutResponse>() {
+        return !r.logged_out;
     }
-    let key = client_key(remote_of(req.extensions()));
-    if let Err(secs) = buckets.take(&key) {
-        tracing::info!(
-            "request refused: too many failed credential checks from one client address"
-        );
-        let r = crate::session_auth::too_many_failures(secs);
-        return refusal::for_path(req.uri().path(), &r);
-    }
-    let resp = next.run(req).await;
-    if resp.status() != StatusCode::UNAUTHORIZED {
-        buckets.give_back(&key);
+    resp.headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|l| l.ends_with("loginError=invalid_state"))
+}
+
+/// Holds the failure limit of [`session_auth::authenticate`] on the sign-out and the sign-in
+/// callback, which look a cookie up themselves (S2-09), and remembers the cookie of a new sign-in
+/// for the client address.
+pub async fn sign_in_limit(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    let remote = remote_of(req.extensions());
+    let callback = req.uri().path() == CALLBACK_PATH;
+    let resp = limited_sign_in(&s, remote, req, next).await;
+    if callback {
+        session_auth::remember_sign_in(&s, remote, resp.headers());
     }
     resp
 }
+
+async fn limited_sign_in(s: &AppState, remote: IpAddr, req: Request, next: Next) -> Response {
+    let Some(credential) = sign_in_lookup(s, &req) else {
+        return next.run(req).await;
+    };
+    match s.credential_failures.enter(remote, &credential).await {
+        Ok(lookup) => {
+            let resp = next.run(req).await;
+            if unknown_to_the_store(&resp) {
+                lookup.failed();
+            } else {
+                lookup.undecided();
+            }
+            resp
+        }
+        Err(seconds) => {
+            tracing::info!(
+                "request refused: too many failed credential checks from one client address"
+            );
+            refusal::json(&session_auth::too_many_failures(seconds))
+        }
+    }
+}
+
+/// Limits `POST /api/v1/tokens` like session creates (`limits.createsPerSecond`,
+/// `limits.createsBurst`), per creator: a token counts for whoever started its chain of tokens. A
+/// new token is remembered for the client address that got it.
+pub async fn token_create_limit(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    if req.method() != Method::POST || req.uri().path() != TOKENS_PATH {
+        return next.run(req).await;
+    }
+    let (mut parts, body) = req.into_parts();
+    let auth = match Auth::from_request_parts(&mut parts, &s).await {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    let key = match s.platform.token_creator(&auth.principal).await {
+        Ok(k) => k,
+        Err(e) => return e.into_response(),
+    };
+    if let Err(seconds) = s.token_creates.take(&key) {
+        let l = &s.cfg.limits;
+        let r = ErrorReply::new(
+            ErrorCode::RateLimited,
+            format!(
+                "Too many new API tokens in a short time (at most {} a second, bursts of {}); try again in {seconds} seconds.",
+                l.creates_per_second, l.creates_burst
+            ),
+        )
+        .with_retry_after(seconds);
+        return refusal::json(&r);
+    }
+    let remote = remote_of(&parts.extensions);
+    let resp = next.run(Request::from_parts(parts, body)).await;
+    if resp.status() != StatusCode::CREATED {
+        return resp;
+    }
+    let (parts, body) = resp.into_parts();
+    let bytes = match axum::body::to_bytes(body, CREATED_TOKEN_MAX).await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::error!(error = %e, "reading the answer with a new API token failed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(value) = v["token"].as_str()
+    {
+        session_auth::remember_managed_token(&s, remote, value);
+    }
+    Response::from_parts(parts, axum::body::Body::from(bytes))
+}
+
+/// Largest answer of a token create: a description, scopes and names within the body limit.
+const CREATED_TOKEN_MAX: usize = 4 * 1024 * 1024;
+
+/// The collection of managed tokens.
+const TOKENS_PATH: &str = "/api/v1/tokens";
 
 #[cfg(test)]
 mod tests {
@@ -278,152 +358,6 @@ mod tests {
         );
         let none = TrustedProxies::default();
         assert_eq!(none.client(ingress, &xff("203.0.113.9")), ingress);
-    }
-
-    fn from_addr(addr: [u8; 4], headers: &[(&str, &str)]) -> Request {
-        let mut b = Request::builder().uri("/api/v1/sessions");
-        for (k, v) in headers {
-            b = b.header(*k, *v);
-        }
-        let mut req = b.body(axum::body::Body::empty()).unwrap();
-        req.extensions_mut()
-            .insert(ConnectInfo(SocketAddr::from((addr, 40000))));
-        req
-    }
-
-    fn limited(burst: u32, reads: Arc<std::sync::atomic::AtomicUsize>) -> axum::Router {
-        use std::sync::atomic::Ordering;
-        let handler = move |req: Request| {
-            let reads = reads.clone();
-            async move {
-                reads.fetch_add(1, Ordering::SeqCst);
-                let known = req
-                    .headers()
-                    .get(header::COOKIE)
-                    .is_some_and(|c| c == "fs_session=known")
-                    || req
-                        .headers()
-                        .get(header::AUTHORIZATION)
-                        .is_some_and(|c| c == "Bearer fst_known");
-                if known {
-                    StatusCode::OK
-                } else {
-                    StatusCode::UNAUTHORIZED
-                }
-            }
-        };
-        axum::Router::new()
-            .fallback(handler)
-            .layer(axum::middleware::from_fn_with_state(
-                Arc::new(Buckets::per_minute(burst)),
-                credential_limit,
-            ))
-    }
-
-    async fn status(app: &axum::Router, req: Request) -> StatusCode {
-        use tower::ServiceExt;
-        app.clone().oneshot(req).await.unwrap().status()
-    }
-
-    #[tokio::test]
-    async fn a_flood_of_random_cookies_from_one_address_reads_the_store_a_few_times() {
-        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let app = limited(5, reads.clone());
-        let mut refused = 0;
-        for i in 0..1000 {
-            let cookie = format!("fs_session=random{i}");
-            let st = status(&app, from_addr([198, 51, 100, 7], &[("cookie", &cookie)])).await;
-            match st {
-                StatusCode::UNAUTHORIZED => {}
-                StatusCode::TOO_MANY_REQUESTS => refused += 1,
-                other => panic!("{other}"),
-            }
-        }
-        let n = reads.load(std::sync::atomic::Ordering::SeqCst);
-        assert!(n <= 6, "{n} store reads for 1000 random cookies");
-        assert!(refused >= 994, "{refused} refused");
-    }
-
-    #[tokio::test]
-    async fn over_the_limit_a_valid_credential_is_refused_and_another_address_is_not() {
-        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let app = limited(3, reads.clone());
-        for i in 0..3 {
-            let bearer = format!("Bearer fst_wrong{i}");
-            let st = status(
-                &app,
-                from_addr([198, 51, 100, 7], &[("authorization", &bearer)]),
-            )
-            .await;
-            assert_eq!(st, StatusCode::UNAUTHORIZED);
-        }
-        let valid = [("cookie", "fs_session=known")];
-        assert_eq!(
-            status(&app, from_addr([198, 51, 100, 7], &valid)).await,
-            StatusCode::TOO_MANY_REQUESTS
-        );
-        assert_eq!(
-            status(&app, from_addr([198, 51, 100, 8], &valid)).await,
-            StatusCode::OK
-        );
-        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 4);
-    }
-
-    #[tokio::test]
-    async fn successful_lookups_and_session_tokens_cost_nothing() {
-        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let app = limited(2, reads.clone());
-        for _ in 0..50 {
-            let ok = from_addr([198, 51, 100, 7], &[("cookie", "fs_session=known")]);
-            assert_eq!(status(&app, ok).await, StatusCode::OK);
-        }
-        for _ in 0..50 {
-            let anonymous = from_addr([198, 51, 100, 7], &[]);
-            assert_eq!(status(&app, anonymous).await, StatusCode::UNAUTHORIZED);
-            let session_token = from_addr(
-                [198, 51, 100, 7],
-                &[("authorization", "Bearer fss_0123456789abcdef")],
-            );
-            assert_eq!(status(&app, session_token).await, StatusCode::UNAUTHORIZED);
-        }
-        let cookie = from_addr([198, 51, 100, 7], &[("cookie", "fs_session=known")]);
-        assert_eq!(status(&app, cookie).await, StatusCode::OK);
-    }
-
-    #[test]
-    fn only_store_credentials_count() {
-        let h = |pairs: &[(&str, &str)]| {
-            let mut m = HeaderMap::new();
-            for (k, v) in pairs {
-                m.append(
-                    axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
-                    HeaderValue::from_str(v).unwrap(),
-                );
-            }
-            m
-        };
-        assert!(!presents_store_credential(&h(&[])));
-        assert!(!presents_store_credential(&h(&[(
-            "x-faststeer-session-token",
-            "fss_x"
-        )])));
-        assert!(!presents_store_credential(&h(&[(
-            "authorization",
-            "Bearer fss_x"
-        )])));
-        assert!(presents_store_credential(&h(&[(
-            "authorization",
-            "Bearer fst_x"
-        )])));
-        assert!(presents_store_credential(&h(&[(
-            "authorization",
-            "Basic abc"
-        )])));
-        assert!(presents_store_credential(&h(&[("cookie", "a=b")])));
-        assert!(presents_store_credential(&h(&[
-            ("authorization", "Bearer fss_x"),
-            ("authorization", "Bearer fst_y"),
-        ])));
     }
 
     #[test]

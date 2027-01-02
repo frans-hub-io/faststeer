@@ -802,6 +802,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "rand 0.10.4",
  "serde",
  "serde_json",
  "thiserror",
@@ -844,6 +845,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite 0.30.0",
@@ -886,7 +888,7 @@ dependencies = [
 [[package]]
 name = "franshub-access"
 version = "0.1.0"
-source = "git+https://github.com/frans-hub-io/franshub-platform?rev=5eab673d84620f8f7dd51b7e1d386b2ff0ec9eab#5eab673d84620f8f7dd51b7e1d386b2ff0ec9eab"
+source = "git+https://github.com/frans-hub-io/franshub-platform?rev=7ec0e2ef69974339c947f94cdbf6a8714bdc7567#7ec0e2ef69974339c947f94cdbf6a8714bdc7567"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -900,7 +902,7 @@ dependencies = [
 [[package]]
 name = "franshub-auth"
 version = "0.1.0"
-source = "git+https://github.com/frans-hub-io/franshub-platform?rev=5eab673d84620f8f7dd51b7e1d386b2ff0ec9eab#5eab673d84620f8f7dd51b7e1d386b2ff0ec9eab"
+source = "git+https://github.com/frans-hub-io/franshub-platform?rev=7ec0e2ef69974339c947f94cdbf6a8714bdc7567#7ec0e2ef69974339c947f94cdbf6a8714bdc7567"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -924,7 +926,7 @@ dependencies = [
 [[package]]
 name = "franshub-http"
 version = "0.1.0"
-source = "git+https://github.com/frans-hub-io/franshub-platform?rev=5eab673d84620f8f7dd51b7e1d386b2ff0ec9eab#5eab673d84620f8f7dd51b7e1d386b2ff0ec9eab"
+source = "git+https://github.com/frans-hub-io/franshub-platform?rev=7ec0e2ef69974339c947f94cdbf6a8714bdc7567#7ec0e2ef69974339c947f94cdbf6a8714bdc7567"
 dependencies = [
  "anyhow",
  "axum",
@@ -949,7 +951,7 @@ dependencies = [
 [[package]]
 name = "franshub-observe"
 version = "0.1.0"
-source = "git+https://github.com/frans-hub-io/franshub-platform?rev=5eab673d84620f8f7dd51b7e1d386b2ff0ec9eab#5eab673d84620f8f7dd51b7e1d386b2ff0ec9eab"
+source = "git+https://github.com/frans-hub-io/franshub-platform?rev=7ec0e2ef69974339c947f94cdbf6a8714bdc7567#7ec0e2ef69974339c947f94cdbf6a8714bdc7567"
 dependencies = [
  "anyhow",
  "axum",
@@ -973,7 +975,7 @@ dependencies = [
 [[package]]
 name = "franshub-oidc"
 version = "0.1.0"
-source = "git+https://github.com/frans-hub-io/franshub-platform?rev=5eab673d84620f8f7dd51b7e1d386b2ff0ec9eab#5eab673d84620f8f7dd51b7e1d386b2ff0ec9eab"
+source = "git+https://github.com/frans-hub-io/franshub-platform?rev=7ec0e2ef69974339c947f94cdbf6a8714bdc7567#7ec0e2ef69974339c947f94cdbf6a8714bdc7567"
 dependencies = [
  "anyhow",
  "async-trait",

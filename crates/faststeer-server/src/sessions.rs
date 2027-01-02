@@ -84,10 +84,9 @@ fn json_response(status: StatusCode, v: Value) -> Response {
 }
 
 async fn principal(s: &AppState, parts: &Parts) -> Result<Auth, ErrorReply> {
-    s.platform
-        .authenticate(&parts.headers, &parts.method)
+    session_auth::authenticate(s, parts)
         .await
-        .map_err(|e| refusal::from_platform(&e))
+        .map_err(|e| e.reply())
 }
 
 fn draining() -> ErrorReply {
@@ -300,12 +299,14 @@ async fn create_inner(
             )
             .await?;
         guard.disarm();
+        session_auth::remember_token(s, session_auth::remote(parts), &rec.spec.id, &p.token);
         return Ok(json_response(
             StatusCode::CREATED,
             created_body(s, &rec, &p.token),
         ));
     }
     let rec = s.scheduler.insert_pending(&p.spec);
+    session_auth::remember_token(s, session_auth::remote(parts), &rec.spec.id, &p.token);
     let body = created_body(s, &rec, &p.token);
     let st = s.clone();
     let Prepared {
@@ -693,6 +694,7 @@ async fn rotate_inner(s: &AppState, parts: &Parts, id: &str) -> Result<Value, Er
         .await
         .map_err(ErrorReply::from)?;
     s.hooks.token_rotated(&r.spec.id, &hash);
+    session_auth::remember_token(s, session_auth::remote(parts), &r.spec.id, &token);
     s.hooks
         .audit_now(
             &a.actor,
