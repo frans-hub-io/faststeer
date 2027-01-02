@@ -416,9 +416,8 @@ fn roots(extra: Option<&[u8]>) -> rustls::RootCertStore {
     store
 }
 
-#[allow(deprecated)]
-fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+fn default_crypto() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 async fn connect(t: &Target, url: &Url) -> Result<Box<dyn Io>, String> {
@@ -438,7 +437,7 @@ async fn connect(t: &Target, url: &Url) -> Result<Box<dyn Io>, String> {
     }
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()
-        .unwrap_or_else(ring_provider);
+        .unwrap_or_else(default_crypto);
     let cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|_| "TLS setup failed")?

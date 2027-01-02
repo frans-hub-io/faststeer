@@ -17,13 +17,13 @@ repository = "https://github.com/frans-hub-io/faststeer"
 faststeer-core = { path = "crates/faststeer-core" }
 faststeer-k8s = { path = "crates/faststeer-k8s" }
 faststeer-proxy = { path = "crates/faststeer-proxy" }
-franshub-access = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "da826e9577f67574bc926114e995ea665d5598b0" }
-franshub-auth = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "da826e9577f67574bc926114e995ea665d5598b0" }
-franshub-http = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "da826e9577f67574bc926114e995ea665d5598b0" }
-franshub-observe = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "da826e9577f67574bc926114e995ea665d5598b0" }
-franshub-oidc = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "da826e9577f67574bc926114e995ea665d5598b0" }
-franshub-redact = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "da826e9577f67574bc926114e995ea665d5598b0" }
-franshub-store-pg = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "da826e9577f67574bc926114e995ea665d5598b0" }
+franshub-access = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "91e3665990904da015cbfe93692b2ae98f1b7586" }
+franshub-auth = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "91e3665990904da015cbfe93692b2ae98f1b7586" }
+franshub-http = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "91e3665990904da015cbfe93692b2ae98f1b7586" }
+franshub-observe = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "91e3665990904da015cbfe93692b2ae98f1b7586" }
+franshub-oidc = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "91e3665990904da015cbfe93692b2ae98f1b7586" }
+franshub-redact = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "91e3665990904da015cbfe93692b2ae98f1b7586" }
+franshub-store-pg = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "91e3665990904da015cbfe93692b2ae98f1b7586" }
 anyhow = "1.0.104"
 async-trait = "0.1.92"
 axum = { version = "0.8.9", features = ["ws", "macros"] }
@@ -38,7 +38,7 @@ hyper = { version = "1.12.0", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["client-legacy", "server-auto", "server-graceful", "tokio", "service"] }
 ipnet = "2.12.2"
 k8s-openapi = { version = "0.29.0", features = ["v1_35"] }
-kube = { version = "5.1.0", default-features = false, features = ["client", "runtime", "derive", "rustls-tls"] }
+kube = { version = "5.1.0", default-features = false, features = ["client", "runtime", "derive", "rustls-tls", "aws-lc-rs"] }
 metrics = "0.24.6"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 rand = "0.10"
@@ -46,7 +46,7 @@ regex = "1.13.2"
 ring = "0.17.14"
 rmcp = { version = "=3.17.1", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
 rust-embed = { version = "=8.14.0", features = ["debug-embed"] }
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 schemars = "1.2.3"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value", "preserve_order"] }
@@ -55,7 +55,7 @@ sha2 = "0.11"
 subtle = "2.6.1"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }
 tokio-tungstenite = "0.30.0"
 tokio-util = "0.7.20"
 tracing = "0.1.44"

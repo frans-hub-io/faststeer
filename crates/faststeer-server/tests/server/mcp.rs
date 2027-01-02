@@ -47,9 +47,8 @@ async fn serve() -> Mcp {
     }
 }
 
-#[allow(deprecated)]
 async fn client(addr: SocketAddr, token: &str) -> RunningService<RoleClient, ()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cfg = StreamableHttpClientTransportConfig::with_uri(format!("http://{addr}/mcp"))
         .auth_header(token);
     ().serve(StreamableHttpClientTransport::from_config(cfg))

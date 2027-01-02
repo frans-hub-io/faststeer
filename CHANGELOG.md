@@ -7,6 +7,11 @@ may change between minor versions; the release notes say how.
 
 ## [Unreleased]
 
+### Security
+
+- TLS uses rustls 0.23.49 with aws-lc-rs. TLS 1.3 connections prefer the hybrid post-quantum key exchange X25519MLKEM768 when the
+  other side supports it, and a classical one otherwise.
+
 ## [0.1.2] - 2026-12-26
 
 Upgrade with `helm upgrade`; no values change.
