@@ -64,10 +64,10 @@
     "axe-core": "4.14.0",
     "playwright-core": "1.65.0",
     "eslint": {
-      "minimatch": "^11.0.8"
+      "minimatch": "^11.0.25"
     },
     "@typescript-eslint/typescript-estree": {
-      "minimatch": "^11.0.8"
+      "minimatch": "^11.0.25"
     }
   }
 }
