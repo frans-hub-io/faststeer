@@ -2,6 +2,7 @@
 //! the pre-pull status (FS-R12).
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use super::{CallError, KubeBackend};
 use crate::egress::{
     PROBE_CONTAINER, PROBE_ENFORCED, PROBE_NOT_ENFORCED, build_team_probe_pod, probe_pod_name,
-    reachable_targets, team_probe_pod_name,
+    reachable_targets, team_probe_pod_name, watch_broker,
 };
 use crate::prepull::{PREPULL_LABEL, PrepullView, pod_selector, prepull_view};
 
@@ -101,7 +102,8 @@ pub const PREPULL_INTERVAL: Duration = Duration::from_secs(30);
 /// Outcome of one probe run.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ProbeOutcome {
-    Enforced,
+    /// Enforced, with the watched addresses that were reachable all the same.
+    Enforced(Vec<String>),
     NotEnforced(Vec<String>),
     Inconclusive(String),
 }
@@ -121,7 +123,7 @@ pub(crate) fn next_egress_status(
     now: chrono::DateTime<Utc>,
 ) -> EgressStatus {
     match outcome {
-        ProbeOutcome::Enforced => EgressStatus::Enforced { checked_at: now },
+        ProbeOutcome::Enforced(_) => EgressStatus::Enforced { checked_at: now },
         ProbeOutcome::NotEnforced(r) => EgressStatus::NotEnforced {
             checked_at: now,
             reachable: r.clone(),
@@ -218,19 +220,35 @@ impl KubeBackend {
         if let Some(i) = &self.opts.broker_image {
             return Ok(i.clone());
         }
-        let pods: kube::Api<Pod> =
-            kube::Api::namespaced(self.client.clone(), &self.broker_namespace);
-        let me = self
-            .call("get", "pods", pods.get_opt(&self.replica.pod_name))
-            .await
-            .map_err(|e| format!("could not read the broker pod: {}", e.into_backend()))?
-            .ok_or("the broker pod was not found")?;
-        let cs = me.spec.map(|s| s.containers).unwrap_or_default();
+        let cs = self
+            .broker_pod()
+            .await?
+            .spec
+            .map(|s| s.containers)
+            .unwrap_or_default();
         cs.iter()
             .find(|c| c.name == "faststeer")
             .or(cs.first())
             .and_then(|c| c.image.clone())
             .ok_or_else(|| "the broker pod has no image".to_string())
+    }
+
+    async fn broker_pod(&self) -> Result<Pod, String> {
+        let pods: kube::Api<Pod> =
+            kube::Api::namespaced(self.client.clone(), &self.broker_namespace);
+        self.call("get", "pods", pods.get_opt(&self.replica.pod_name))
+            .await
+            .map_err(|e| format!("could not read the broker pod: {}", e.into_backend()))?
+            .ok_or_else(|| "the broker pod was not found".to_string())
+    }
+
+    /// The API address of this replica's pod, when it runs in one.
+    async fn broker_address(&self) -> Option<SocketAddr> {
+        if self.opts.broker_image.is_some() {
+            return None;
+        }
+        let ip = self.broker_pod().await.ok()?.status?.pod_ip?.parse().ok()?;
+        Some(SocketAddr::new(ip, self.cfg.server.listen.port()))
     }
 
     async fn delete_probe(&self, name: &str, uid: Option<String>) {
@@ -271,8 +289,15 @@ impl KubeBackend {
                 .as_ref()
                 .map_or("no team".to_string(), |t| format!("team {t}"));
             match &outcome {
-                ProbeOutcome::Enforced => {
-                    tracing::info!(policy = %policy, "egress probe: the session network policy is enforced")
+                ProbeOutcome::Enforced(open) => {
+                    tracing::info!(policy = %policy, "egress probe: the session network policy is enforced");
+                    if !open.is_empty() {
+                        tracing::warn!(
+                            policy = %policy,
+                            reachable = ?open,
+                            "egress probe: session pods reach the kubelet of their node or the broker; list the address ranges of nodes and pods in networkPolicy.sessions.nodeCIDRs and clusterCIDRs, or check how the CNI treats traffic from a pod to its own node"
+                        );
+                    }
                 }
                 ProbeOutcome::NotEnforced(r) => tracing::error!(
                     policy = %policy,
@@ -315,6 +340,9 @@ impl KubeBackend {
             team,
             &self.opts.probe_control,
         );
+        if let Some(a) = self.broker_address().await {
+            watch_broker(&mut pod, team, a);
+        }
         pod.metadata.namespace = Some(self.namespace.clone());
         self.delete_probe(&name, None).await;
         let deadline = tokio::time::Instant::now() + self.opts.probe_timeout;
@@ -461,7 +489,9 @@ pub(crate) fn probe_result(p: &Pod) -> Option<ProbeOutcome> {
         .find(|c| c.name == PROBE_CONTAINER)
         .and_then(|c| c.state.as_ref()?.terminated.as_ref());
     match term {
-        Some(t) if t.exit_code == PROBE_ENFORCED => Some(ProbeOutcome::Enforced),
+        Some(t) if t.exit_code == PROBE_ENFORCED => Some(ProbeOutcome::Enforced(
+            reachable_targets(t.message.as_deref().unwrap_or_default()),
+        )),
         Some(t) if t.exit_code == PROBE_NOT_ENFORCED => Some(ProbeOutcome::NotEnforced(
             reachable_targets(t.message.as_deref().unwrap_or_default()),
         )),

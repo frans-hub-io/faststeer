@@ -579,6 +579,11 @@
             "listMax": {
               "type": "integer",
               "minimum": 1
+            },
+            "messageMemoryBytes": {
+              "type": "integer",
+              "minimum": 33554432,
+              "maximum": 17179869184
             }
           }
         },

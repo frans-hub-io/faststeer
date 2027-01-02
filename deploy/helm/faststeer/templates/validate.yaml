@@ -1,1 +1,3 @@
 {{- include "faststeer.validate" . -}}
+{{- $_ := include "faststeer.admissionEnabled" . -}}
+{{- $_ = include "faststeer.messageMemory" . -}}

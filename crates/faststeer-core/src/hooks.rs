@@ -102,6 +102,8 @@ pub enum CloseCause {
     PolicyViolation,
     /// A message exceeded its size limit (close 1009).
     MessageTooLarge,
+    /// The broker had no room for a large message in time (close 1013).
+    Busy,
 }
 
 impl CloseCause {
@@ -116,6 +118,7 @@ impl CloseCause {
             CloseCause::Shutdown => "shutdown",
             CloseCause::PolicyViolation => "policy_violation",
             CloseCause::MessageTooLarge => "message_too_large",
+            CloseCause::Busy => "busy",
         }
     }
 
@@ -125,6 +128,7 @@ impl CloseCause {
             CloseCause::Shutdown | CloseCause::MaxTtl | CloseCause::SessionEnded => Some(1001),
             CloseCause::PolicyViolation => Some(1008),
             CloseCause::MessageTooLarge => Some(1009),
+            CloseCause::Busy => Some(1013),
             CloseCause::UpstreamError => Some(1011),
             CloseCause::ClientClosed | CloseCause::UpstreamClosed => None,
         }

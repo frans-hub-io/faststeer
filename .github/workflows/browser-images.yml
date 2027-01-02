@@ -1,0 +1,53 @@
+name: browser-images
+
+on:
+  schedule:
+    - cron: "41 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: browser-images
+  cancel-in-progress: false
+
+jobs:
+  propose:
+    name: propose newer browser images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: compare the chart with the registries
+        run: python3 -I .github/scripts/browser-images.py deploy/helm/faststeer/values.yaml > "$RUNNER_TEMP/images.md"
+      - name: open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: Newer browser images are available
+        run: |
+          set -euo pipefail
+          number="$(gh issue list --state open --app github-actions --limit 100 --json number,title \
+            --jq 'map(select(.title == env.TITLE)) | .[0].number // empty')"
+          if [ ! -s "$RUNNER_TEMP/images.md" ]; then
+            if [ -n "$number" ]; then
+              gh issue close "$number" --comment "The chart has the newest images."
+            fi
+            exit 0
+          fi
+          {
+            printf '%s\n\n' "The chart's default browser images have newer builds:"
+            cat "$RUNNER_TEMP/images.md"
+            printf '\n%s\n' "Replace the old references in the repository (\`git grep\` finds them). A new Playwright version also needs its entry in \`images/playwright-server\`."
+          } > "$RUNNER_TEMP/body.md"
+          if [ -n "$number" ]; then
+            gh issue edit "$number" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh issue create --title "$TITLE" --body-file "$RUNNER_TEMP/body.md"
+          fi

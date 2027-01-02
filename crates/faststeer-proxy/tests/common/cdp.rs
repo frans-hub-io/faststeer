@@ -12,6 +12,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use faststeer_core::ids::TargetId;
+use faststeer_proxy::budget::MessageBudget;
 use faststeer_proxy::cdp::{CdpPolicy, CdpTarget, JsonEndpoint, WsPath, proxy_json, proxy_ws};
 use faststeer_proxy::{ConnKind, ProxyHooks, ProxyLimits, Stop, UpgradeOutcome};
 use serde_json::{Value, json};
@@ -23,8 +24,8 @@ use super::{Ev, Recorder, conn_info};
 pub const BROWSER_ID: &str = "a07e2f6c-64f7-4675-a4a1-71581d8463ce";
 pub const PAGE_A: &str = "2C102082BC053A72A8D6C000A42B9652";
 pub const PAGE_B: &str = "59FAC8380C645DE993DB43C6CEE622CD";
-/// 1x1 JPEG-ish bytes; the fake does not care.
-pub const FRAME_B64: &str = "/9j/4AAQSkZJRg==";
+/// The headers of an 800x600 JPEG.
+pub const FRAME_B64: &str = "/9j/wAALCAJYAyABAREA/9k=";
 
 /// What the fake browser saw.
 #[derive(Clone, Debug, PartialEq)]
@@ -435,6 +436,17 @@ pub async fn cdp_front(
     limits: ProxyLimits,
     stop: Stop,
 ) -> CdpFront {
+    cdp_front_with(pod, policy, limits, stop, MessageBudget::default()).await
+}
+
+/// [`cdp_front`] with a message budget of its own.
+pub async fn cdp_front_with(
+    pod: SocketAddr,
+    policy: CdpPolicy,
+    limits: ProxyLimits,
+    stop: Stop,
+    budget: MessageBudget,
+) -> CdpFront {
     let (tx, events) = mpsc::unbounded_channel();
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
@@ -442,6 +454,7 @@ pub async fn cdp_front(
         addr: pod,
         ws_base: format!("ws://{addr}/cdp").parse().unwrap(),
         policy: Arc::new(policy),
+        budget,
     };
     let (r, outcomes) = routes(target, Arc::new(Recorder(tx)), limits, stop);
     let app = Router::new().nest("/cdp", r);

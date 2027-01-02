@@ -188,6 +188,7 @@ async fn real_cdp_connect_over_cdp_through_the_broker() {
                     handshake_timeout: Duration::from_secs(15),
                     close_grace: Duration::from_secs(2),
                 },
+                ..Cdp::default()
             },
         };
         let app = TestApp::with_cdp(

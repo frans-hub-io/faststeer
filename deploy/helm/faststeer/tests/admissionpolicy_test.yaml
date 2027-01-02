@@ -22,11 +22,9 @@ tests:
           of: ValidatingAdmissionPolicyBinding
         documentIndex: 1
 
-  - it: renders without the API check when forced on
-    capabilities:
-      apiVersions: []
+  - it: renders in auto mode when the API is served
     set:
-      security.admissionPolicy.enabled: true
+      security.admissionPolicy.enabled: auto
     asserts:
       - hasDocuments:
           count: 8

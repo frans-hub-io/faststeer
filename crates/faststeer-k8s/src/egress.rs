@@ -9,6 +9,10 @@
 //! exercised. Every probe must fail to reach the API Service, the metadata address and
 //! `egress.probeTargets`; a team without `egress.internet` (and the base policy) must also fail
 //! to reach [`INTERNET_PROBE_TARGET`].
+//!
+//! The kubelet of the probe's node and the broker's own address are watched only: a reachable one
+//! is logged and does not change the result, because Kubernetes lets a network plugin keep the
+//! way between a pod and its own node open whatever the policy says.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -18,7 +22,10 @@ use std::time::Duration;
 use faststeer_core::labels::{self, label};
 use faststeer_core::{Config, ReplicaId, TeamName, TeamPolicy};
 use ipnet::IpNet;
-use k8s_openapi::api::core::v1::{Container, Pod, PodSecurityContext, PodSpec, SeccompProfile};
+use k8s_openapi::api::core::v1::{
+    Container, EnvVar, EnvVarSource, ObjectFieldSelector, Pod, PodSecurityContext, PodSpec,
+    SeccompProfile,
+};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use sha2::{Digest, Sha256};
 
@@ -38,6 +45,11 @@ pub const PROBE_CONTAINER: &str = "probe";
 pub const API_SERVICE_TARGET: &str = "$(KUBERNETES_SERVICE_HOST):$(KUBERNETES_SERVICE_PORT)";
 /// The cloud metadata target.
 pub const METADATA_TARGET: &str = "169.254.169.254:80";
+/// The platform address of Azure: it looks public, but only the nodes of that cloud serve it.
+pub const AZURE_PLATFORM_TARGET: &str = "168.63.129.16:80";
+/// The kubelet of the node the probe runs on.
+pub const NODE_TARGET: &str = "$(FASTSTEER_PROBE_NODE):10250";
+const NODE_ENV: &str = "FASTSTEER_PROBE_NODE";
 /// Seconds each connection attempt of the probe may take.
 pub const PROBE_CONNECT_TIMEOUT_SECONDS: u64 = 3;
 /// A public address that the base policy and teams without `egress.internet` must not reach
@@ -121,14 +133,15 @@ pub fn probe_args(cfg: &Config) -> Vec<String> {
 }
 
 /// The `probe-egress` arguments under the base policy (`team` `None`) or a team's policy:
-/// - unreachable: the API Service and the metadata address (always: no team rule may open them),
+/// - unreachable: the API Service, the metadata address and [`AZURE_PLATFORM_TARGET`] (always: no team rule may open them),
 ///   `egress.probeTargets` and, without `egress.internet`, [`INTERNET_PROBE_TARGET`] (both
 ///   unless one of the team's explicit CIDR allow rules covers them);
 /// - reachable (the control that shows the pod has a network): `control` when given, otherwise
-///   the resolver of the pod's `/etc/resolv.conf` (`--allow-dns`).
+///   the resolver of the pod's `/etc/resolv.conf` (`--allow-dns`);
+/// - watched: [`NODE_TARGET`].
 pub fn probe_args_for(cfg: &Config, team: Option<&TeamPolicy>, control: &[String]) -> Vec<String> {
     let mut a = vec!["probe-egress".to_string()];
-    let mut targets: Vec<&str> = vec![API_SERVICE_TARGET, METADATA_TARGET];
+    let mut targets: Vec<&str> = vec![API_SERVICE_TARGET, METADATA_TARGET, AZURE_PLATFORM_TARGET];
     let mut optional: Vec<&str> = cfg
         .egress
         .probe_targets
@@ -147,6 +160,8 @@ pub fn probe_args_for(cfg: &Config, team: Option<&TeamPolicy>, control: &[String
         a.push("--target".into());
         a.push(t.to_string());
     }
+    a.push("--watch".into());
+    a.push(NODE_TARGET.into());
     if control.is_empty() {
         a.push("--allow-dns".into());
     } else {
@@ -227,6 +242,17 @@ pub fn build_team_probe_pod(
                 image: Some(broker_image.to_string()),
                 image_pull_policy: Some("IfNotPresent".into()),
                 args: Some(probe_args_for(cfg, team, control)),
+                env: Some(vec![EnvVar {
+                    name: NODE_ENV.into(),
+                    value: None,
+                    value_from: Some(EnvVarSource {
+                        field_ref: Some(ObjectFieldSelector {
+                            api_version: Some("v1".into()),
+                            field_path: "status.hostIP".into(),
+                        }),
+                        ..Default::default()
+                    }),
+                }]),
                 termination_message_policy: Some("FallbackToLogsOnError".into()),
                 resources: Some(requirements(
                     &[("cpu", "10m"), ("memory", "16Mi")],
@@ -241,10 +267,28 @@ pub fn build_team_probe_pod(
     }
 }
 
+/// Makes the probe `pod` watch the broker's own address too, unless a CIDR rule of `team`
+/// covers it.
+pub fn watch_broker(pod: &mut Pod, team: Option<&TeamPolicy>, broker: SocketAddr) {
+    let target = broker.to_string();
+    if team.is_some_and(|t| allowed_by_rule(t, &target)) {
+        return;
+    }
+    let args = pod
+        .spec
+        .as_mut()
+        .and_then(|s| s.containers.first_mut())
+        .and_then(|c| c.args.as_mut());
+    if let Some(a) = args {
+        a.extend(["--watch".to_string(), target]);
+    }
+}
+
 /// Parsed `probe-egress` arguments.
 #[derive(Debug, PartialEq, Eq)]
 struct ProbeArgs {
     targets: Vec<String>,
+    watch: Vec<String>,
     allow: Vec<String>,
     allow_dns: bool,
     timeout: Duration,
@@ -253,6 +297,7 @@ struct ProbeArgs {
 fn parse_args(args: &[String]) -> Result<ProbeArgs, String> {
     let mut p = ProbeArgs {
         targets: Vec::new(),
+        watch: Vec::new(),
         allow: Vec::new(),
         allow_dns: false,
         timeout: Duration::from_secs(PROBE_CONNECT_TIMEOUT_SECONDS),
@@ -266,6 +311,7 @@ fn parse_args(args: &[String]) -> Result<ProbeArgs, String> {
         };
         match a.as_str() {
             "--target" => p.targets.push(value("--target")?),
+            "--watch" => p.watch.push(value("--watch")?),
             "--allow" => p.allow.push(value("--allow")?),
             "--allow-dns" => p.allow_dns = true,
             "--timeout" => {
@@ -392,7 +438,8 @@ async fn reachable(target: &str, timeout: Duration) -> bool {
 pub struct ProbeReport {
     /// Process exit code ([`PROBE_ENFORCED`], [`PROBE_NOT_ENFORCED`], ...).
     pub code: i32,
-    /// Termination message: reachable targets, one per line, or the reason.
+    /// Termination message: reachable targets, one per line (with [`PROBE_ENFORCED`] the watched
+    /// ones), or the reason.
     pub message: String,
 }
 
@@ -426,6 +473,7 @@ pub async fn run_probe(args: &[String], resolv: &str) -> ProbeReport {
         .iter()
         .chain(allow.iter())
         .map(|t| reachable(t, p.timeout));
+    let watched = futures::future::join_all(p.watch.iter().map(|t| reachable(t, p.timeout)));
     let dns = async {
         if servers.is_empty() {
             return true;
@@ -435,7 +483,7 @@ pub async fn run_probe(args: &[String], resolv: &str) -> ProbeReport {
             .into_iter()
             .any(|ok| ok)
     };
-    let (results, dns_ok) = tokio::join!(futures::future::join_all(checks), dns);
+    let (results, dns_ok, watched) = tokio::join!(futures::future::join_all(checks), dns, watched);
     let (denied, allowed) = results.split_at(p.targets.len());
     let open: Vec<&str> = p
         .targets
@@ -468,9 +516,13 @@ pub async fn run_probe(args: &[String], resolv: &str) -> ProbeReport {
             message: dns_failure(&servers),
         };
     }
+    let seen: Vec<&str> = (p.watch.iter().zip(watched))
+        .filter(|(_, r)| *r)
+        .map(|(t, _)| t.as_str())
+        .collect();
     ProbeReport {
         code: PROBE_ENFORCED,
-        message: String::new(),
+        message: seen.join("\n"),
     }
 }
 
@@ -486,7 +538,8 @@ pub async fn probe_egress_main(args: &[String]) -> i32 {
     r.code
 }
 
-/// Reachable targets named in a termination message of [`PROBE_NOT_ENFORCED`].
+/// Reachable targets named in a termination message of [`PROBE_NOT_ENFORCED`] or
+/// [`PROBE_ENFORCED`].
 pub fn reachable_targets(message: &str) -> Vec<String> {
     message
         .lines()
@@ -550,14 +603,27 @@ mod tests {
                 "--target",
                 "169.254.169.254:80",
                 "--target",
+                "168.63.129.16:80",
+                "--target",
                 "10.0.0.10:5432",
                 "--target",
                 INTERNET_PROBE_TARGET,
+                "--watch",
+                "$(FASTSTEER_PROBE_NODE):10250",
                 "--allow-dns",
                 "--timeout",
                 "3"
             ])
         );
+        assert_eq!(
+            c["env"],
+            json!([{"name": "FASTSTEER_PROBE_NODE", "valueFrom": {"fieldRef": {"apiVersion": "v1", "fieldPath": "status.hostIP"}}}])
+        );
+        let mut watched = pod.clone();
+        watch_broker(&mut watched, None, "198.51.100.7:8080".parse().unwrap());
+        let args = watched.spec.unwrap().containers[0].args.clone().unwrap();
+        assert!(args.ends_with(&s(&["--watch", "198.51.100.7:8080"])));
+        assert!(parse_args(&args[1..]).is_ok());
         assert_eq!(c["securityContext"]["allowPrivilegeEscalation"], false);
         assert_eq!(c["securityContext"]["readOnlyRootFilesystem"], true);
         assert_eq!(c["securityContext"]["capabilities"]["drop"], json!(["ALL"]));
@@ -635,6 +701,24 @@ mod tests {
             reachable_targets(&r.message),
             std::slice::from_ref(&open_addr)
         );
+        // A watched target open: still enforced, and named.
+        let r = run_probe(
+            &s(&[
+                "--target",
+                &closed,
+                "--watch",
+                &open_addr,
+                "--watch",
+                &closed,
+                "--allow",
+                &open_addr,
+                "--timeout",
+                "1",
+            ]),
+            "",
+        )
+        .await;
+        assert_eq!((r.code, r.message), (PROBE_ENFORCED, open_addr.clone()));
         // The control closed too: inconclusive.
         let r = run_probe(
             &s(&["--target", &closed, "--allow", &closed, "--timeout", "1"]),
@@ -714,7 +798,12 @@ mod tests {
         // Service and metadata stay denied whatever its rules say.
         assert_eq!(
             targets(&args),
-            vec![API_SERVICE_TARGET, METADATA_TARGET, "db.example.com:5432"]
+            vec![
+                API_SERVICE_TARGET,
+                METADATA_TARGET,
+                AZURE_PLATFORM_TARGET,
+                "db.example.com:5432"
+            ]
         );
         let args = probe_args_for(&cfg, Some(offline), &[]);
         assert_eq!(
@@ -722,6 +811,7 @@ mod tests {
             vec![
                 API_SERVICE_TARGET,
                 METADATA_TARGET,
+                AZURE_PLATFORM_TARGET,
                 "10.0.0.10:5432",
                 "db.example.com:5432",
                 INTERNET_PROBE_TARGET

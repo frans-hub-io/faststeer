@@ -200,7 +200,8 @@ pub fn build_session_pod_with(
     now: DateTime<Utc>,
     forwarder: Option<ForwarderSpec<'_>>,
 ) -> Result<Pod, PodBuildError> {
-    let meta = labels::encode_session(spec, &cfg.sessions.instance, &spec.holder.pod_name, now)?;
+    let mut meta =
+        labels::encode_session(spec, &cfg.sessions.instance, &spec.holder.pod_name, now)?;
     let policy = cfg
         .team_policy(&spec.team)
         .unwrap_or_else(|| cfg.defaults_policy());
@@ -210,6 +211,9 @@ pub fn build_session_pod_with(
         .as_secs()
         .saturating_add(ACTIVE_DEADLINE_SLACK_SECONDS);
     let mut pod = pod_shape(spec, cfg, &policy, deadline, forwarder)?;
+    let digest = crate::seal::session_digest(&meta.labels, &meta.annotations);
+    meta.annotations
+        .insert(annotation::WARM_SHAPE.into(), digest);
     pod.metadata.name = Some(spec.id.pod_name());
     pod.metadata.labels = Some(meta.labels);
     pod.metadata.annotations = Some(meta.annotations);

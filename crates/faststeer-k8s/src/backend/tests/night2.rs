@@ -891,7 +891,7 @@ async fn probe_backend(status: Option<Value>) -> (Arc<KubeBackend>, Calls) {
 async fn egress_probe_outcomes() {
     use checks::{ProbeOutcome, next_egress_status};
     let (b, calls) = probe_backend(Some(probe_status(0, ""))).await;
-    assert_eq!(b.run_egress_probe().await, ProbeOutcome::Enforced);
+    assert_eq!(b.run_egress_probe().await, ProbeOutcome::Enforced(vec![]));
     let c = calls_of(&calls);
     let name = crate::egress::probe_pod_name(&b.replica);
     assert_eq!(
@@ -946,7 +946,7 @@ async fn egress_probe_outcomes() {
         EgressStatus::Unknown
     );
     assert_eq!(
-        next_egress_status(&EgressStatus::Unknown, &ProbeOutcome::Enforced, t),
+        next_egress_status(&EgressStatus::Unknown, &ProbeOutcome::Enforced(vec![]), t),
         enforced
     );
     assert_eq!(next_egress_status(&enforced, &inconclusive, t), enforced);
@@ -960,7 +960,7 @@ async fn egress_probe_outcomes() {
     );
     assert_eq!(next_egress_status(&not, &inconclusive, t), not);
     assert_eq!(
-        next_egress_status(&not, &ProbeOutcome::Enforced, t),
+        next_egress_status(&not, &ProbeOutcome::Enforced(vec![]), t),
         enforced
     );
 }

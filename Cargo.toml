@@ -52,6 +52,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value", "preserve_order"] }
 serde_yaml_ng = "0.10.0"
 sha2 = "0.11"
+socket2 = { version = "0.6.5", features = ["all"] }
 subtle = "2.6.1"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false }

@@ -124,3 +124,12 @@ impl Front {
         self.outcomes.lock().unwrap().clone()
     }
 }
+
+/// Whom the live-view tests count their frames for.
+pub fn budget_key() -> faststeer_proxy::budget::BudgetKey {
+    let c = conn_info();
+    faststeer_proxy::budget::BudgetKey {
+        session: c.session,
+        team: c.team,
+    }
+}

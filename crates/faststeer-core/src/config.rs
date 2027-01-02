@@ -653,6 +653,9 @@ pub struct LimitsConfig {
     pub token_failures_per_minute: u32,
     /// Largest list page.
     pub list_max: u32,
+    /// Memory of a replica for messages it holds whole: CDP commands, live-view frames and
+    /// `/json` answers of all sessions together.
+    pub message_memory_bytes: u64,
 }
 
 impl Default for LimitsConfig {
@@ -662,6 +665,7 @@ impl Default for LimitsConfig {
             creates_burst: 20,
             token_failures_per_minute: 20,
             list_max: limits::LIST_PAGE.ceiling as u32,
+            message_memory_bytes: limits::MESSAGE_MEMORY.default,
         }
     }
 }
@@ -1241,6 +1245,21 @@ impl Config {
             1,
             limits::LIST_PAGE.ceiling,
         )?;
+        check_range(
+            "limits.messageMemoryBytes",
+            lim.message_memory_bytes,
+            limits::MESSAGE_MEMORY.min,
+            limits::MESSAGE_MEMORY.ceiling,
+        )?;
+        if lim.message_memory_bytes < 2 * self.cdp.max_client_message_bytes {
+            return Err(invalid(
+                "limits.messageMemoryBytes",
+                format!(
+                    "must be at least twice cdp.maxClientMessageBytes ({})",
+                    self.cdp.max_client_message_bytes
+                ),
+            ));
+        }
         if let Some(u) = &self.fastproof.url {
             if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() {
                 return Err(invalid(
@@ -2212,6 +2231,17 @@ platform:
             (
                 format!("{m}defaults:\n  warmPool: {{playwright-1.64: 1}}\n"),
                 "defaults.warmPool.playwright-1.64: unknown image key",
+            ),
+            (
+                format!("{m}limits: {{messageMemoryBytes: 1048576}}\n"),
+                "limits.messageMemoryBytes: must be between 33554432 and 17179869184, got 1048576",
+            ),
+            (
+                m.replace(
+                    "cdp:\n",
+                    "limits: {messageMemoryBytes: 50331648}\ncdp:\n  maxClientMessageBytes: 33554432\n",
+                ),
+                "limits.messageMemoryBytes: must be at least twice cdp.maxClientMessageBytes",
             ),
             (
                 format!("{m}liveView: {{maxFps: 16}}\n"),

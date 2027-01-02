@@ -45,6 +45,9 @@ config:
 
 A slow viewer drops frames instead of making the browser wait. Viewers above the limits get `429`.
 
+A frame must be a JPEG no larger than twice the size the broker asked for; anything else is dropped. The view attaches
+to one tab at a time and gives a tab 15 seconds to answer.
+
 ## Audit and metrics
 
 Each viewing is audited (`session.view.start`, `session.view.end`) and counted in `faststeer_live_view_viewers` and in

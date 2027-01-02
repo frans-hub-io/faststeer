@@ -115,6 +115,7 @@ async fn setup(name: &str) -> Option<Setup> {
                 handshake_timeout: Duration::from_secs(15),
                 close_grace: Duration::from_secs(2),
             },
+            ..Cdp::default()
         },
     };
     let app = TestApp::with_cdp(

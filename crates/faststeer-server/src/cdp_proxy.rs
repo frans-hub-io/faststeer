@@ -12,6 +12,7 @@ use axum::http::{Request, Response};
 use faststeer_core::error::{ErrorCode, ErrorReply};
 use faststeer_core::hooks::{ConnInfo, ProxyHooks};
 use faststeer_core::policy::TeamPolicy;
+pub use faststeer_proxy::budget::{BudgetKey, BudgetLimits, MessageBudget};
 pub use faststeer_proxy::cdp::{CdpPolicy, JsonEndpoint, WsPath};
 use url::Url;
 
@@ -56,7 +57,10 @@ impl CdpTarget {
         }
     }
 
-    fn to_proxy(&self) -> Result<faststeer_proxy::cdp::CdpTarget, ErrorReply> {
+    fn to_proxy(
+        &self,
+        budget: &MessageBudget,
+    ) -> Result<faststeer_proxy::cdp::CdpTarget, ErrorReply> {
         let ws_base = Url::parse(&self.ws_base).map_err(|_| {
             ErrorReply::new(
                 ErrorCode::Unavailable,
@@ -67,6 +71,7 @@ impl CdpTarget {
             addr: self.addr,
             ws_base,
             policy: self.policy.clone(),
+            budget: budget.clone(),
         })
     }
 }
@@ -102,10 +107,12 @@ pub trait CdpProxy: Send + Sync + 'static {
 }
 
 /// The real CDP proxy (`faststeer_proxy::cdp`) with its connection limits.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Cdp {
     /// Connect, handshake and close timeouts.
     pub limits: ProxyLimits,
+    /// Memory for messages, shared with the live view.
+    pub budget: MessageBudget,
 }
 
 #[async_trait]
@@ -119,7 +126,7 @@ impl CdpProxy for Cdp {
         hooks: Arc<dyn ProxyHooks>,
         stop: Stop,
     ) -> Response<Body> {
-        match target.to_proxy() {
+        match target.to_proxy(&self.budget) {
             Ok(t) => {
                 faststeer_proxy::cdp::proxy_ws(req, t, path, conn, hooks, self.limits, stop).await
             }
@@ -134,7 +141,7 @@ impl CdpProxy for Cdp {
         conn: &ConnInfo,
         hooks: Arc<dyn ProxyHooks>,
     ) -> Response<Body> {
-        match target.to_proxy() {
+        match target.to_proxy(&self.budget) {
             Ok(t) => faststeer_proxy::cdp::proxy_json(endpoint, &t, conn, hooks.as_ref()).await,
             Err(r) => refusal::text(&r),
         }

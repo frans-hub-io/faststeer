@@ -7,23 +7,32 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::body::Body;
-use futures::{SinkExt, StreamExt};
-use http::header::{CONNECTION, HeaderValue, SEC_WEBSOCKET_ACCEPT, UPGRADE};
+use http::header::{
+    CONNECTION, HOST, HeaderValue, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_EXTENSIONS,
+    SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION, UPGRADE,
+};
 use http::{Request, Response, StatusCode};
-use hyper::upgrade::OnUpgrade;
+use http_body_util::Empty;
+use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper_util::rt::TokioIo;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::Mutex;
 use tokio::time::Instant;
-use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::error::{CapacityError, Error as WsError, ProtocolError};
-use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
-use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
+use tokio_tungstenite::tungstenite::Utf8Bytes;
+use tokio_tungstenite::tungstenite::handshake::client::generate_key;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::{CloseCode, Control, Data, OpCode};
 
-use super::inspect::{ClientMessage, POLICY_PREFIX, check_client_message};
-use super::{CdpPolicy, CdpTarget, WsPath, browser_ws_path};
+use super::inspect::{ClientMessage, NOT_A_COMMAND, POLICY_PREFIX, check_client_message};
+use super::{CdpTarget, WsPath, browser_ws_path};
+use crate::budget::BudgetKey;
+use crate::frames::{
+    CopyError, Event, FrameError, FrameReader, FrameWriter, MessageLimits, MessageReader, Peer,
+    close_message, frame, text_frame, transfer_time,
+};
+use crate::playwright::{Handshake, upstream_handshake};
 use crate::tunnel::{CloseGuard, Counters};
-use crate::upgrade::{UpgradeOutcome, check_client_request, io_reason, text};
+use crate::upgrade::{UpgradeOutcome, accept_key, check_client_request, text};
 use crate::{CloseCause, ConnInfo, ProxyError, ProxyHooks, ProxyLimits, Stop};
 
 const CDP_HINT: &str =
@@ -33,23 +42,17 @@ const CDP_HINT: &str =
 pub const BINARY_REASON: &str =
     "binary WebSocket messages are not accepted; send CDP commands as text";
 
-enum UpstreamFailure {
+pub(crate) enum UpstreamFailure {
     Rejected(u16),
     Failed(String),
 }
 
-fn ws_config(max: usize) -> WebSocketConfig {
-    WebSocketConfig::default()
-        .max_message_size(Some(max))
-        .max_frame_size(Some(max))
-}
-
-async fn connect_upstream(
+/// Opens a WebSocket to the pod: the browser's own socket, or the one of a page.
+pub(crate) async fn connect_upstream(
     addr: SocketAddr,
     p: &WsPath,
-    policy: &CdpPolicy,
     limits: ProxyLimits,
-) -> Result<WebSocketStream<TcpStream>, UpstreamFailure> {
+) -> Result<TokioIo<Upgraded>, UpstreamFailure> {
     let path = match p {
         WsPath::Browser => browser_ws_path(addr, limits.handshake_timeout)
             .await
@@ -59,23 +62,27 @@ async fn connect_upstream(
             })?,
         WsPath::Page(id) => format!("/devtools/page/{id}"),
     };
-    let tcp = tokio::time::timeout(limits.connect_timeout, crate::devtools::connect_pod(addr))
-        .await
-        .map_err(|_| UpstreamFailure::Failed("connect timed out".into()))?
-        .map_err(|e| UpstreamFailure::Failed(io_reason(&e)))?;
-    let uri = format!("ws://{addr}{path}");
-    match tokio_tungstenite::client_async_with_config(
-        uri,
-        tcp,
-        Some(ws_config(policy.max_browser_message)),
-    )
-    .await
-    {
-        Ok((ws, _)) => Ok(ws),
-        Err(WsError::Http(r)) => Err(UpstreamFailure::Rejected(r.status().as_u16())),
-        Err(_) => Err(UpstreamFailure::Failed(
-            "the WebSocket handshake failed".into(),
-        )),
+    let bad = || UpstreamFailure::Failed("the WebSocket handshake failed".into());
+    let key = generate_key();
+    let req = Request::get(path)
+        .header(HOST, addr.to_string())
+        .header(CONNECTION, "Upgrade")
+        .header(UPGRADE, "websocket")
+        .header(SEC_WEBSOCKET_VERSION, "13")
+        .header(SEC_WEBSOCKET_KEY, &key)
+        .body(Empty::new())
+        .map_err(|_| bad())?;
+    match upstream_handshake(addr, req, limits).await {
+        Ok(Handshake::Accepted { io, headers })
+            if headers.get(SEC_WEBSOCKET_ACCEPT) == Some(&accept_key(key.as_bytes()))
+                && !headers.contains_key(SEC_WEBSOCKET_EXTENSIONS)
+                && !headers.contains_key(SEC_WEBSOCKET_PROTOCOL) =>
+        {
+            Ok(TokioIo::new(io))
+        }
+        Ok(Handshake::Accepted { .. }) => Err(bad()),
+        Ok(Handshake::Rejected { status, .. }) => Err(UpstreamFailure::Rejected(status.as_u16())),
+        Err(e) => Err(UpstreamFailure::Failed(e.to_string())),
     }
 }
 
@@ -90,9 +97,10 @@ async fn connect_upstream(
 ///   rewritten, or answered with a CDP error (`on_blocked`; the browser never sees it); a
 ///   message that is not a CDP command, or a binary message, closes the client with `1008`;
 /// - client messages above `max_messages_per_second` are delayed, never dropped;
-/// - browser messages are relayed as they are; each direction awaits the write before reading
-///   the next message, so a slow reader slows the writer (TCP backpressure), and no direction
-///   buffers more than one message;
+/// - a client message is read whole, within `t.budget`; without room for it in time the client
+///   is closed with `1013`;
+/// - browser messages are passed on frame by frame through a fixed buffer, whatever their size,
+///   and a slow reader slows the writer (TCP backpressure);
 /// - a message over the size limit closes the client with `1009`; `stop` closes it with `1001`;
 ///   a failed browser connection with `1011`; a close from either side is passed to the other.
 ///
@@ -130,7 +138,7 @@ pub async fn proxy_ws<B>(
             };
             return text(StatusCode::SERVICE_UNAVAILABLE, msg, UpgradeOutcome::Stopped(cause));
         }
-        r = tokio::time::timeout(limits.handshake_timeout, connect_upstream(t.addr, &p, &t.policy, limits)) => r,
+        r = tokio::time::timeout(limits.handshake_timeout, connect_upstream(t.addr, &p, limits)) => r,
     };
     let upstream = match result {
         Err(_) => {
@@ -188,29 +196,41 @@ pub async fn proxy_ws<B>(
 
     let guard = CloseGuard::open(hooks.clone(), c.clone());
     tokio::spawn(async move {
-        let mut upstream = upstream;
+        let (ur, uw) = tokio::io::split(upstream);
+        let ur = FrameReader::new(ur, Peer::Server);
+        let mut uw = FrameWriter::new(uw);
         let client = tokio::select! {
             biased;
             cause = stop.fired() => {
-                let _ = tokio::time::timeout(limits.close_grace, upstream.close(None)).await;
+                let close = close_message(None, Peer::Server);
+                let _ = tokio::time::timeout(limits.close_grace, uw.send(close)).await;
                 return guard.finish(cause);
             }
             u = client_upgrade => match u {
-                Ok(u) => u,
+                Ok(u) => TokioIo::new(u),
                 Err(_) => return guard.finish(CloseCause::ClientClosed),
             },
         };
-        let client = WebSocketStream::from_raw_socket(
-            TokioIo::new(client),
-            Role::Server,
-            Some(ws_config(t.policy.max_client_message)),
-        )
-        .await;
+        let (cr, cw) = tokio::io::split(client);
+        let cr = MessageReader::new(
+            cr,
+            Peer::Client,
+            t.budget.clone(),
+            BudgetKey {
+                session: c.session.clone(),
+                team: c.team.clone(),
+            },
+            MessageLimits {
+                max: t.policy.max_client_message,
+                charge: |n| n,
+                skip_large: false,
+            },
+        );
         let cause = relay(
-            client,
-            upstream,
+            (cr, FrameWriter::new(cw)),
+            (ur, uw),
             Relay {
-                policy: &t.policy,
+                target: &t,
                 stop: &stop,
                 grace: limits.close_grace,
                 counters: &guard.counters,
@@ -226,7 +246,7 @@ pub async fn proxy_ws<B>(
 }
 
 struct Relay<'a> {
-    policy: &'a CdpPolicy,
+    target: &'a CdpTarget,
     stop: &'a Stop,
     grace: Duration,
     counters: &'a Counters,
@@ -236,28 +256,16 @@ struct Relay<'a> {
 
 enum Ended {
     Stopped(CloseCause),
-    ClientClose,
+    ClientClose(Option<CloseFrame>),
     ClientGone,
     ClientTooLarge,
+    ClientSlow,
+    Busy,
     Policy(&'static str),
     UpstreamClose(Option<CloseFrame>),
     UpstreamEof,
     UpstreamTooLarge,
     UpstreamFailed,
-}
-
-fn is_capacity(e: &WsError) -> bool {
-    matches!(e, WsError::Capacity(CapacityError::MessageTooLong { .. }))
-}
-
-/// The peer closed TCP without a close frame (Chrome exiting after `Browser.close`, a crash).
-fn is_reset(e: &WsError) -> bool {
-    matches!(
-        e,
-        WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake)
-            | WsError::ConnectionClosed
-            | WsError::AlreadyClosed
-    )
 }
 
 fn close_frame(code: CloseCode, reason: String) -> Option<CloseFrame> {
@@ -306,116 +314,234 @@ impl Pacer {
     }
 }
 
+impl From<FrameError> for Ended {
+    /// A failed read from the client.
+    fn from(e: FrameError) -> Self {
+        match e {
+            FrameError::Gone | FrameError::Protocol => Ended::ClientGone,
+            FrameError::TooLarge => Ended::ClientTooLarge,
+            FrameError::Slow => Ended::ClientSlow,
+            FrameError::Busy => Ended::Busy,
+        }
+    }
+}
+
+/// Client to browser: every command checked, then sent in one frame.
+async fn commands<C, U>(
+    cr: &mut MessageReader<C>,
+    cw: &Mutex<FrameWriter<impl AsyncWrite + Unpin>>,
+    uw: &Mutex<FrameWriter<U>>,
+    r: &Relay<'_>,
+) -> Ended
+where
+    C: AsyncRead + Unpin,
+    U: AsyncWrite + Unpin,
+{
+    let policy = &*r.target.policy;
+    let mut pacer = Pacer::new(policy.max_messages_per_second);
+    loop {
+        pacer.admit().await;
+        let msg = match cr.next().await {
+            Ok(Event::Text(t)) => t,
+            Ok(Event::Ping(p)) => {
+                let pong = frame(OpCode::Control(Control::Pong), &p, Peer::Client);
+                if cw.lock().await.send(pong).await.is_err() {
+                    return Ended::ClientGone;
+                }
+                continue;
+            }
+            Ok(Event::Close(f)) => return Ended::ClientClose(f),
+            Ok(Event::Binary) => return Ended::Policy(BINARY_REASON),
+            Ok(Event::Skipped) => return Ended::ClientTooLarge,
+            Err(e) => return e.into(),
+        };
+        let n = msg.len() as u64;
+        let checked = {
+            let _turn = r.target.budget.check_turn(msg.len()).await;
+            match msg.text() {
+                Some(t) => check_client_message(t, policy),
+                None => ClientMessage::Invalid(NOT_A_COMMAND),
+            }
+        };
+        let (out, _reserved) = match checked {
+            ClientMessage::Forward { navigation } => {
+                if let Some((url, via)) = navigation {
+                    r.hooks.on_navigation(r.conn, &url, via);
+                }
+                let (f, reserved) = msg.into_frame(Peer::Server);
+                (f, Some(reserved))
+            }
+            ClientMessage::Rewritten { text } => (text_frame(&text, Peer::Server), None),
+            ClientMessage::Blocked {
+                method,
+                reason,
+                reply,
+            } => {
+                tracing::info!(session = %r.conn.session, method, "CDP command blocked");
+                r.hooks.on_blocked(r.conn, method, &reason);
+                drop(msg);
+                let reply = text_frame(&reply, Peer::Client);
+                if cw.lock().await.send(reply).await.is_err() {
+                    return Ended::ClientGone;
+                }
+                continue;
+            }
+            ClientMessage::Invalid(why) => return Ended::Policy(why),
+        };
+        let mut uw = uw.lock().await;
+        match tokio::time::timeout(transfer_time(n), uw.send(out)).await {
+            Ok(Ok(())) => {}
+            _ => return Ended::UpstreamFailed,
+        }
+        r.counters.to_browser.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// Browser to client: frames passed on as they arrive. The client's writer stays locked for a
+/// whole message, so an answer of the broker never lands inside one.
+async fn answers<U, C>(
+    ur: &mut FrameReader<U>,
+    cw: &Mutex<FrameWriter<C>>,
+    uw: &Mutex<FrameWriter<impl AsyncWrite + Unpin>>,
+    r: &Relay<'_>,
+) -> Ended
+where
+    U: AsyncRead + Unpin,
+    C: AsyncWrite + Unpin,
+{
+    let failed = |e| match e {
+        FrameError::Gone => Ended::UpstreamEof,
+        _ => Ended::UpstreamFailed,
+    };
+    let max = r.target.policy.max_browser_message as u64;
+    let mut writer = None;
+    let mut size = 0u64;
+    loop {
+        let h = match ur.head().await {
+            Ok(h) => h,
+            Err(e) => return failed(e),
+        };
+        match h.op {
+            OpCode::Data(d) => {
+                if (d == Data::Continue) != writer.is_some() {
+                    return Ended::UpstreamFailed;
+                }
+                size = size.saturating_add(h.len);
+                if size > max {
+                    return Ended::UpstreamTooLarge;
+                }
+                let w = match &mut writer {
+                    Some(w) => w,
+                    None => writer.insert(cw.lock().await),
+                };
+                match ur.copy_to(w).await {
+                    Ok(()) => {}
+                    Err(CopyError::Write) => return Ended::ClientGone,
+                    Err(CopyError::Read(e)) => return failed(e),
+                }
+                r.counters.to_client.fetch_add(h.len, Ordering::Relaxed);
+                if h.fin {
+                    writer = None;
+                    size = 0;
+                }
+            }
+            OpCode::Control(Control::Close) => {
+                return match ur.close(&h).await {
+                    Ok(f) => Ended::UpstreamClose(f),
+                    Err(e) => failed(e),
+                };
+            }
+            OpCode::Control(Control::Ping) => match ur.control(&h).await {
+                Ok(p) => {
+                    // A command on its way keeps the connection alive as well as a pong.
+                    if let Ok(mut w) = uw.try_lock() {
+                        let pong = frame(OpCode::Control(Control::Pong), &p, Peer::Server);
+                        if w.send(pong).await.is_err() {
+                            return Ended::UpstreamFailed;
+                        }
+                    }
+                }
+                Err(e) => return failed(e),
+            },
+            OpCode::Control(_) => {
+                if let Err(e) = ur.skip().await {
+                    return failed(e);
+                }
+            }
+        }
+    }
+}
+
 async fn relay<C, U>(
-    client: WebSocketStream<C>,
-    upstream: WebSocketStream<U>,
+    client: (
+        MessageReader<tokio::io::ReadHalf<C>>,
+        FrameWriter<tokio::io::WriteHalf<C>>,
+    ),
+    upstream: (
+        FrameReader<tokio::io::ReadHalf<U>>,
+        FrameWriter<tokio::io::WriteHalf<U>>,
+    ),
     r: Relay<'_>,
 ) -> CloseCause
 where
-    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-    U: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    C: AsyncRead + AsyncWrite,
+    U: AsyncRead + AsyncWrite,
 {
-    let (cw, mut cr) = client.split();
-    let (mut uw, mut ur) = upstream.split();
-    let cw = tokio::sync::Mutex::new(cw);
-
-    let up = async {
-        let mut pacer = Pacer::new(r.policy.max_messages_per_second);
-        loop {
-            let msg = match cr.next().await {
-                None => return Ended::ClientGone,
-                Some(Err(e)) if is_capacity(&e) => return Ended::ClientTooLarge,
-                Some(Err(_)) => return Ended::ClientGone,
-                Some(Ok(m)) => m,
-            };
-            let text = match msg {
-                Message::Text(t) => t,
-                Message::Binary(_) => return Ended::Policy(BINARY_REASON),
-                Message::Close(_) => return Ended::ClientClose,
-                Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => continue,
-            };
-            pacer.admit().await;
-            let out = match check_client_message(text.as_str(), r.policy) {
-                ClientMessage::Forward { navigation } => {
-                    if let Some((url, via)) = navigation {
-                        r.hooks.on_navigation(r.conn, &url, via);
-                    }
-                    text
-                }
-                ClientMessage::Rewritten { text } => Utf8Bytes::from(text),
-                ClientMessage::Blocked {
-                    method,
-                    reason,
-                    reply,
-                } => {
-                    tracing::info!(session = %r.conn.session, method, "CDP command blocked");
-                    r.hooks.on_blocked(r.conn, method, &reason);
-                    if cw.lock().await.send(Message::text(reply)).await.is_err() {
-                        return Ended::ClientGone;
-                    }
-                    continue;
-                }
-                ClientMessage::Invalid(why) => return Ended::Policy(why),
-            };
-            let n = out.len() as u64;
-            if uw.send(Message::Text(out)).await.is_err() {
-                return Ended::UpstreamFailed;
-            }
-            r.counters.to_browser.fetch_add(n, Ordering::Relaxed);
-        }
-    };
-
-    let down = async {
-        loop {
-            let msg = match ur.next().await {
-                None => return Ended::UpstreamEof,
-                Some(Err(e)) if is_capacity(&e) => return Ended::UpstreamTooLarge,
-                Some(Err(e)) if is_reset(&e) => return Ended::UpstreamEof,
-                Some(Err(_)) => return Ended::UpstreamFailed,
-                Some(Ok(m)) => m,
-            };
-            match msg {
-                Message::Text(_) | Message::Binary(_) => {
-                    let n = msg.len() as u64;
-                    if cw.lock().await.send(msg).await.is_err() {
-                        return Ended::ClientGone;
-                    }
-                    r.counters.to_client.fetch_add(n, Ordering::Relaxed);
-                }
-                Message::Close(f) => return Ended::UpstreamClose(f),
-                Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
-            }
-        }
-    };
-
+    let (mut cr, cw) = client;
+    let (mut ur, uw) = upstream;
+    let (cw, uw) = (Mutex::new(cw), Mutex::new(uw));
     let ended = tokio::select! {
         biased;
         c = r.stop.fired() => Ended::Stopped(c),
-        e = up => e,
-        e = down => e,
+        e = commands(&mut cr, &cw, &uw, &r) => e,
+        e = answers(&mut ur, &cw, &uw, &r) => e,
     };
-    let mut cw = cw.into_inner();
+    let (mut cw, mut uw) = (cw.into_inner(), uw.into_inner());
     let reason_stop = |c: CloseCause| match c {
         CloseCause::Shutdown => "FastSteer: the broker is shutting down",
         CloseCause::MaxTtl => "FastSteer: the session reached its max TTL",
         _ => "FastSteer: the session ended",
     };
+    // Whether the side that closed first waits for an answer to its close frame.
+    let client_closed = matches!(ended, Ended::ClientClose(_));
+    let upstream_closed = matches!(ended, Ended::UpstreamClose(_));
+    let upstream_gone = matches!(ended, Ended::UpstreamEof | Ended::UpstreamFailed);
     // What the client gets (None: nothing more to send), whether to wait for its close echo, and
     // the cause.
     let (to_client, cause): (Option<Option<CloseFrame>>, CloseCause) = match ended {
         Ended::Stopped(c) => (Some(close_frame(CloseCode::Away, reason_stop(c).into())), c),
-        Ended::ClientClose => (Some(None), CloseCause::ClientClosed),
+        Ended::ClientClose(f) => (
+            Some(f.filter(|f| f.code.is_allowed())),
+            CloseCause::ClientClosed,
+        ),
         Ended::ClientGone => (None, CloseCause::ClientClosed),
         Ended::ClientTooLarge => (
             Some(close_frame(
                 CloseCode::Size,
                 format!(
                     "FastSteer: a CDP message is larger than {} bytes",
-                    r.policy.max_client_message
+                    r.target.policy.max_client_message
                 ),
             )),
             CloseCause::MessageTooLarge,
         ),
+        Ended::ClientSlow => (
+            Some(close_frame(
+                CloseCode::Policy,
+                "FastSteer: a CDP message took too long to arrive".into(),
+            )),
+            CloseCause::PolicyViolation,
+        ),
+        Ended::Busy => {
+            tracing::warn!(session = %r.conn.session, "no room for a CDP message in the message memory");
+            (
+                Some(close_frame(
+                    CloseCode::Again,
+                    "FastSteer: too many large messages at once; connect again".into(),
+                )),
+                CloseCause::Busy,
+            )
+        }
         Ended::Policy(why) => (
             Some(close_frame(
                 CloseCode::Policy,
@@ -439,7 +565,7 @@ where
                 CloseCode::Size,
                 format!(
                     "FastSteer: a browser message is larger than {} bytes",
-                    r.policy.max_browser_message
+                    r.target.policy.max_browser_message
                 ),
             )),
             CloseCause::MessageTooLarge,
@@ -452,26 +578,33 @@ where
             CloseCause::UpstreamError,
         ),
     };
+    let deadline = Instant::now() + r.grace;
+    // A frame the client got only in part must be finished before anything else can follow.
+    let whole = !ur.mid_frame()
+        || (!upstream_gone
+            && matches!(
+                tokio::time::timeout_at(deadline, ur.copy_to(&mut cw)).await,
+                Ok(Ok(()))
+            ));
     let client_side = async {
-        if let Some(frame) = to_client {
-            let _ = cw.send(Message::Close(frame)).await;
-            while let Some(Ok(m)) = cr.next().await {
-                if m.is_close() {
-                    break;
-                }
-            }
+        if let Some(f) = to_client.filter(|_| whole)
+            && cw
+                .send(close_message(f.as_ref(), Peer::Client))
+                .await
+                .is_ok()
+            && !client_closed
+        {
+            cr.frames.until_close().await;
         }
-        let _ = cw.close().await;
+        cw.shutdown().await;
     };
     let upstream_side = async {
-        let _ = uw.send(Message::Close(None)).await;
-        while let Some(Ok(m)) = ur.next().await {
-            if m.is_close() {
-                break;
-            }
+        if uw.send(close_message(None, Peer::Server)).await.is_ok() && !upstream_closed {
+            ur.until_close().await;
         }
-        let _ = uw.close().await;
+        uw.shutdown().await;
     };
-    let _ = tokio::time::timeout(r.grace, async { tokio::join!(client_side, upstream_side) }).await;
+    let _ =
+        tokio::time::timeout_at(deadline, async { tokio::join!(client_side, upstream_side) }).await;
     cause
 }

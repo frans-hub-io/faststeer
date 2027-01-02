@@ -1,24 +1,36 @@
 //! The DevTools HTTP endpoints (`/json/*`) of a session pod, with WebSocket URLs rewritten to the
 //! broker (`30-interfaces.md` §4.3).
 
+use std::borrow::Cow;
+use std::fmt;
 use std::time::Duration;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use faststeer_core::audit::NavigationVia;
 use faststeer_core::ids::TargetId;
 use faststeer_core::limits;
 use http::header::{CONTENT_TYPE, HeaderValue};
 use http::{Method, Response, StatusCode};
-use serde_json::{Map, Value};
+use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::ser::{Serialize, Serializer};
+use serde_json::error::Category;
 use tokio::time::Instant;
 use url::Url;
 
 use super::CdpTarget;
 use super::inspect::{POLICY_PREFIX, check_url};
+use crate::budget::{BudgetKey, Reservation};
+use crate::text::Text;
 use crate::{CloseCause, ConnInfo, ConnStats, ProxyError, ProxyHooks, pod_http};
 
-/// Largest `/json/version`, `/json/list`, `/json/new` answer read from the pod.
-pub const MAX_JSON_BODY: usize = 4 * 1024 * 1024;
+/// Largest `/json/version` answer read from the pod.
+pub(crate) const MAX_VERSION_BODY: usize = 16 * 1024;
+/// Largest `/json/list` answer.
+const MAX_LIST_BODY: usize = limits::JSON_LIST_BODY.default as usize;
+/// Largest `/json/new` answer (one target, whose URL is at most 8 KiB).
+const MAX_NEW_BODY: usize = 64 * 1024;
+/// Largest `/json/activate` and `/json/close` answer.
+const MAX_TEXT_BODY: usize = 4 * 1024;
 
 const JSON_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -59,8 +71,8 @@ pub enum RewriteError {
     /// Not JSON.
     #[error("the answer is not JSON")]
     NotJson,
-    /// JSON, but neither an object nor an array of objects.
-    #[error("the answer is not an object or a list of objects")]
+    /// JSON, but neither an object nor an array of at most 1024 objects.
+    #[error("the answer is not an object or a list of at most 1024 objects")]
     Shape,
 }
 
@@ -92,41 +104,142 @@ pub fn rewrite_ws_url(pod_url: &str, ws_base: &Url) -> Option<String> {
     Some(format!("{base}{path}"))
 }
 
-fn rewrite_entry(m: &mut Map<String, Value>, ws_base: &Url) {
-    m.retain(|k, _| !k.starts_with("devtoolsFrontendUrl"));
-    let new = match m.get("webSocketDebuggerUrl") {
-        None => return,
-        Some(Value::String(s)) => rewrite_ws_url(s, ws_base),
-        Some(_) => None,
-    };
-    match new {
-        Some(u) => {
-            m.insert("webSocketDebuggerUrl".into(), Value::String(u));
+/// The fields of `/json/version` and of a target in `/json/list` that reach the client. Chrome
+/// sends no others besides `devtoolsFrontendUrl*`.
+const FIELDS: [&str; 15] = [
+    "Android-Package",
+    "Browser",
+    "Protocol-Version",
+    "User-Agent",
+    "V8-Version",
+    "WebKit-Version",
+    "description",
+    "faviconUrl",
+    "id",
+    "parentId",
+    "thumbnailUrl",
+    "title",
+    "type",
+    "url",
+    WS_URL,
+];
+const WS_URL: &str = "webSocketDebuggerUrl";
+const WS_FIELD: usize = FIELDS.len() - 1;
+
+struct FieldName(Option<usize>);
+
+impl<'de> Deserialize<'de> for FieldName {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = FieldName;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a key")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<FieldName, E> {
+                Ok(FieldName(FIELDS.iter().position(|f| *f == v)))
+            }
         }
-        None => {
-            m.remove("webSocketDebuggerUrl");
+        d.deserialize_str(V)
+    }
+}
+
+/// One object of a discovery answer: the string values of [`FIELDS`].
+pub(crate) struct Entry<'a>([Option<Cow<'a, str>>; FIELDS.len()]);
+
+impl Entry<'_> {
+    pub(crate) fn ws_url(&self) -> Option<&str> {
+        self.0[WS_FIELD].as_deref()
+    }
+
+    fn rewrite(&mut self, ws_base: &Url) {
+        self.0[WS_FIELD] = self
+            .ws_url()
+            .and_then(|u| rewrite_ws_url(u, ws_base))
+            .map(Cow::Owned);
+    }
+}
+
+impl<'de> Deserialize<'de> for Entry<'de> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Entry<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Entry<'de>, A::Error> {
+                let mut out = Entry(Default::default());
+                while let Some(FieldName(i)) = a.next_key()? {
+                    match i {
+                        Some(i) => out.0[i] = a.next_value::<Text<'de>>()?.0,
+                        None => {
+                            a.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
         }
+        d.deserialize_map(V)
+    }
+}
+
+impl Serialize for Entry<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_map(
+            FIELDS
+                .iter()
+                .zip(&self.0)
+                .filter_map(|(k, v)| v.as_ref().map(|v| (k, v))),
+        )
+    }
+}
+
+struct List<'a>(Vec<Entry<'a>>);
+
+impl<'de> Deserialize<'de> for List<'de> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = List<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a list of objects")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<List<'de>, A::Error> {
+                let mut out = Vec::new();
+                while let Some(e) = a.next_element()? {
+                    if out.len() as u64 >= limits::JSON_LIST_ENTRIES.default {
+                        return Err(de::Error::custom("too many entries"));
+                    }
+                    out.push(e);
+                }
+                Ok(List(out))
+            }
+        }
+        d.deserialize_seq(V)
     }
 }
 
 /// Rewrites a `/json/version`, `/json/list` or `/json/new` answer: `webSocketDebuggerUrl` points
-/// to the broker (removed when it has an unexpected form) and every `devtoolsFrontendUrl*` field
-/// is removed. Other fields are kept as they are. Pure; fuzzed.
+/// to the broker (removed when it has an unexpected form), every `devtoolsFrontendUrl*` field is
+/// removed, and of the other fields the strings Chrome documents are kept. Pure; fuzzed.
 pub fn rewrite_discovery(body: &[u8], ws_base: &Url) -> Result<Vec<u8>, RewriteError> {
-    let mut v: Value = serde_json::from_slice(body).map_err(|_| RewriteError::NotJson)?;
-    match &mut v {
-        Value::Object(m) => rewrite_entry(m, ws_base),
-        Value::Array(items) => {
-            for item in items.iter_mut() {
-                match item {
-                    Value::Object(m) => rewrite_entry(m, ws_base),
-                    _ => return Err(RewriteError::Shape),
-                }
-            }
-        }
-        _ => return Err(RewriteError::Shape),
-    }
-    let mut out = serde_json::to_vec_pretty(&v).map_err(|_| RewriteError::Shape)?;
+    let wrong = |e: serde_json::Error| match e.classify() {
+        Category::Data => RewriteError::Shape,
+        _ => RewriteError::NotJson,
+    };
+    let list = body.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[');
+    let out = if list {
+        let mut l: List<'_> = serde_json::from_slice(body).map_err(wrong)?;
+        l.0.iter_mut().for_each(|e| e.rewrite(ws_base));
+        serde_json::to_vec_pretty(&l.0)
+    } else {
+        let mut e: Entry<'_> = serde_json::from_slice(body).map_err(wrong)?;
+        e.rewrite(ws_base);
+        serde_json::to_vec_pretty(&e)
+    };
+    let mut out = out.map_err(|_| RewriteError::Shape)?;
     out.push(b'\n');
     Ok(out)
 }
@@ -176,7 +289,11 @@ fn encode_component(s: &str) -> String {
 }
 
 fn text(status: StatusCode, msg: &str) -> Response<Body> {
-    let mut r = Response::new(Body::from(format!("{msg}\n")));
+    plain(status, format!("{msg}\n"))
+}
+
+fn plain(status: StatusCode, body: String) -> Response<Body> {
+    let mut r = Response::new(Body::from(body));
     *r.status_mut() = status;
     r.headers_mut().insert(
         CONTENT_TYPE,
@@ -185,9 +302,24 @@ fn text(status: StatusCode, msg: &str) -> Response<Body> {
     r
 }
 
-fn json_response(status: StatusCode, body: Vec<u8>) -> Response<Body> {
-    let mut r = Response::new(Body::from(body));
-    *r.status_mut() = status;
+/// An answer and the memory reserved for it until the client has read it.
+struct Held {
+    body: Vec<u8>,
+    _reserved: Reservation,
+}
+
+impl AsRef<[u8]> for Held {
+    fn as_ref(&self) -> &[u8] {
+        &self.body
+    }
+}
+
+fn json_response(body: Vec<u8>, mut reserved: Reservation) -> Response<Body> {
+    reserved.shrink(body.len());
+    let mut r = Response::new(Body::from(Bytes::from_owner(Held {
+        body,
+        _reserved: reserved,
+    })));
     r.headers_mut().insert(
         CONTENT_TYPE,
         HeaderValue::from_static("application/json; charset=UTF-8"),
@@ -206,7 +338,11 @@ fn json_response(status: StatusCode, body: Vec<u8>) -> Response<Body> {
 ///   checked URL. More than 8 KiB of query is a `400`.
 /// - `Protocol`: answered `404` here and never sent to the pod (the headless shell of CDP
 ///   session pods aborts on it); clients use the protocol definition they bundle.
-/// - `Activate`, `Close`: passed through.
+/// - `Activate`, `Close`: `200` or `404` with the texts Chrome uses.
+///
+/// Status and type of an answer are the broker's: `200` with JSON or text, `404` when the browser
+/// says so, `502` for any other status; nothing else of the pod's answer reaches the client. A
+/// session has one request at a time; others wait, and get a `503` after 15 seconds.
 ///
 /// The pod request has `Host: <pod address>` and no `Origin`; pod failures are `502`/`504`
 /// texts that name the session, never the pod address. `on_open` and `on_close` bracket each
@@ -218,16 +354,16 @@ pub async fn proxy_json(
     hooks: &dyn ProxyHooks,
 ) -> Response<Body> {
     let (method, path, max) = match &e {
-        JsonEndpoint::Version => (Method::GET, "/json/version".to_string(), MAX_JSON_BODY),
-        JsonEndpoint::List => (Method::GET, "/json/list".to_string(), MAX_JSON_BODY),
+        JsonEndpoint::Version => (Method::GET, "/json/version".to_string(), MAX_VERSION_BODY),
+        JsonEndpoint::List => (Method::GET, "/json/list".to_string(), MAX_LIST_BODY),
         JsonEndpoint::Protocol => {
             return text(
                 StatusCode::NOT_FOUND,
                 "FastSteer: /json/protocol is not offered; use the protocol definition bundled with your CDP client.",
             );
         }
-        JsonEndpoint::Activate(id) => (Method::GET, format!("/json/activate/{id}"), MAX_JSON_BODY),
-        JsonEndpoint::Close(id) => (Method::GET, format!("/json/close/{id}"), MAX_JSON_BODY),
+        JsonEndpoint::Activate(id) => (Method::GET, format!("/json/activate/{id}"), MAX_TEXT_BODY),
+        JsonEndpoint::Close(id) => (Method::GET, format!("/json/close/{id}"), MAX_TEXT_BODY),
         JsonEndpoint::New(query) => {
             if let Err(err) = limits::JSON_NEW_URL.check(query.len() as u64) {
                 return text(StatusCode::BAD_REQUEST, &format!("FastSteer: {err}."));
@@ -250,10 +386,30 @@ pub async fn proxy_json(
                     return text(StatusCode::FORBIDDEN, &format!("{POLICY_PREFIX}{reason}"));
                 }
             };
-            (Method::PUT, path, MAX_JSON_BODY)
+            (Method::PUT, path, MAX_NEW_BODY)
         }
     };
     let started = Instant::now();
+    let key = BudgetKey {
+        session: c.session.clone(),
+        team: c.team.clone(),
+    };
+    let turn = t.budget.json_turn(&key, started + JSON_TIMEOUT).await;
+    // The answer and its rewritten copy.
+    let reserved = match &turn {
+        Ok(_) => t.budget.reserve(&key, 2 * max).await,
+        Err(b) => Err(*b),
+    };
+    let reserved = match reserved {
+        Ok(r) => r,
+        Err(err) => {
+            tracing::warn!(session = %c.session, endpoint = e.label(), "no room for a DevTools HTTP request");
+            return text(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &format!("FastSteer: {err}."),
+            );
+        }
+    };
     hooks.on_open(c);
     let result = pod_http::request(t.addr, method, &path, max, JSON_TIMEOUT).await;
     let finish = |cause: CloseCause, to_client: u64| {
@@ -286,13 +442,18 @@ pub async fn proxy_json(
             );
         }
     };
-    let rewrite = matches!(
-        e,
-        JsonEndpoint::Version | JsonEndpoint::List | JsonEndpoint::New(_)
-    );
-    let resp = if rewrite && r.status.is_success() {
-        match rewrite_discovery(&r.body, &t.ws_base) {
-            Ok(body) => json_response(r.status, body),
+    let done = match (&e, r.status) {
+        (JsonEndpoint::Activate(_), StatusCode::OK) => {
+            plain(StatusCode::OK, "Target activated".into())
+        }
+        (JsonEndpoint::Close(_), StatusCode::OK) => {
+            plain(StatusCode::OK, "Target is closing".into())
+        }
+        (JsonEndpoint::Activate(id) | JsonEndpoint::Close(id), StatusCode::NOT_FOUND) => {
+            plain(StatusCode::NOT_FOUND, format!("No such target id: {id}"))
+        }
+        (_, StatusCode::OK) => match rewrite_discovery(&r.body, &t.ws_base) {
+            Ok(body) => json_response(body, reserved),
             Err(err) => {
                 finish(CloseCause::UpstreamError, 0);
                 tracing::warn!(session = %c.session, endpoint = e.label(), error = %err, "DevTools answer could not be rewritten");
@@ -305,16 +466,20 @@ pub async fn proxy_json(
                     ),
                 );
             }
-        }
-    } else {
-        let mut resp = Response::new(Body::from(r.body.clone()));
-        *resp.status_mut() = r.status;
-        let ct = r
-            .content_type
-            .unwrap_or(HeaderValue::from_static("text/plain; charset=utf-8"));
-        resp.headers_mut().insert(CONTENT_TYPE, ct);
-        resp
+        },
+        (_, status) => text(
+            match status {
+                StatusCode::NOT_FOUND => StatusCode::NOT_FOUND,
+                _ => StatusCode::BAD_GATEWAY,
+            },
+            &format!(
+                "FastSteer: the browser of session {} answered {} with HTTP {}.",
+                c.session,
+                e.label(),
+                status.as_u16()
+            ),
+        ),
     };
     finish(CloseCause::ClientClosed, r.body.len() as u64);
-    resp
+    done
 }
