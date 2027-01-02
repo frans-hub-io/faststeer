@@ -89,8 +89,8 @@ async fn fs_n1_token_of_session_a_on_session_b_is_the_uniform_401() {
 }
 
 /// FS-N2: guessed ids get the same 401 as a real id with a wrong token, then 429 after the
-/// failure limit, for a valid token too from that address (S1-05); no pod is created and other
-/// client addresses keep working.
+/// failure limit; the token that this address was given still works, and so do other addresses; no
+/// pod is created.
 #[tokio::test]
 async fn fs_n2_guessed_ids_are_uniform_and_rate_limited() {
     let yaml = config_yaml().replace(
@@ -140,8 +140,8 @@ async fn fs_n2_guessed_ids_are_uniform_and_rate_limited() {
         .await;
     assert_eq!(
         s,
-        StatusCode::TOO_MANY_REQUESTS,
-        "over the limit even a valid token is refused before it is evaluated (S1-05)"
+        StatusCode::OK,
+        "the address created the session and was given this token"
     );
     let mut r = bearer(req("GET", &format!("/cdp/{real}/json/version")), &token)
         .body(Body::empty())
@@ -160,7 +160,7 @@ async fn fs_n2_guessed_ids_are_uniform_and_rate_limited() {
     assert_eq!(app.backend.created_count(), 1);
 }
 
-/// S2-09: a flood of random sign-in cookies or API tokens from one client address is refused
+/// S2-09: a flood of random API tokens from one client address is refused
 /// with 429 once its failure budget is spent, before the credential is looked up; the 401 of the
 /// failures themselves is unchanged, other addresses are not affected.
 #[tokio::test]
@@ -180,16 +180,9 @@ async fn s2_09_random_credentials_from_one_address_are_limited_before_the_lookup
     let mut codes = Vec::new();
     let mut failures = Vec::new();
     for i in 0..40 {
-        let r = if i % 2 == 0 {
-            req("GET", "/api/v1/sessions")
-                .header(header::COOKIE, format!("fs_session=random{i}"))
-                .body(Body::empty())
-                .unwrap()
-        } else {
-            bearer(req("GET", "/api/v1/sessions"), &format!("fst_{i:064x}"))
-                .body(Body::empty())
-                .unwrap()
-        };
+        let r = bearer(req("GET", "/api/v1/sessions"), &format!("fst_{i:064x}"))
+            .body(Body::empty())
+            .unwrap();
         let (s, _, body) = app.send(from([198, 51, 100, 9], r)).await;
         if s == StatusCode::UNAUTHORIZED {
             assert!(body.contains(UNAUTHORIZED_MESSAGE), "request {i}: {body}");
@@ -224,7 +217,7 @@ async fn s2_09_random_credentials_from_one_address_are_limited_before_the_lookup
     assert_eq!(
         s,
         StatusCode::TOO_MANY_REQUESTS,
-        "a valid token is refused over the limit"
+        "a valid token that this address did not use before is refused over the limit"
     );
     assert!(h.contains_key(header::RETRY_AFTER));
     let (s, _, _) = app

@@ -31,9 +31,6 @@ spec:
         {{- if and .Values.tokens.static (not .Values.tokens.existingSecret) }}
         checksum/tokens: {{ dict "key" .Values.tokens.key "static" .Values.tokens.static | toJson | sha256sum }}
         {{- end }}
-        {{- if and .Values.postgres.url (not .Values.postgres.existingSecret) }}
-        checksum/postgres: {{ dict "key" .Values.postgres.secretKey "url" .Values.postgres.url | toJson | sha256sum }}
-        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -141,6 +138,10 @@ spec:
             - name: FASTSTEER_OIDC_API_AUDIENCE
               value: {{ . | quote }}
             {{- end }}
+            - name: FASTSTEER_OIDC_BIND_IDENTITY
+              value: {{ .Values.oidc.bindIdentity | quote }}
+            - name: FASTSTEER_OIDC_PAIRWISE_SUBJECTS
+              value: {{ .Values.oidc.pairwiseSubjects | quote }}
             {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}

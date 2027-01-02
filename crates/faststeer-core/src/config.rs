@@ -56,6 +56,12 @@ pub mod env {
     pub const SESSION_SEAL_KEY_FILE: &str = "FASTSTEER_SESSION_SEAL_KEY_FILE";
     /// Overrides `egress.probeControl` (comma-separated `host:port`).
     pub const EGRESS_PROBE_CONTROL: &str = "FASTSTEER_EGRESS_PROBE_CONTROL";
+    /// Whether a user name belongs to the identity that signed in with it first (default `true`).
+    /// Read by the server.
+    pub const OIDC_BIND_IDENTITY: &str = "FASTSTEER_OIDC_BIND_IDENTITY";
+    /// Whether the identity provider gives one person another subject per client (default
+    /// `false`). Read by the server.
+    pub const OIDC_PAIRWISE_SUBJECTS: &str = "FASTSTEER_OIDC_PAIRWISE_SUBJECTS";
     /// Prefix of the OIDC variables read by `franshub_oidc::OidcConfig::from_env`.
     pub const OIDC_PREFIX: &str = "FASTSTEER_";
     /// Broker pod name (downward API).
@@ -649,10 +655,15 @@ pub struct LimitsConfig {
     pub creates_per_second: u32,
     /// Burst of session creates.
     pub creates_burst: u32,
-    /// Session-token failures per client address and per session id per minute per replica.
+    /// Failed checks of session tokens, and of sign-in cookies and API tokens, per client
+    /// address per minute per replica.
     pub token_failures_per_minute: u32,
     /// Largest list page.
     pub list_max: u32,
+    /// Active managed tokens per creator, with the tokens that those created.
+    pub tokens_per_creator: u32,
+    /// Active managed tokens in the installation.
+    pub tokens_total: u32,
 }
 
 impl Default for LimitsConfig {
@@ -662,6 +673,8 @@ impl Default for LimitsConfig {
             creates_burst: 20,
             token_failures_per_minute: 20,
             list_max: limits::LIST_PAGE.ceiling as u32,
+            tokens_per_creator: limits::TOKENS_PER_CREATOR.default as u32,
+            tokens_total: limits::TOKENS_TOTAL.default as u32,
         }
     }
 }
@@ -693,6 +706,8 @@ pub struct PlatformConfig {
     pub store: StoreKind,
     /// Prefix of managed API tokens.
     pub token_prefix: String,
+    /// Longest lifetime of a managed token, in days.
+    pub token_max_days: u32,
 }
 
 impl Default for PlatformConfig {
@@ -702,6 +717,7 @@ impl Default for PlatformConfig {
             static_tokens_file: PathBuf::from("/etc/faststeer/tokens/tokens"),
             store: StoreKind::Kube,
             token_prefix: "fst_".into(),
+            token_max_days: limits::TOKEN_MAX_DAYS.default as u32,
         }
     }
 }
@@ -1241,6 +1257,21 @@ impl Config {
             1,
             limits::LIST_PAGE.ceiling,
         )?;
+        for (path, value, limit) in [
+            (
+                "limits.tokensPerCreator",
+                lim.tokens_per_creator,
+                limits::TOKENS_PER_CREATOR,
+            ),
+            ("limits.tokensTotal", lim.tokens_total, limits::TOKENS_TOTAL),
+            (
+                "platform.tokenMaxDays",
+                self.platform.token_max_days,
+                limits::TOKEN_MAX_DAYS,
+            ),
+        ] {
+            check_range(path, u64::from(value), limit.min, limit.ceiling)?;
+        }
         if let Some(u) = &self.fastproof.url {
             if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() {
                 return Err(invalid(
@@ -1990,7 +2021,7 @@ egress:
   probeIntervalSeconds: 21600
   probeTargets: []
 audit: {{stdout: true}}
-limits: {{createsPerSecond: 10, createsBurst: 20, tokenFailuresPerMinute: 20, listMax: 200}}
+limits: {{createsPerSecond: 10, createsBurst: 20, tokenFailuresPerMinute: 20, listMax: 200, tokensPerCreator: 100, tokensTotal: 5000}}
 fastproof:
   url: null
   tokenFile: null
@@ -2001,6 +2032,7 @@ platform:
   staticTokensFile: /etc/faststeer/tokens/tokens
   store: kube
   tokenPrefix: fst_
+  tokenMaxDays: 365
 "#
         );
         let c = load(&yaml).unwrap();

@@ -15,6 +15,7 @@ const TeamsPage = lazy(() => import('./pages/Teams'));
 const TokensPage = lazy(() => import('./pages/Tokens'));
 const AboutPage = lazy(() => import('./pages/About'));
 const NotFoundPage = lazy(() => import('./pages/NotFound'));
+const SignInFailedPage = lazy(() => import('./pages/SignInFailed'));
 const SsoNotConfiguredPage = lazy(() => import('./pages/SsoNotConfigured'));
 
 const nonce = cspNonce();
@@ -60,6 +61,16 @@ export function App() {
     return (
       <FransHubProvider {...(styleNonce ? { getStyleNonce: styleNonce } : {})}>
         <SignInUnavailable />
+      </FransHubProvider>
+    );
+  }
+  const loginError = new URLSearchParams(window.location.search).get('loginError');
+  if (loginError !== null) {
+    return (
+      <FransHubProvider {...(styleNonce ? { getStyleNonce: styleNonce } : {})}>
+        <Suspense fallback={<Loading />}>
+          <SignInFailedPage code={loginError} />
+        </Suspense>
       </FransHubProvider>
     );
   }

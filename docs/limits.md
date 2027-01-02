@@ -35,8 +35,13 @@ outside that range at start. A limit marked `none` has no setting: its default a
 | queue wait | 120 s | 0 s | 600 s | `queue.maxWaitSeconds` | 503 queue_timeout |
 | session creates | 10/s | 1/s | 10 000/s | `limits.createsPerSecond` | 429 rate_limited with Retry-After |
 | session create burst | 20 | 1 | 10 000 | `limits.createsBurst` | 429 rate_limited with Retry-After |
-| session token failures | 20/min | 1/min | 10 000/min | `limits.tokenFailuresPerMinute` | 429 |
+| session token failures per client address | 20/min | 1/min | 10 000/min | `limits.tokenFailuresPerMinute` | 429, before the token is checked |
 | sign-in cookie and API token failures per client address | 20/min | 1/min | 10 000/min | `limits.tokenFailuresPerMinute` | 429, before the credential is looked up |
+| API token creates | 10/s | 1/s | 10 000/s | `limits.createsPerSecond` | 429 rate_limited with Retry-After |
+| API token create burst | 20 | 1 | 10 000 | `limits.createsBurst` | 429 rate_limited with Retry-After |
+| API tokens per creator | 100 | 1 | 1 000 | `limits.tokensPerCreator` | 429 token_limit |
+| API tokens | 5 000 | 1 | 10 000 | `limits.tokensTotal` | 429 token_limit |
+| API token lifetime | 365 days | 1 day | 3 650 days | `platform.tokenMaxDays` | 400 |
 | idle TTL | 300 s | 1 s | 3 600 s | `ttl.idleDefaultSeconds`, `ttl.idleMaxSeconds` | Requests are lowered to the ceiling, never raised |
 | max TTL | 3 600 s | 1 s | 86 400 s | `ttl.maxDefaultSeconds`, `ttl.maxMaxSeconds` | Requests are lowered to the ceiling, never raised |
 | startup timeout | 60 s | 1 s | 600 s | `sessions.startupTimeoutSeconds` | 502 startup_failed |
@@ -52,8 +57,28 @@ outside that range at start. A limit marked `none` has no setting: its default a
 | FastProof signal retries | 3 | 3 | 3 | none | Signal is dropped and counted |
 
 Team settings (`queue`, `ttl`, `maxSessions`, `maxSessionsPerUser`) go under `config.defaults` or a team; `cdp.*`,
-`liveView.*`, `limits.*` and `sessions.*` go under `config` in the chart values. See [Teams and quotas](teams.md)
-and [Live view](live-view.md).
+`liveView.*`, `limits.*`, `platform.*` and `sessions.*` go under `config` in the chart values. See
+[Teams and quotas](teams.md) and [Live view](live-view.md).
+
+## Failed credentials
+
+Each broker replica counts failed credentials per client address (an IPv6 address counts by its /64 network), session
+tokens apart from sign-in cookies and API tokens. Requests with a valid credential do not count, however many run at
+once. A credential that was accepted from an address in the last 15 minutes, and a session token that was given to
+it, keep working when failures of somebody else at the same address have used up its limit. They are checked as
+always, so a revoked or expired one stops working. Any other credential from that address gets `429` with
+`Retry-After` until the limit refills.
+
+Behind an ingress or gateway the client address is known only with `config.server.trustedProxies`; see
+[Install](install.md#behind-an-ingress).
+
+## API tokens
+
+`limits.tokensPerCreator` counts the active managed tokens that one person or static token created, together with the
+tokens that those tokens created; `limits.tokensTotal` counts all active managed tokens. A creator can also create at
+most ten times `limits.tokensPerCreator` in 24 hours, revoked and expired tokens included. Revoke tokens that are no
+longer used to make room. Existing tokens above a cap keep working; only new ones are refused. Replicas do not wait
+for each other, so creates at the same moment can go over a cap by a few.
 
 Identifier formats are fixed too. A session id is 26 characters of `a-z` and `2-7`. A session token is `fss_` and
 43 base64url characters. A CDP target id is 32 hexadecimal characters or a 36-character UUID. A wrong format answers

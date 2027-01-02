@@ -13,6 +13,8 @@ pub enum Unit {
     Items,
     /// Seconds.
     Seconds,
+    /// Days.
+    Days,
     /// Milliseconds.
     Milliseconds,
     /// Per second.
@@ -34,6 +36,7 @@ impl Unit {
             Unit::Bytes => "bytes",
             Unit::Items => "items",
             Unit::Seconds => "seconds",
+            Unit::Days => "days",
             Unit::Milliseconds => "milliseconds",
             Unit::PerSecond => "per second",
             Unit::PerMinute => "per minute",
@@ -185,8 +188,14 @@ pub const QUEUE_WAIT: Limit = limit("queue wait", 120, 0, 600, Unit::Seconds);
 pub const CREATES_PER_SECOND: Limit = limit("session creates", 10, 1, 10_000, Unit::PerSecond);
 /// Burst of session creates.
 pub const CREATES_BURST: Limit = limit("session create burst", 20, 1, 10_000, Unit::Items);
-/// Session-token failures per client address and per session id.
+/// Session-token failures per client address.
 pub const TOKEN_FAILURES: Limit = limit("session token failures", 20, 1, 10_000, Unit::PerMinute);
+/// Active managed tokens per creator, with the tokens that those created.
+pub const TOKENS_PER_CREATOR: Limit = limit("API tokens per creator", 100, 1, 1_000, Unit::Items);
+/// Active managed tokens in the installation.
+pub const TOKENS_TOTAL: Limit = limit("API tokens", 5_000, 1, 10_000, Unit::Items);
+/// Longest lifetime of a managed token.
+pub const TOKEN_MAX_DAYS: Limit = limit("API token lifetime", 365, 1, 3_650, Unit::Days);
 /// Idle TTL.
 pub const IDLE_TTL: Limit = limit("idle TTL", 300, 1, 3600, Unit::Seconds);
 /// Max TTL.
@@ -258,6 +267,9 @@ pub const ALL: &[Limit] = &[
     CREATES_PER_SECOND,
     CREATES_BURST,
     TOKEN_FAILURES,
+    TOKENS_PER_CREATOR,
+    TOKENS_TOTAL,
+    TOKEN_MAX_DAYS,
     IDLE_TTL,
     MAX_TTL,
     STARTUP_TIMEOUT,

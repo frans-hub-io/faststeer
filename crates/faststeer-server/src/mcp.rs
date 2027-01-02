@@ -41,6 +41,7 @@ use serde_json::{Value, json};
 
 use crate::redact::scrub_tokens;
 use crate::refusal;
+use crate::session_auth;
 use crate::sessions::{self, CreateSession};
 use crate::state::AppState;
 
@@ -259,6 +260,7 @@ impl McpServer {
                 };
                 let (rec, token) =
                     sessions::create_and_wait(s, &c.auth, &c.parts.headers, req).await?;
+                session_auth::remember_token(s, remote, &rec.spec.id, &token);
                 let urls = SessionUrls::for_cdp(&s.public_url, &rec.spec.id, &token);
                 tracing::info!(session_id = %rec.spec.id, "session created through MCP");
                 Ok(json!({
@@ -367,7 +369,7 @@ async fn guard(State(s): State<AppState>, req: Request, next: Next) -> Response 
             "Requests from this web page's origin are not allowed.",
         ));
     }
-    match s.platform.authenticate(&parts.headers, &parts.method).await {
+    match session_auth::authenticate(&s, &parts).await {
         Ok(a) => {
             parts.extensions.insert(a);
             match read_body(&parts.headers, body).await {
@@ -375,7 +377,7 @@ async fn guard(State(s): State<AppState>, req: Request, next: Next) -> Response 
                 Err(r) => refusal::json(&r),
             }
         }
-        Err(e) => refusal::json(&refusal::from_platform(&e)),
+        Err(e) => refusal::json(&e.reply()),
     }
 }
 

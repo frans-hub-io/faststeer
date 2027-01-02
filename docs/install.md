@@ -113,8 +113,10 @@ that are running.
 
 ## Behind an ingress
 
-Set `config.server.trustedProxies` to the CIDRs of your ingress controller or gateway. Without it every client looks
-like the proxy, so all callers share the failure and sign-in limits.
+Set `config.server.trustedProxies` to the CIDRs from which your ingress controller or gateway connects to the broker,
+usually the addresses of its pods. Without it every client looks like the proxy, so all callers share the failure and
+sign-in limits and the audit log shows the address of the proxy. The chart refuses `ingress.enabled` and
+`httpRoute.enabled` without it. Set it also when you publish the broker with an Ingress or route of your own.
 
 ```yaml
 config:
@@ -122,6 +124,12 @@ config:
     trustedProxies:
       - 198.51.100.0/24
 ```
+
+The list should hold the proxies only: the broker believes the client address that these senders report. If your proxy
+keeps the client address of the connection, leave the list empty and set `security.requireTrustedProxies: false`.
+
+With `service.type` `NodePort` or `LoadBalancer` the metrics port stays inside the cluster, on the Service
+`<fullname>-metrics`.
 
 ## Image digests
 
@@ -134,7 +142,7 @@ The Playwright server images are tagged `<Playwright version>-<FastSteer version
 `docker.io/franshub/faststeer-playwright-server:1.65.1-0.1.2`. A release never overwrites the tags of an earlier
 release. Each release publishes a server image for every Playwright version it supports (see the
 [release notes](release-notes.md)); to add one of them to `config.playwright.versions`, take its digest from the
-release notes or with `docker buildx imagetools inspect`, as [Upgrade](upgrade.md) shows.
+release notes, or verify the tag and read it, as [Upgrade](upgrade.md#add-or-retire-a-playwright-version) shows.
 
 ## Verify the installation
 

@@ -4,6 +4,7 @@ mod api;
 mod cdp;
 mod common;
 mod config;
+mod credentials;
 mod extras;
 mod live_view;
 mod mcp;

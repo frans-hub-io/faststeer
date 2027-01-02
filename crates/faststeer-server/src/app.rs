@@ -48,7 +48,7 @@ async fn not_found() -> ApiError {
 /// Outermost first: [`edge::header_limits`] (431 over §9), [`redact::strip_path_token`] (before
 /// routing, so the path token never reaches the router, extractors or `OriginalUri`),
 /// [`redact::request_span`] (route templates in logs and traces), [`edge::client_addr`], the
-/// `Host` allow-list, the sign-in start limit, then the routes with the security headers and the
+/// `Host` allow-list, the limits of the sign-in routes, then the routes with the security headers and the
 /// HTTP metrics (by matched route template).
 pub fn router(state: AppState) -> Router {
     let https = state
@@ -69,7 +69,7 @@ pub fn router(state: AppState) -> Router {
     let hosts = state.hosts.clone();
     let trusted = state.trusted_proxies.clone();
     let logins = state.logins.clone();
-    let credential_failures = state.credential_failures.clone();
+    let st = state.clone();
     let mcp = mcp::router(&state);
     let routes = Router::new()
         .route(playwright::ROUTE, get(playwright::connect_latest))
@@ -90,7 +90,12 @@ pub fn router(state: AppState) -> Router {
         .route(sessions::ROUTE_REF, get(sessions::by_ref))
         .route("/api/openapi.json", get(openapi_json))
         .merge(mcp)
-        .merge(franshub_auth::routes::<AppState>())
+        .merge(
+            franshub_auth::routes::<AppState>().layer(middleware::from_fn_with_state(
+                state.clone(),
+                edge::token_create_limit,
+            )),
+        )
         .merge(oidc)
         .merge(ui::router::<AppState>())
         .fallback(not_found)
@@ -100,10 +105,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .fallback_service(routes)
         .layer(middleware::from_fn_with_state(logins, edge::login_limit))
-        .layer(middleware::from_fn_with_state(
-            credential_failures,
-            edge::credential_limit,
-        ))
+        .layer(middleware::from_fn_with_state(st, edge::sign_in_limit))
         .layer(middleware::from_fn_with_state(
             hosts,
             guard::host_allow_list,

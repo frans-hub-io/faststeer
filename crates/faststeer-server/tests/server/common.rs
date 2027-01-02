@@ -312,6 +312,8 @@ impl TestApp {
             policy: Arc::new(policy),
             static_tokens,
             oidc: None,
+            bind_identity: true,
+            pairwise_subjects: false,
             seal_key: None,
         };
         let tokens = Arc::new(MemoryTokenStore::default());

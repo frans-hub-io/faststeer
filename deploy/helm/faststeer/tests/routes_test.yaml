@@ -1,18 +1,23 @@
 suite: ingress and HTTPRoute
 templates:
   - templates/routes.yaml
+  - templates/validate.yaml
 release:
   name: fs
   namespace: qa
 values:
   - ../ci/minimal-values.yaml
+set:
+  config.server.trustedProxies: [198.51.100.0/24]
 tests:
   - it: renders no route by default
+    template: templates/routes.yaml
     asserts:
       - hasDocuments:
           count: 0
 
   - it: renders an Ingress for every host
+    template: templates/routes.yaml
     set:
       ingress.enabled: true
       ingress.className: example
@@ -37,6 +42,7 @@ tests:
               name: http
 
   - it: renders an HTTPRoute to the broker Service
+    template: templates/routes.yaml
     set:
       httpRoute.enabled: true
       httpRoute.hostnames: [faststeer.example.com]
@@ -61,6 +67,7 @@ tests:
               port: 8080
 
   - it: renders both when both are enabled
+    template: templates/routes.yaml
     set:
       ingress.enabled: true
       ingress.hosts: [faststeer.example.com]
@@ -70,3 +77,33 @@ tests:
     asserts:
       - hasDocuments:
           count: 2
+
+  - it: refuses an Ingress without trusted proxies
+    template: templates/validate.yaml
+    set:
+      ingress.enabled: true
+      ingress.hosts: [faststeer.example.com]
+      config.server.trustedProxies: []
+    asserts:
+      - failedTemplate:
+          errorPattern: needs config.server.trustedProxies
+
+  - it: refuses an HTTPRoute without trusted proxies
+    template: templates/validate.yaml
+    set:
+      httpRoute.enabled: true
+      config.server.trustedProxies: []
+    asserts:
+      - failedTemplate:
+          errorPattern: needs config.server.trustedProxies
+
+  - it: renders a route without trusted proxies when the values accept it
+    template: templates/routes.yaml
+    set:
+      ingress.enabled: true
+      ingress.hosts: [faststeer.example.com]
+      config.server.trustedProxies: []
+      security.requireTrustedProxies: false
+    asserts:
+      - isKind:
+          of: Ingress

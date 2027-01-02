@@ -126,6 +126,7 @@ rbac:
 
 security:
   requireSeparateSessionsNamespace: true
+  requireTrustedProxies: true
   requireImageDigests: false
   admissionPolicy:
     enabled: auto
@@ -209,6 +210,8 @@ oidc:
   usernameClaim: ""
   groupsClaim: groups
   apiAudience: ""
+  bindIdentity: true
+  pairwiseSubjects: false
 
 postgres:
   url: ""

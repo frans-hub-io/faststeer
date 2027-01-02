@@ -4,6 +4,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use axum::http::request::Parts;
 use faststeer_core::access::{
     SESSIONS_CREATE, SESSIONS_END, SESSIONS_READ, SESSIONS_WATCH, SETTINGS_READ,
 };
@@ -13,11 +14,13 @@ use faststeer_core::ids::{ReplicaId, TeamName};
 use faststeer_core::playwright::ImageMap;
 use faststeer_core::policy::TeamPolicy;
 use franshub_access::Permission;
-use franshub_auth::{Platform, PlatformState};
+use franshub_auth::{Auth, Platform, PlatformState};
+use franshub_http::ApiError;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::cdp_proxy::CdpProxy;
+use crate::credentials::Failures;
 use crate::edge::TrustedProxies;
 use crate::fastproof::Signals;
 use crate::guard::HostAllowList;
@@ -27,6 +30,7 @@ use crate::proxy::PlaywrightProxy;
 use crate::ratelimit::Buckets;
 use crate::redact::SessionRedactor;
 use crate::scheduler::Scheduler;
+use crate::session_auth::AuthFailure;
 
 /// Permissions the handlers check.
 pub struct Perms {
@@ -68,8 +72,8 @@ pub struct Inner {
     pub perms: Perms,
     /// Session tokens handed out, masked wherever they pass through.
     pub redactor: SessionRedactor,
-    /// Failed session-token checks per client address and per session id.
-    pub token_failures: Buckets,
+    /// Failed session-token checks per client address.
+    pub token_failures: Failures,
     /// `session.denied` records of anonymous callers per client address (S1-10).
     pub anonymous_audit: Buckets,
     /// `session.denied` records of anonymous callers on this replica (S1-10).
@@ -82,7 +86,9 @@ pub struct Inner {
     pub logins: Arc<Buckets>,
     /// Failed credential lookups (sign-in cookie, API token) per client address, checked before
     /// the credential is looked up in the store (S2-09).
-    pub credential_failures: Arc<Buckets>,
+    pub credential_failures: Failures,
+    /// Managed tokens created per principal.
+    pub token_creates: Buckets,
     /// `server.trustedProxies`.
     pub trusted_proxies: Arc<TrustedProxies>,
     /// `Host` allow-list.
@@ -119,6 +125,19 @@ impl Deref for AppState {
 impl PlatformState for AppState {
     fn platform(&self) -> &Platform {
         &self.0.platform
+    }
+
+    /// The platform's authentication within the failure limit of the client address
+    /// ([`crate::session_auth::authenticate`]).
+    async fn authenticate(&self, parts: &Parts) -> Result<Auth, ApiError> {
+        crate::session_auth::authenticate(self, parts)
+            .await
+            .map_err(|e| match e {
+                AuthFailure::Limited(seconds) => {
+                    crate::refusal::to_platform(&crate::session_auth::too_many_failures(seconds))
+                }
+                AuthFailure::Refused(e) => e,
+            })
     }
 }
 
@@ -197,15 +216,17 @@ impl AppState {
         Self(Arc::new(Inner {
             images: cfg.image_map(),
             teams: cfg.team_policies(),
-            token_failures: Buckets::per_minute(cfg.limits.token_failures_per_minute),
+            token_failures: Failures::per_minute(cfg.limits.token_failures_per_minute),
             anonymous_audit: Buckets::per_minute(ANONYMOUS_AUDIT_PER_MINUTE),
             anonymous_audit_all: Buckets::per_minute(ANONYMOUS_AUDIT_PER_MINUTE_ALL),
             ws_opens: Buckets::new(WS_OPENS_PER_SECOND, WS_OPENS_BURST),
             ws_opens_replica: Buckets::new(WS_OPENS_PER_SECOND_REPLICA, WS_OPENS_BURST_REPLICA),
             logins: Arc::new(crate::edge::login_buckets()),
-            credential_failures: Arc::new(Buckets::per_minute(
-                cfg.limits.token_failures_per_minute,
-            )),
+            credential_failures: Failures::per_minute(cfg.limits.token_failures_per_minute),
+            token_creates: Buckets::new(
+                f64::from(cfg.limits.creates_per_second),
+                cfg.limits.creates_burst,
+            ),
             trusted_proxies: Arc::new(TrustedProxies::new(&cfg.server.trusted_proxies)),
             hosts: Arc::new(HostAllowList::new(cfg.effective_allowed_hosts())),
             ws_origins: cfg.effective_allowed_origins(),

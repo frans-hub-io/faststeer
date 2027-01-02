@@ -75,13 +75,15 @@ Permissions are granted per team through roles.
 |---|---|
 | `sessions:read` | List and read sessions of the team. |
 | `sessions:create` | Create sessions. |
-| `sessions:end` | End and rotate the token of another member's session. |
+| `sessions:end` | End another member's session. Only the owner can rotate its token. |
 | `sessions:watch` | Watch another member's [live view](live-view.md). |
 | `audit:read` | Query the audit log, where a queryable store exists. |
+| `tokens:read`, `tokens:write` | List API tokens, and create and revoke them: your own, and those that your tokens created. |
+| `tokens:manage` | With the two above: list and revoke the API tokens that others created for the team. |
 | `settings:read` | See egress, pre-pull and limits in `GET /api/v1/info`. |
 
-Built-in roles: `viewer` (read), `user` (read, create, manage own tokens), `lead` (user plus end, watch and audit)
-and `admin` (everything). The owner of a session can always read, end and watch it.
+Built-in roles: `viewer` (read), `user` (read, create, manage own tokens), `lead` (user plus end, watch, audit
+and the API tokens of the team) and `admin` (everything). The owner of a session can always read, end and watch it.
 
 Bind roles to people and groups in `access.bindings`:
 
@@ -96,7 +98,7 @@ access:
       scopes: [web, agents]
 ```
 
-`access.roles` defines additional roles. A caller who may create sessions in more than one team must name the team
+`access.roles` defines additional roles. `tokens:*` in a role includes `tokens:manage`. A caller who may create sessions in more than one team must name the team
 (`X-FastSteer-Team`, or `team` in the request); otherwise the answer is `400 team_required` listing the choices.
 
 ## Sign-in and tokens
@@ -105,12 +107,48 @@ access:
   interface; scripts can use OIDC access tokens when `oidc.apiAudience` is set. `oidc.groupsClaim` names the claim
   that holds group names for `access.bindings`. Without OIDC the web interface shows a page that explains this instead
   of the sign-in, and `GET /auth/login` from a script answers `404 sso_disabled`.
-- **Managed API tokens.** Signed-in users create tokens in the web interface, for CI jobs and agents.
+- **Managed API tokens.** Signed-in users create tokens in the web interface, for CI jobs and agents. A token has a
+  role and teams of its own, at most those of its creator, and an end date: 90 days unless the creator chooses
+  another, at most `config.platform.tokenMaxDays` (365). See [When somebody leaves](#when-somebody-leaves).
 - **Static tokens.** `tokens.static` takes entries of the form `<name>:<role>:sha256:<hex digest>` (or
   `tokens.existingSecret` with the same lines). Use them for bootstrap and automation, and rotate them. The broker
   reads them when it starts: a change to `tokens.static` rolls the broker on `helm upgrade`, while after a change to
   `tokens.existingSecret` you restart it yourself (`kubectl -n faststeer rollout restart deploy/faststeer`). A removed
   token is accepted until the rollout has finished; see [Rotate secrets](upgrade.md#rotate-secrets).
+
+### User names
+
+The first sign-in with a user name records which identity of the provider (`sub`) it belongs to. From then on another
+identity with the same name is refused, in the browser (`identity_conflict`) and with OIDC access tokens (`403`), so
+bindings (`user:<name>`) and sessions stay with one person. When a name really passes to another identity, for example
+because the account was created again, release it:
+
+```sh
+kubectl -n faststeer exec deploy/faststeer -- faststeer release-user alice@example.com
+```
+
+That ends the sign-ins of the name; the next identity that signs in with it gets the name, with the bindings and the
+running browser sessions that belong to it. End those sessions first if they are not meant for the new owner. Replicas
+follow within ten seconds.
+
+`oidc.bindIdentity: false` turns this off, for a provider without a stable `sub`. `oidc.pairwiseSubjects: true` is for
+a provider that gives one person another `sub` for every client: access tokens and sign-ins are then recorded apart.
+
+### When somebody leaves
+
+A managed token does not depend on its creator: it keeps its role and teams when the person loses access at the
+identity provider or in `access.bindings`, until it ends or is revoked. That keeps CI running, so look through the
+tokens when somebody leaves. The API tokens page of the web interface and the API show who
+created each token; you need the role `lead` in the team, or `admin`:
+
+```sh
+curl -sS -H "Authorization: Bearer $FASTSTEER_TOKEN" https://faststeer.example.com/api/v1/tokens |
+  jq -r '.tokens[] | select(.createdBy == "alice@example.com" and .status == "active") | [.id, .name] | @tsv'
+curl -sS -X DELETE -H "Authorization: Bearer $FASTSTEER_TOKEN" https://faststeer.example.com/api/v1/tokens/<id>
+```
+
+Revoking a token also revokes the tokens it created. A lower `config.platform.tokenMaxDays` limits how long a
+forgotten token lives; it applies to new tokens.
 
 ## Usage
 

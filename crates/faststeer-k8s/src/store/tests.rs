@@ -657,3 +657,61 @@ fn s2_09_a_read_that_raced_a_create_is_not_remembered() {
     assert!(n.check("s:k", t).is_none());
     assert!(n.check("s:k", t + Duration::from_secs(31)).is_some());
 }
+
+/// A user name belongs to the first subject on every replica, per issuer and audience, until it is
+/// released; the Secret carries the store labels and no name outside the record.
+#[tokio::test]
+async fn user_names_belong_to_their_first_subject() {
+    let shared: Shared = Arc::default();
+    let a = store_on(shared.clone()).await;
+    let b = store_on(shared.clone()).await;
+    let (iss, name) = ("https://idp.example.com", "alice@example.com");
+    let claim = |s: &'static str, aud: &'static str, other: bool| {
+        let store = if other { &b } else { &a };
+        IdentityStore::claim_name(store, iss, aud, name, s)
+    };
+    let (x, y) = tokio::join!(claim("one", "", false), claim("two", "", true));
+    let owner = x.unwrap();
+    assert_eq!(
+        owner,
+        y.unwrap(),
+        "one of two callers at the same time wins"
+    );
+    assert_eq!(claim("three", "", true).await.unwrap(), owner);
+    shared.lock().unwrap().conflicts = 2;
+    assert_eq!(claim("api", "api", false).await.unwrap(), "api");
+    assert_eq!(claim("one", "", false).await.unwrap(), owner);
+    {
+        let f = shared.lock().unwrap();
+        let sec = &f.items[&format!("fs-identity-{}", sha256_hex(name))];
+        assert_eq!(sec["metadata"]["labels"][label::STORE], "identity");
+        assert!(!sec["metadata"].to_string().contains("alice"));
+    }
+    assert_eq!(
+        a.purge().await.unwrap(),
+        0,
+        "records of names do not expire"
+    );
+    assert_eq!(IdentityStore::release_name(&b, name).await.unwrap(), 2);
+    assert_eq!(IdentityStore::release_name(&b, name).await.unwrap(), 0);
+    assert_eq!(claim("new", "", false).await.unwrap(), "new");
+}
+
+#[tokio::test]
+async fn sign_in_sessions_of_one_user_end_together() {
+    let (s, _) = store().await;
+    let exp = now() + chrono::Duration::hours(1);
+    let (one, two, bob) = (digest("one"), digest("two"), digest("bob"));
+    for k in [&one, &two] {
+        s.create_session(k, &session_record(now()), exp)
+            .await
+            .unwrap();
+    }
+    let mut r = session_record(now());
+    r.name = "bob@example.com".into();
+    s.create_session(&bob, &r, exp).await.unwrap();
+    let n = s.delete_sessions_of("alice@example.com").await.unwrap();
+    assert_eq!(n, Some(2));
+    assert!(s.session(&one).await.unwrap().is_none());
+    assert!(s.session(&bob).await.unwrap().is_some());
+}

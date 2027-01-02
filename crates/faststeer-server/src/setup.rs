@@ -5,11 +5,11 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use faststeer_core::access::{PERMISSIONS, PermissionScope, ROLES};
+use faststeer_core::access::{PERMISSIONS, PermissionScope, ROLES, TOKENS_MANAGE};
 use faststeer_core::config::{self, Config, ConfigError, StoreKind};
 use faststeer_k8s::SealKey;
 use franshub_access::{AccessPolicy, AuditStore, Catalog};
-use franshub_auth::{Platform, PlatformSettings, StaticScopes, StaticTokens};
+use franshub_auth::{Platform, PlatformSettings, StaticScopes, StaticTokens, TokenLimits};
 use franshub_oidc::{CALLBACK_PATH, Oidc, OidcConfig, OidcRuntime, OidcSettings};
 
 use crate::stores::Stores;
@@ -73,6 +73,10 @@ pub struct Loaded {
     pub static_tokens: StaticTokens,
     /// OIDC settings from `FASTSTEER_OIDC_*`, when the issuer is set.
     pub oidc: Option<OidcConfig>,
+    /// Whether a user name belongs to the identity that signed in with it first.
+    pub bind_identity: bool,
+    /// Whether the identity provider gives one person another subject per client.
+    pub pairwise_subjects: bool,
     /// The session seal key ([`seal_key`]), when one is configured.
     pub seal_key: Option<SealKey>,
 }
@@ -125,6 +129,19 @@ pub fn oidc_config(
     Ok(Some(c))
 }
 
+fn env_bool(
+    lookup: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: bool,
+) -> Result<bool, SetupError> {
+    match lookup(name).as_deref().map(str::trim) {
+        None | Some("") => Ok(default),
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(_) => Err(SetupError(format!("{name}: must be true or false"))),
+    }
+}
+
 /// Loads the configuration (`FASTSTEER_CONFIG` and the other overrides read through `lookup`),
 /// the access file and the static tokens file.
 pub fn load(lookup: impl Fn(&str) -> Option<String>) -> Result<Loaded, SetupError> {
@@ -144,6 +161,8 @@ pub fn load(lookup: impl Fn(&str) -> Option<String>) -> Result<Loaded, SetupErro
         policy: Arc::new(policy),
         static_tokens,
         oidc,
+        bind_identity: env_bool(&lookup, config::env::OIDC_BIND_IDENTITY, true)?,
+        pairwise_subjects: env_bool(&lookup, config::env::OIDC_PAIRWISE_SUBJECTS, false)?,
         seal_key,
     })
 }
@@ -183,6 +202,8 @@ pub fn platform(
         policy,
         static_tokens,
         oidc,
+        bind_identity,
+        pairwise_subjects,
         ..
     } = loaded;
     let notes = Vec::new();
@@ -208,11 +229,14 @@ pub fn platform(
                 OidcSettings::new(c).map_err(|e| SetupError(format!("FASTSTEER_OIDC_*: {e:#}")))?;
             let client =
                 Oidc::new(settings).map_err(|e| SetupError(format!("FASTSTEER_OIDC_*: {e:#}")))?;
-            Some(Arc::new(
-                OidcRuntime::new(client, stores.sessions.clone(), policy.clone())
-                    .with_audit(audit.clone())
-                    .with_allowed_origins(origins.clone()),
-            ))
+            let mut rt = OidcRuntime::new(client, stores.sessions.clone(), policy.clone())
+                .with_audit(audit.clone())
+                .with_allowed_origins(origins.clone())
+                .with_pairwise_subjects(pairwise_subjects);
+            if bind_identity {
+                rt = rt.with_identities(stores.identities.clone());
+            }
+            Some(Arc::new(rt))
         }
     };
     let mut b = Platform::builder(policy)
@@ -222,7 +246,13 @@ pub fn platform(
         .scopes(Arc::new(StaticScopes(teams)))
         .settings(PlatformSettings {
             allowed_origins: origins,
+            token_max_days: cfg.platform.token_max_days,
             ..PlatformSettings::default()
+        })
+        .others_tokens(TOKENS_MANAGE)
+        .token_limits(TokenLimits {
+            per_creator: cfg.limits.tokens_per_creator,
+            total: cfg.limits.tokens_total,
         });
     if let Some(rt) = &rt {
         b = b.oidc(rt.clone());

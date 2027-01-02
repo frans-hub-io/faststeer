@@ -1,14 +1,15 @@
-//! The seam to the platform stores: managed API tokens (`franshub_auth::TokenStore`) and OIDC
-//! sign-in sessions (`franshub_oidc::SessionStore`). `platform.store: memory` uses the platform's
-//! in-memory stores (one replica); `kube` uses agent K's `KubeSecretStore`, which implements both
-//! traits; [`StoreMaintenance`] is implemented for it here.
+//! The seam to the platform stores: managed API tokens (`franshub_auth::TokenStore`), OIDC
+//! sign-in sessions (`franshub_oidc::SessionStore`) and the owners of user names
+//! (`franshub_oidc::IdentityStore`). `platform.store: memory` uses the platform's
+//! in-memory stores (one replica); `kube` uses agent K's `KubeSecretStore`, which implements all
+//! three; [`StoreMaintenance`] is implemented for it here.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use franshub_auth::{MemoryTokenStore, TokenStore};
-use franshub_oidc::{MemorySessionStore, SessionStore};
+use franshub_oidc::{IdentityStore, MemoryIdentityStore, MemorySessionStore, SessionStore};
 use tokio_util::sync::CancellationToken;
 
 /// How often expired items are purged from the store (`30-interfaces.md` §10).
@@ -31,6 +32,8 @@ pub struct Stores {
     pub tokens: Arc<dyn TokenStore>,
     /// OIDC sign-in sessions and pending logins.
     pub sessions: Arc<dyn SessionStore>,
+    /// Which subject of the identity provider owns a user name.
+    pub identities: Arc<dyn IdentityStore>,
     /// Purged every [`PURGE_EVERY`] when set.
     pub maintenance: Option<Arc<dyn StoreMaintenance>>,
 }
@@ -41,18 +44,20 @@ impl Stores {
         Self {
             tokens: Arc::new(MemoryTokenStore::default()),
             sessions: Arc::new(MemorySessionStore::new(MEMORY_SESSIONS, MEMORY_SESSIONS)),
+            identities: Arc::new(MemoryIdentityStore::default()),
             maintenance: None,
         }
     }
 
-    /// One store implementing both traits and the maintenance (K's `KubeSecretStore`).
+    /// One store implementing the three traits and the maintenance (K's `KubeSecretStore`).
     pub fn shared<S>(store: Arc<S>) -> Self
     where
-        S: TokenStore + SessionStore + StoreMaintenance,
+        S: TokenStore + SessionStore + IdentityStore + StoreMaintenance,
     {
         Self {
             tokens: store.clone(),
             sessions: store.clone(),
+            identities: store.clone(),
             maintenance: Some(store),
         }
     }

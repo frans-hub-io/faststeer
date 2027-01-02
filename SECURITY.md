@@ -22,8 +22,8 @@ Security fixes go into the latest release of the newest minor version. Releases 
 
 ## Principles
 
-- Every API, WebSocket and MCP route requires authentication, except health, readiness and metrics on a separate
-  port.
+- Every API, WebSocket and MCP route that reads or changes something requires authentication. Health, readiness and
+  metrics are on a separate port.
 - A session is usable only by its owner or the holder of its session token; session ids are random.
 - Browser sessions run in their own pods without credentials, as non-root, with network egress restricted by policy.
 - Clients choose from allow-lists; they never supply pod specifications, images or executables.

@@ -56,8 +56,8 @@ out += [
     "# API reference",
     "",
     "Generated from `schemas/openapi.json` (OpenAPI 3.1, version "
-    f"{spec['info']['version']}). A running broker serves the same description at `/api/openapi.json` and an "
-    "interactive viewer at `/api/docs`.",
+    f"{spec['info']['version']}). A running broker serves the same description at "
+    "`/api/openapi.json`.",
     "",
     "Errors share one body, [ApiErrorBody](#apierrorbody). The [error codes](errors.md) page lists the codes.",
     "",

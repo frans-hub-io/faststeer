@@ -115,6 +115,9 @@ app.kubernetes.io/component: broker
 {{- if and .Values.security.requireSeparateSessionsNamespace (eq (include "faststeer.sessionsNamespace" .) .Release.Namespace) -}}
 {{- fail "session pods run in the release namespace: anyone who can create workloads or read pods there controls every session. Set sessions.namespace to a separate namespace (recommended), or set security.requireSeparateSessionsNamespace=false to accept the shared layout" -}}
 {{- end -}}
+{{- if and .Values.security.requireTrustedProxies (or .Values.ingress.enabled .Values.httpRoute.enabled) (empty .Values.config.server.trustedProxies) -}}
+{{- fail "ingress.enabled or httpRoute.enabled needs config.server.trustedProxies: the addresses (CIDRs) from which the ingress or gateway connects to the broker. Without them every client has the address of the proxy and they all share one failure limit, and the audit log does not show who connected. Set security.requireTrustedProxies=false to accept this, for example when the proxy keeps the client address" -}}
+{{- end -}}
 {{- if .Values.security.requireImageDigests -}}
 {{- include "faststeer.requireDigests" . -}}
 {{- end -}}

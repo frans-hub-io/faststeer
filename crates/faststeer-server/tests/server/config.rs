@@ -117,6 +117,22 @@ fn oidc_settings_come_from_the_environment() {
     let out = check_config(|k| env.get(k).cloned()).unwrap();
     assert!(out.contains("  OIDC: on\n"), "{out}");
     assert!(!out.contains("s3cret"));
+    for name in [
+        "FASTSTEER_OIDC_BIND_IDENTITY",
+        "FASTSTEER_OIDC_PAIRWISE_SUBJECTS",
+    ] {
+        let check = |v: &str| {
+            check_config(|k| match k == name {
+                true => Some(v.to_string()),
+                false => env.get(k).cloned(),
+            })
+        };
+        assert!(check("true").is_ok() && check("false").is_ok());
+        assert_eq!(
+            check("yes").unwrap_err(),
+            format!("{name}: must be true or false")
+        );
+    }
 }
 
 /// K-04: the session seal key comes from `FASTSTEER_SESSION_SEAL_KEY`, else from the file of

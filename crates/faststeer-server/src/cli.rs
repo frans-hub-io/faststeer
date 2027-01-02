@@ -1,4 +1,4 @@
-//! The `faststeer` command line: `serve` (default), `check-config`, `openapi`.
+//! The `faststeer` command line: `serve` (default), `check-config`, `release-user`, `openapi`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -36,6 +36,12 @@ pub enum Command {
     Serve,
     /// Check the configuration, access and static tokens files; exit 1 with the first error.
     CheckConfig,
+    /// Give a user name free for another identity of the provider and end its sign-ins. The next
+    /// identity that signs in with the name gets it, with everything bound to it.
+    ReleaseUser {
+        /// The user name, as the access file and the audit log show it.
+        name: String,
+    },
     /// Print the OpenAPI document.
     Openapi {
         /// Write it to this file instead of standard output.
@@ -135,6 +141,16 @@ pub fn main() -> ExitCode {
                 ExitCode::from(EXIT_INVALID)
             }
         },
+        Command::ReleaseUser { name } => match release_user(&name) {
+            Ok(summary) => {
+                println!("{summary}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("faststeer: {e:#}");
+                ExitCode::from(EXIT_INVALID)
+            }
+        },
         Command::Openapi { out } => {
             let doc = openapi::json();
             match out {
@@ -152,6 +168,36 @@ pub fn main() -> ExitCode {
             }
         }
     }
+}
+
+/// `release-user`: runs in a broker pod, where the configuration and the service account are.
+fn release_user(name: &str) -> anyhow::Result<String> {
+    let loaded = setup::load(env)?;
+    let replica = ReplicaEnv::from_lookup(env)?;
+    if loaded.cfg.platform.store != StoreKind::Kube {
+        anyhow::bail!(
+            "platform.store: user names are kept by the kube store only; a restart releases them here"
+        );
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let client = kube::Client::try_default()
+                .await
+                .context("connecting to the Kubernetes API")?;
+            let stores = platform_stores(&client, &replica, &loaded.cfg);
+            let released = stores.identities.release_name(name).await? > 0;
+            let ended = stores.sessions.delete_sessions_of(name).await?.unwrap_or(0);
+            Ok(format!(
+                "{name}: {}; sign-ins ended: {ended}",
+                if released {
+                    "released"
+                } else {
+                    "belongs to no identity"
+                }
+            ))
+        })
 }
 
 /// `check-config`: the summary on success, the first error otherwise.

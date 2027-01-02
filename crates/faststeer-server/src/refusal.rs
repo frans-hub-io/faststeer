@@ -33,6 +33,11 @@ pub fn text(r: &ErrorReply) -> Response<Body> {
 /// the reply has one and `WWW-Authenticate: Bearer` on 401. The message is scrubbed like
 /// [`text`].
 pub fn json(r: &ErrorReply) -> Response<Body> {
+    to_platform(r).into_response()
+}
+
+/// A FastSteer reply as the platform's error, for the platform's own routes.
+pub fn to_platform(r: &ErrorReply) -> ApiError {
     let status = StatusCode::from_u16(r.status()).unwrap_or(StatusCode::BAD_REQUEST);
     let mut e = ApiError::new(
         status,
@@ -48,7 +53,7 @@ pub fn json(r: &ErrorReply) -> Response<Body> {
     if r.code == ErrorCode::Unauthorized {
         e = e.with_header(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
     }
-    e.into_response()
+    e
 }
 
 /// An [`ErrorReply`] answered as JSON (REST handlers return `Result<_, Reply>`).

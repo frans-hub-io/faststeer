@@ -6,7 +6,8 @@ repository.
 
 ## Principles
 
-- **Authenticate every path.** Every API, WebSocket and MCP route needs a credential. A session is usable only by its
+- **Authenticate every path.** Every API, WebSocket and MCP route that reads or changes something needs a credential.
+  Open are the sign-in routes, the files of the web interface, the API description, and the versions in `/api/v1/info`. A session is usable only by its
   owner and by the holder of its session token.
 - **One session, one pod.** Each session has its own short-lived pod, which is deleted when the session ends.
 - **Least privilege for pods.** Session pods run without credentials, with a restricted security context, and with
@@ -28,7 +29,10 @@ repository.
 - Failed session-token attempts are rate limited, and every failure answers the same way, so a response never tells
   a caller whether a session exists.
 - Failed sign-in cookie and API token checks are rate limited per client address, before the credential is looked up in
-  the store. A caller over the limit gets `429` until it refills, like a failing session token.
+  the store. A credential that is in use at an address keeps working there when others use up the limit; see
+  [Limits](limits.md#failed-credentials).
+- A user name of the identity provider belongs to the identity that signed in with it first; see
+  [User names](teams.md#user-names).
 - Browser WebSocket routes accept the `Authorization` header only. Requests are checked against the allowed hosts
   and origins.
 - Prefer OIDC with team scopes for people, and keep static tokens for bootstrap and CI.
