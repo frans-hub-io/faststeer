@@ -17,13 +17,13 @@ repository = "https://github.com/frans-hub-io/faststeer"
 faststeer-core = { path = "crates/faststeer-core" }
 faststeer-k8s = { path = "crates/faststeer-k8s" }
 faststeer-proxy = { path = "crates/faststeer-proxy" }
-franshub-access = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "5eab673d84620f8f7dd51b7e1d386b2ff0ec9eab" }
-franshub-auth = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "5eab673d84620f8f7dd51b7e1d386b2ff0ec9eab" }
-franshub-http = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "5eab673d84620f8f7dd51b7e1d386b2ff0ec9eab" }
-franshub-observe = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "5eab673d84620f8f7dd51b7e1d386b2ff0ec9eab" }
-franshub-oidc = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "5eab673d84620f8f7dd51b7e1d386b2ff0ec9eab" }
-franshub-redact = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "5eab673d84620f8f7dd51b7e1d386b2ff0ec9eab" }
-franshub-store-pg = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "5eab673d84620f8f7dd51b7e1d386b2ff0ec9eab" }
+franshub-access = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "2c1dd122c8fc6aa97f783a9461664b0fbee98e85" }
+franshub-auth = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "2c1dd122c8fc6aa97f783a9461664b0fbee98e85" }
+franshub-http = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "2c1dd122c8fc6aa97f783a9461664b0fbee98e85" }
+franshub-observe = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "2c1dd122c8fc6aa97f783a9461664b0fbee98e85" }
+franshub-oidc = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "2c1dd122c8fc6aa97f783a9461664b0fbee98e85" }
+franshub-redact = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "2c1dd122c8fc6aa97f783a9461664b0fbee98e85" }
+franshub-store-pg = { git = "https://github.com/frans-hub-io/franshub-platform", rev = "2c1dd122c8fc6aa97f783a9461664b0fbee98e85" }
 anyhow = "1.0.104"
 async-trait = "0.1.92"
 axum = { version = "0.8.9", features = ["ws", "macros"] }
