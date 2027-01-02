@@ -9,9 +9,8 @@
 //!   address's tokens before the credential is looked up in the store, and gives it back unless the
 //!   answer is 401 (S2-09), so a flood of random credentials from one address stops reading the
 //!   store after a few failures.
-//! - [`login_limit`]: unauthenticated `GET /auth/login` writes a pending sign-in to the store;
-//!   it is limited per client address (S1 K-09), so one client cannot fill the store and lock
-//!   everyone else out of signing in.
+//! - [`login_limit`]: unauthenticated `GET /auth/login` is limited per client address (S1 K-09).
+//!   The pending sign-in is an encrypted cookie, so a start writes nothing to the store.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -105,7 +104,8 @@ pub fn client_key(ip: IpAddr) -> String {
     }
 }
 
-/// Sets [`ClientAddr`] from the TCP peer and, behind a trusted proxy, `X-Forwarded-For`.
+/// Sets [`ClientAddr`] from the TCP peer and, behind a trusted proxy, `X-Forwarded-For`, and the same
+/// address for the platform, which shares the turns of token requests between clients.
 pub async fn client_addr(
     State(trusted): State<Arc<TrustedProxies>>,
     mut req: Request,
@@ -118,6 +118,11 @@ pub async fn client_addr(
     {
         let ip = trusted.client(peer, req.headers());
         req.extensions_mut().insert(ClientAddr(ip));
+        req.extensions_mut().insert(franshub_http::ClientAddr {
+            ip,
+            forwarded: ip != canonical(peer),
+            unknown: trusted.trusts(ip),
+        });
     }
     next.run(req).await
 }
@@ -149,8 +154,7 @@ pub async fn header_limits(req: Request, next: Next) -> Response {
 
 /// Path of the platform's sign-in start.
 pub const LOGIN_PATH: &str = "/auth/login";
-/// Sign-ins a client address may start per [`LOGIN_WINDOW_SECONDS`] (each one is a pending
-/// login in the store until it completes or expires).
+/// Sign-ins a client address may start per [`LOGIN_WINDOW_SECONDS`].
 pub const LOGINS_PER_WINDOW: u32 = 30;
 /// The window of [`LOGINS_PER_WINDOW`]: the lifetime of a pending login.
 pub const LOGIN_WINDOW_SECONDS: u32 = 600;
@@ -171,7 +175,7 @@ pub fn remote_of(ext: &axum::http::Extensions) -> IpAddr {
         .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
 }
 
-/// Limits `GET /auth/login` per client address before the platform writes a pending login.
+/// Limits `GET /auth/login` per client address.
 pub async fn login_limit(
     State(buckets): State<Arc<Buckets>>,
     req: Request,

@@ -11,6 +11,10 @@ may change between minor versions; the release notes say how.
 
 - TLS uses rustls 0.23.49 with aws-lc-rs. TLS 1.3 connections prefer the hybrid post-quantum key exchange X25519MLKEM768 when the
   other side supports it, and a classical one otherwise.
+- A pending sign-in is an encrypted cookie in the browser instead of an entry in the store, and each one is used once. Token requests
+  to the identity provider wait for a turn, and a client has only a part of the turns. Behind a proxy, set `server.trustedProxies`, so
+  that clients are told apart. During a rolling update a sign-in that began on a new replica and comes back to an old one has to
+  start again.
 
 ## [0.1.2] - 2026-12-26
 
