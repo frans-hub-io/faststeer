@@ -125,8 +125,9 @@ app.kubernetes.io/component: broker
 {{- $sp := .Values.networkPolicy.sessions -}}
 {{- $v6 := include "faststeer.splitCIDRs" (concat $sp.clusterCIDRs) | fromJson -}}
 {{- $sv6 := include "faststeer.splitCIDRs" (concat $sp.serviceCIDRs) | fromJson -}}
-{{- if or (empty $v6.v6) (empty $sv6.v6) -}}
-{{- fail "networkPolicy.sessions.ipv6 needs IPv6 CIDRs in clusterCIDRs and serviceCIDRs so that pods, services and sessions stay unreachable" -}}
+{{- $nv6 := include "faststeer.splitCIDRs" (concat $sp.nodeCIDRs) | fromJson -}}
+{{- if or (empty $v6.v6) (empty $sv6.v6) (empty $nv6.v6) -}}
+{{- fail "networkPolicy.sessions.ipv6 needs IPv6 CIDRs in clusterCIDRs, serviceCIDRs and nodeCIDRs so that pods, services and nodes stay unreachable from sessions" -}}
 {{- end -}}
 {{- end -}}
 {{- if and .Values.oidc.enabled (or (empty .Values.oidc.issuer) (empty .Values.oidc.clientId) (empty .Values.oidc.existingSecret)) -}}
@@ -146,6 +147,31 @@ app.kubernetes.io/component: broker
 {{- if and .Values.fastproof.url (not .Values.fastproof.existingSecret) -}}
 {{- fail "fastproof.url needs fastproof.existingSecret with the FastProof API token" -}}
 {{- end -}}
+{{- end -}}
+
+{{- define "faststeer.bytes" -}}
+{{- $q := toString . -}}
+{{- $units := dict "" 1 "k" 1000 "M" 1000000 "G" 1000000000 "T" 1000000000000 "Ki" 1024 "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776 -}}
+{{- $unit := regexFind "[A-Za-z]*$" $q -}}
+{{- $number := trimSuffix $unit $q -}}
+{{- if and (hasKey $units $unit) (regexMatch "^[0-9]+([.][0-9]+)?$" $number) -}}
+{{- mulf (float64 $number) (float64 (get $units $unit)) | floor | int64 -}}
+{{- else -}}0{{- end -}}
+{{- end -}}
+
+{{- define "faststeer.messageMemory" -}}
+{{- $limits := default dict .Values.config.limits -}}
+{{- $cdp := default dict .Values.config.cdp -}}
+{{- $memory := include "faststeer.bytes" (default "" (default dict (default dict .Values.resources).limits).memory) | int64 -}}
+{{- $set := int64 (default 0 $limits.messageMemoryBytes) -}}
+{{- if and (not $set) $memory -}}
+{{- $client := int64 (default 16777216 $cdp.maxClientMessageBytes) -}}
+{{- $set = min 17179869184 (max 33554432 (mul 2 $client) (div (mul $memory 3) 8)) -}}
+{{- end -}}
+{{- if and $memory (gt (mul $set 4) (mul $memory 3)) -}}
+{{- fail (printf "the broker keeps up to %d bytes of messages in memory (config.limits.messageMemoryBytes, at least twice config.cdp.maxClientMessageBytes), which does not fit resources.limits.memory: raise the memory limit to at least %d bytes or lower these settings" $set (div (add (mul $set 4) 2) 3)) -}}
+{{- end -}}
+{{- if $set -}}{{- $set -}}{{- end -}}
 {{- end -}}
 
 {{- define "faststeer.storeIsKube" -}}
@@ -270,6 +296,9 @@ ports:
 {{- define "faststeer.admissionEnabled" -}}
 {{- $e := toString .Values.security.admissionPolicy.enabled -}}
 {{- if eq $e "auto" -}}
-{{- if .Capabilities.APIVersions.Has "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy" -}}true{{- end -}}
+{{- if not (.Capabilities.APIVersions.Has "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy") -}}
+{{- fail "security.admissionPolicy.enabled is auto, but Helm sees no ValidatingAdmissionPolicy API (helm template does not ask a cluster). Set it to true, which every supported Kubernetes version serves, or to false to install without the admission policies" -}}
+{{- end -}}
+true
 {{- else if eq $e "true" -}}true{{- end -}}
 {{- end -}}

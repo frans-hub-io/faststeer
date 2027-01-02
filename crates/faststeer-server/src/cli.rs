@@ -14,7 +14,7 @@ use faststeer_k8s::{KubeBackend, KubeSecretStore, StartOptions};
 use tokio_util::sync::CancellationToken;
 
 use crate::audit::{AuditOut, LineAudit};
-use crate::cdp_proxy::Cdp;
+use crate::cdp_proxy::{BudgetLimits, Cdp, MessageBudget};
 use crate::proxy::Proxy;
 use crate::state::Wiring;
 use crate::stores::Stores;
@@ -434,12 +434,19 @@ async fn run(loaded: setup::Loaded, replica: ReplicaEnv) -> anyhow::Result<()> {
             backend.namespace()
         );
     }
+    let budget = MessageBudget::new(BudgetLimits::new(
+        cfg.limits.message_memory_bytes as usize,
+        cfg.cdp.max_client_message_bytes as usize,
+    ));
     let wiring = Wiring {
         backend,
         proxy: Arc::new(Proxy::default()),
-        cdp: Arc::new(Cdp::default()),
+        cdp: Arc::new(Cdp {
+            budget: budget.clone(),
+            ..Cdp::default()
+        }),
         replica: replica.replica,
-        live_view: Arc::new(crate::live_view::RealLiveView),
+        live_view: Arc::new(crate::live_view::RealLiveView { budget }),
         fastproof: crate::fastproof::Signals::from_config(&cfg, stop.clone()),
     };
     let metrics = franshub_observe::metrics_router(telemetry.prometheus.clone());

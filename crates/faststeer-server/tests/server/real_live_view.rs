@@ -71,6 +71,7 @@ async fn real_live_view_frames_and_fs_n12() {
             browser: c.addr,
             inner: Cdp {
                 limits: ProxyLimits::default(),
+                ..Cdp::default()
             },
         })),
         Extras {

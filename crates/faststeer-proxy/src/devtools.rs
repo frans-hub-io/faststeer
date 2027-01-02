@@ -18,7 +18,11 @@ use std::time::Duration;
 use faststeer_core::devtools::{CHALLENGE_LEN, DevtoolsSigner};
 use faststeer_core::model::{CDP_PORT, DEVTOOLS_HANDSHAKE_TIMEOUT_SECONDS};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
+
+/// Kernel receive buffer of a connection to a session pod. Left to itself the kernel lets it grow
+/// to several MiB, which count against the broker's memory limit while a client does not read.
+const POD_RECEIVE_BUFFER: u32 = 256 * 1024;
 
 /// Where the broker finds the pod UID of a session pod address.
 pub trait PodUidSource: Send + Sync {
@@ -84,7 +88,12 @@ pub async fn connect_pod(addr: SocketAddr) -> io::Result<TcpStream> {
             "this broker cannot authenticate to this session pod's DevTools forwarder",
         ));
     }
-    let mut tcp = TcpStream::connect(addr).await?;
+    let socket = match addr {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    let _ = socket.set_recv_buffer_size(POD_RECEIVE_BUFFER);
+    let mut tcp = socket.connect(addr).await?;
     let _ = tcp.set_nodelay(true);
     if let Some((uid, signer)) = auth {
         tokio::time::timeout(

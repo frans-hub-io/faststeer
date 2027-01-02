@@ -98,7 +98,8 @@ pub mod annotation {
     /// RFC 3339 time a warm pod was claimed; present only on claimed warm pods, where it is
     /// the session's creation time.
     pub const CLAIMED_AT: &str = "faststeer.franshub.io/claimed-at";
-    /// SHA-256 of the pod spec a warm pod was built with (without `activeDeadlineSeconds`).
+    /// SHA-256 of the pod spec a warm pod was built with (without `activeDeadlineSeconds`);
+    /// on a session pod, the digest of its session fields (`session.<64 hex>`).
     pub const WARM_SHAPE: &str = "faststeer.franshub.io/warm-shape";
 }
 

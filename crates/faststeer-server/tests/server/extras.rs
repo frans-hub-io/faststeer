@@ -312,11 +312,9 @@ async fn ui_routes_and_headers() {
                 .unwrap(),
         )
         .await;
-    assert!(
-        h[header::CONTENT_SECURITY_POLICY]
-            .to_str()
-            .unwrap()
-            .starts_with("default-src 'none'")
+    assert_eq!(
+        h[header::CONTENT_SECURITY_POLICY],
+        "default-src 'none'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'"
     );
 }
 

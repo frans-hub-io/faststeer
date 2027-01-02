@@ -373,16 +373,12 @@ fn claim_patch_makes_the_session() {
     assert_eq!(r.created_at.timestamp(), now.timestamp());
     assert!(r.ready_at.unwrap() >= r.created_at);
     assert_eq!(r.spec.image.cdp_port, Some(crate::DEVTOOLS_PORT));
-    // The same labels and annotations a created pod of the request has (bar the claim time,
-    // the seal and the shape).
+    // The same labels and annotations a created pod of the request has (bar the claim time and
+    // the seal).
     let own = build_session_pod(&spec, &c, now).unwrap();
     assert_eq!(p.metadata.labels, own.metadata.labels);
     let mut a = p.metadata.annotations.clone().unwrap();
-    for k in [
-        CLAIMED_AT_ANNOTATION,
-        SEAL_ANNOTATION,
-        WARM_SHAPE_ANNOTATION,
-    ] {
+    for k in [CLAIMED_AT_ANNOTATION, SEAL_ANNOTATION] {
         assert!(a.remove(k).is_some(), "{k}");
     }
     assert_eq!(Some(a), own.metadata.annotations);

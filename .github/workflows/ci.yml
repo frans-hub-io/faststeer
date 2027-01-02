@@ -108,7 +108,7 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: python syntax
-        run: python -I -m py_compile tests/e2e/cdp-clients/browser_use_cdp.py .github/scripts/check-dashboard.py .github/scripts/changelog-section.py .github/scripts/quickstart.py .github/scripts/pin-chart-images.py
+        run: python -I -m py_compile tests/e2e/cdp-clients/browser_use_cdp.py .github/scripts/check-dashboard.py .github/scripts/changelog-section.py .github/scripts/quickstart.py .github/scripts/pin-chart-images.py .github/scripts/browser-images.py
       - name: release helper scripts
         run: python -I -m unittest discover -s .github/scripts -p 'test_*.py'
       - name: Grafana dashboard

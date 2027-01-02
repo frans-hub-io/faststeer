@@ -18,6 +18,7 @@ use faststeer_core::ids::SessionId;
 use faststeer_core::model::{SessionFilter, SessionKind};
 use faststeer_core::testing::FakeKnobs;
 use faststeer_proxy::screencast::method_allowed;
+use faststeer_server::cdp_proxy::BudgetKey;
 use faststeer_server::live_view::{
     LiveViewConnector, LiveViewOptions, RealLiveView, Screencast, ScreencastControl,
 };
@@ -34,7 +35,7 @@ use crate::common::*;
 
 pub const PAGE_A: &str = "2C102082BC053A72A8D6C000A42B9652";
 pub const PAGE_B: &str = "59FAC8380C645DE993DB43C6CEE622CD";
-const FRAME_B64: &str = "/9j/4AAQSkZJRg==";
+const FRAME_B64: &str = "/9j/wAALCAJYAyABAREA/9k=";
 
 /// Every text message the fake browser received.
 #[derive(Clone, Default)]
@@ -166,10 +167,11 @@ pub struct ToBrowser(pub SocketAddr);
 impl LiveViewConnector for ToBrowser {
     async fn start(
         &self,
+        key: BudgetKey,
         _addr: SocketAddr,
         opts: LiveViewOptions,
     ) -> Result<(Screencast, ScreencastControl), String> {
-        RealLiveView.start(self.0, opts).await
+        RealLiveView::default().start(key, self.0, opts).await
     }
 }
 

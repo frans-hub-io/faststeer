@@ -12,6 +12,13 @@
 //!   before anything uses it; no cache ever accepts a pending seal, so a pod that is never
 //!   re-sealed is never a session or a claimable warm pod (the reaper deletes it).
 //!
+//! The other fields of a session that decide about its owner, lifetime and identity
+//! ([`session_digest`]) are covered through one digest in the
+//! [`WARM_SHAPE_ANNOTATION`](crate::warm::WARM_SHAPE_ANNOTATION) of the session pod, which is
+//! itself under the seal: the digest can be neither changed nor removed. Release 0.1.2 seals and
+//! verifies that annotation without reading it on a session pod, so replicas of both releases
+//! accept each other's pods. A session pod without the digest was sealed by 0.1.2.
+//!
 //! Any other format, the `v1` seals of pre-release builds (without the UID) included, is
 //! malformed (I-05).
 //!
@@ -214,6 +221,48 @@ fn message(format: &str, pod: &Pod, issued: i64) -> Vec<u8> {
     length_prefixed(fields.iter())
 }
 
+/// Start of [`session_digest`]; a warm shape is bare hexadecimal.
+const SESSION_DIGEST: &str = "session.";
+
+/// The digest of the session fields [`message`] does not list one by one: `session.<64 hex>`.
+/// What changes while a session runs (attachments, idle time, end) is not in it.
+pub fn session_digest(
+    labels: &BTreeMap<String, String>,
+    annotations: &BTreeMap<String, String>,
+) -> String {
+    let opt = |v: Option<&String>| v.map_or_else(|| "-".to_string(), |v| format!("={v}"));
+    let mut fields = vec!["faststeer-session-fields-1".to_string()];
+    fields.extend([label::BROWSER, label::VERSION].map(|k| opt(labels.get(k))));
+    fields.extend(
+        [
+            annotation::OWNER_SUBJECT,
+            annotation::IDLE_TTL_SECONDS,
+            annotation::MAX_TTL_SECONDS,
+            annotation::IMPLICIT,
+            annotation::REF,
+            annotation::CLIENT,
+            annotation::TRACEPARENT,
+            annotation::USER_LABELS,
+        ]
+        .map(|k| opt(annotations.get(k))),
+    );
+    format!(
+        "{SESSION_DIGEST}{}",
+        hex(&Sha256::digest(length_prefixed(fields.iter())))
+    )
+}
+
+/// Whether the session fields match the digest the pod carries, if it carries one.
+fn session_fields_ok(pod: &Pod) -> bool {
+    let empty = BTreeMap::new();
+    let l = pod.metadata.labels.as_ref().unwrap_or(&empty);
+    let a = pod.metadata.annotations.as_ref().unwrap_or(&empty);
+    match a.get(crate::warm::WARM_SHAPE_ANNOTATION) {
+        Some(v) if v.starts_with(SESSION_DIGEST) => *v == session_digest(l, a),
+        _ => true,
+    }
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -301,6 +350,9 @@ pub fn inspect(key: &SealKey, pod: &Pod) -> Result<SealState, SealError> {
         _ => (SealState::Pending, message(PENDING, pod, issued)),
     };
     if !ct_eq(hex(&key.mac(&msg)).as_bytes(), mac.as_bytes()) {
+        return Err(SealError::Mismatch);
+    }
+    if !session_fields_ok(pod) {
         return Err(SealError::Mismatch);
     }
     if let Some(created) = &pod.metadata.creation_timestamp {
@@ -450,6 +502,106 @@ mod tests {
                 .insert(SEAL_ANNOTATION.into(), bad.into());
             assert_eq!(verify_pod(&key(), &p), Err(SealError::Malformed), "{bad}");
         }
+    }
+
+    /// Every label and annotation of a session pod is under the seal, or is one that changes
+    /// while the session runs or that nothing is decided by.
+    #[test]
+    fn every_session_field_is_sealed() {
+        const OPEN: &[&str] = &[
+            annotation::ATTACHMENTS,
+            annotation::IDLE_SINCE,
+            SEAL_ANNOTATION,
+            // Recognition and selectors; the seal covers the instance and the session id.
+            label::SESSION,
+            label::SCHEMA,
+            faststeer_core::labels::APP_NAME,
+            faststeer_core::labels::MANAGED_BY,
+        ];
+        let now = Utc::now();
+        let mut spec = playwright_spec("web");
+        spec.owner.subject = Some("user:alice".into());
+        spec.client_ref = Some(faststeer_core::ids::ClientRef::parse("run-1").unwrap());
+        spec.client = Some("node".into());
+        spec.traceparent = Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".into());
+        spec.user_labels = [("a".to_string(), "b".to_string())].into();
+        spec.implicit = true;
+        let built = build_session_pod(&spec, &config(), now).unwrap();
+        let mut pod = stored(built, "uid-1", now);
+        seal_pod(&key(), &mut pod, now);
+        assert_eq!(verify_pod(&key(), &pod), Ok(()));
+        let m = &pod.metadata;
+        for (annotation, k) in (m.labels.iter().flatten().map(|(k, _)| (false, k)))
+            .chain(m.annotations.iter().flatten().map(|(k, _)| (true, k)))
+            .filter(|(_, k)| !OPEN.contains(&k.as_str()))
+        {
+            for value in [Some("x"), None] {
+                let mut p = pod.clone();
+                let map = if annotation {
+                    p.metadata.annotations.as_mut()
+                } else {
+                    p.metadata.labels.as_mut()
+                }
+                .unwrap();
+                match value {
+                    Some(v) => map.insert(k.clone(), v.into()),
+                    None => map.remove(k),
+                };
+                assert_eq!(
+                    verify_pod(&key(), &p),
+                    Err(SealError::Mismatch),
+                    "{k} = {value:?}"
+                );
+            }
+        }
+    }
+
+    /// A session pod sealed by 0.1.2 has no digest: it stays a session.
+    #[test]
+    fn session_pods_sealed_by_0_1_2_verify() {
+        let now = Utc::now();
+        let built = build_session_pod(&playwright_spec("web"), &config(), now).unwrap();
+        for shape in [None, Some("1".repeat(64))] {
+            let mut pod = stored(built.clone(), "uid-1", now);
+            let a = pod.metadata.annotations.as_mut().unwrap();
+            a.remove(crate::warm::WARM_SHAPE_ANNOTATION);
+            if let Some(s) = shape {
+                a.insert(crate::warm::WARM_SHAPE_ANNOTATION.into(), s);
+            }
+            seal_pod(&key(), &mut pod, now);
+            assert_eq!(verify_pod(&key(), &pod), Ok(()));
+        }
+    }
+
+    /// The `v2` message is the one of 0.1.2, so both releases accept a pod during a rollout.
+    #[test]
+    fn the_seal_message_is_the_one_of_0_1_2() {
+        let mut pod = Pod::default();
+        pod.metadata.uid = Some("u".into());
+        pod.metadata.name = Some("fs-x".into());
+        pod.metadata.labels = Some([(label::TEAM.to_string(), "web".to_string())].into());
+        let m = message(BOUND, &pod, 7);
+        let texts: Vec<String> = [
+            "faststeer-session-seal-v2",
+            "7",
+            "u",
+            "=fs-x",
+            "-",
+            "-",
+            "-",
+            "=web",
+            "-",
+            "-",
+            "-",
+            "-",
+            "-",
+            "-",
+            "-",
+            "-",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(m, length_prefixed(texts.iter()));
     }
 
     /// S2-03: the seal is bound to the pod UID. A pod re-created under the name of a sealed pod,

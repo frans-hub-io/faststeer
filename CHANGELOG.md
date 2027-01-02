@@ -7,6 +7,59 @@ may change between minor versions; the release notes say how.
 
 ## [Unreleased]
 
+Read [Upgrade](https://faststeer.franshub.io/upgrade/) first: some chart defaults are stricter.
+
+### Added
+
+- `config.limits.messageMemoryBytes`: one limit for the memory of all messages a broker replica holds (CDP commands,
+  live view frames, `/json` answers), shared fairly between teams and sessions. The chart derives it from the broker's
+  memory limit (192 MiB for 512Mi) and refuses a value that does not fit. A message that finds no room within 30
+  seconds closes its connection with 1013.
+- The egress probe also tries `168.63.129.16` (Azure platform address), and it logs a warning when sessions reach the
+  kubelet of their node or the broker pod.
+- A weekly workflow opens an issue when the default browser images have newer builds.
+- **API token limits.** `limits.tokensPerCreator` (100), `limits.tokensTotal` (5000), and the create limit that
+  sessions have. New error code `token_limit`.
+- **`platform.tokenMaxDays`** (365) sets the longest lifetime of API tokens.
+- **Web interface.** A sign-in that failed shows the reason and a button to try again.
+
+### Changed
+
+- **Ingress and HTTPRoute need `config.server.trustedProxies`.** The chart stops with a message when `ingress.enabled`
+  or `httpRoute.enabled` is set and the list is empty. `security.requireTrustedProxies: false` accepts an empty list.
+- **Limits of failed credentials.** Requests with a valid credential never count as failures, however many wait at
+  once. A credential in use at an address keeps working there when others use up the limit of the address. The limit
+  holds on every route that looks a credential up. There is no limit per session id any more.
+- **API tokens per role.** `user` lists and revokes its own API tokens, `lead` those of the team. New permission
+  `tokens:manage`; a role of your own that lists `tokens:read` and `tokens:write` needs it to cover the team.
+- **User names belong to one identity.** With OIDC a user name belongs to the identity that signed in with it first.
+  `faststeer release-user <name>` gives it free; `oidc.bindIdentity` and `oidc.pairwiseSubjects` are for providers
+  that need them.
+- **Chart.** `tokens.static` takes `sha256:` hashes only. With `service.type` `NodePort` or `LoadBalancer` the metrics
+  port is on the Service `<fullname>-metrics` inside the cluster. An inline `postgres.url` no longer rolls the broker
+  by itself.
+- Answers of browsers pass through the broker piece by piece instead of being held whole, so large screenshots, PDFs
+  and traces cost it no memory. Their size limit stays `config.cdp.maxBrowserMessageBytes`.
+- `security.admissionPolicy.enabled` is `true` by default, so the policies are also rendered by `helm template`. With
+  `auto` the render fails when Helm cannot see the API.
+- The default denied ranges also have `168.63.129.16/32`, `::/96`, `::ffff:0:0:0/96` and `fec0::/10`.
+- `networkPolicy.sessions.ipv6: true` needs an IPv6 range in `nodeCIDRs`. The install notes ask for the cluster ranges
+  when none is set.
+- `/json` answers have a fixed set of fields, statuses and content types. A list has at most 1 MiB and 1 024 entries,
+  and a session has one such request at a time.
+- The content security policy of API answers also forbids forms and a base address.
+- The live view accepts only JPEG frames of a plausible size and attaches to one tab at a time.
+- The session seal covers all fields that decide about the owner, the lifetimes and the identity of a session.
+  Replicas of 0.1.2 and of this version accept each other's pods.
+- The end message of a session no longer repeats text that the browser container wrote.
+
+### Documentation
+
+- **Documentation.** API tokens when somebody leaves, user names, failed credentials, and the signature check before
+  taking digests.
+- DNS as a way out of `internet: false`, browsers without their own sandbox and sandboxed runtimes for untrusted
+  pages, keeping browser images current, broker memory and large answers, and what the egress probe does not try.
+
 ### Security
 
 - TLS uses rustls 0.23.49 with aws-lc-rs. TLS 1.3 connections prefer the hybrid post-quantum key exchange X25519MLKEM768 when the

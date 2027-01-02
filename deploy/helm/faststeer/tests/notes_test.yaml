@@ -1,0 +1,27 @@
+suite: install notes
+templates:
+  - templates/NOTES.txt
+release:
+  name: fs
+  namespace: qa
+values:
+  - ../ci/minimal-values.yaml
+tests:
+  - it: asks for the cluster ranges when none is set
+    asserts:
+      - matchRegexRaw:
+          pattern: "NOTE: networkPolicy.sessions.clusterCIDRs, serviceCIDRs and nodeCIDRs are empty"
+
+  - it: is silent about the ranges when one is set
+    set:
+      networkPolicy.sessions.nodeCIDRs: [198.51.100.128/25]
+    asserts:
+      - notMatchRegexRaw:
+          pattern: "nodeCIDRs are empty"
+
+  - it: warns when the admission policies are off
+    set:
+      security.admissionPolicy.enabled: false
+    asserts:
+      - matchRegexRaw:
+          pattern: "WARNING: the session admission policy is not rendered"

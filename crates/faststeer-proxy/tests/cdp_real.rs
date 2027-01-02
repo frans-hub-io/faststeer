@@ -14,6 +14,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use common::cdp::{CdpFront, cdp_front};
+use faststeer_proxy::budget::MessageBudget;
 use faststeer_proxy::cdp::{CdpPolicy, browser_ready};
 use faststeer_proxy::screencast::{self, LiveViewOptions};
 use faststeer_proxy::{ProxyLimits, Stop};
@@ -314,9 +315,14 @@ async fn raw_cdp_like_puppeteer() {
         "the browser must still answer after /json/protocol"
     );
 
-    let (sc, ctl) = screencast::start(c.addr, LiveViewOptions::default())
-        .await
-        .unwrap();
+    let (sc, ctl) = screencast::start(
+        c.addr,
+        LiveViewOptions::default(),
+        &MessageBudget::default(),
+        common::budget_key(),
+    )
+    .await
+    .unwrap();
     let mut sc = sc;
     let _ = b
         .call(
@@ -380,7 +386,21 @@ const pw = require(pwPath);
     await p2.setContent('<p id="x">second</p>');
     const second = await p2.textContent('#x');
     await ctx2.close();
-    console.log(JSON.stringify({ ok: true, text, second, shot: shot.length, blocked, version: browser.version() }));
+    const p3 = await ctx.newPage();
+    await p3.setContent('<canvas id="c" width="2000" height="6000"></canvas>');
+    await p3.evaluate(() => {
+      const c = document.getElementById('c').getContext('2d');
+      const row = c.createImageData(2000, 30);
+      for (let y = 0; y < 6000; y += 30) {
+        for (let o = 0; o < row.data.length; o += 60000) {
+          crypto.getRandomValues(row.data.subarray(o, o + 60000));
+        }
+        for (let i = 3; i < row.data.length; i += 4) row.data[i] = 255;
+        c.putImageData(row, 0, y);
+      }
+    });
+    const large = (await p3.screenshot({ fullPage: true })).length;
+    console.log(JSON.stringify({ ok: true, text, second, large, shot: shot.length, blocked, version: browser.version() }));
     await browser.close();
   } catch (e) {
     console.log(JSON.stringify({ ok: false, error: String((e && e.message) || e) }));
@@ -450,6 +470,7 @@ async fn playwright_connect_over_cdp() {
         assert_eq!(v["text"], "FastSteer");
         assert_eq!(v["second"], "second");
         assert!(v["shot"].as_u64().unwrap() > 500);
+        assert!(v["large"].as_u64().unwrap() > 20_000_000, "{v}");
         assert!(
             v["blocked"]
                 .as_str()
@@ -765,9 +786,14 @@ async fn s2_11_the_forwarder_in_front_of_a_real_chrome() {
         .await;
     assert_eq!(r["result"]["result"]["value"], 42);
 
-    let (mut sc, ctl) = screencast::start(fwd, LiveViewOptions::default())
-        .await
-        .expect("the live view through the forwarder");
+    let (mut sc, ctl) = screencast::start(
+        fwd,
+        LiveViewOptions::default(),
+        &MessageBudget::default(),
+        common::budget_key(),
+    )
+    .await
+    .expect("the live view through the forwarder");
     let frame = tokio::time::timeout(Duration::from_secs(15), sc.frames.recv())
         .await
         .expect("no screencast frame within 15 s")

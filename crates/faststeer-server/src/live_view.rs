@@ -44,7 +44,7 @@ use faststeer_core::access::SessionAction;
 use faststeer_core::audit::{AttachAuth, AuditRecord, DenyReason};
 use faststeer_core::error::{ErrorCode, ErrorReply};
 use faststeer_core::hooks::{CloseCause, ConnInfo, ConnKind, ConnStats, ProxyHooks};
-use faststeer_core::ids::{SessionId, TargetId};
+use faststeer_core::ids::{SessionId, TargetId, TeamName};
 use faststeer_core::limits;
 use faststeer_core::metrics as m;
 use faststeer_core::model::{BrowserName, SessionKind, SessionRecord, SessionState};
@@ -57,6 +57,7 @@ use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::audit::Actor;
+use crate::cdp_proxy::{BudgetKey, MessageBudget};
 use crate::events::origin_only;
 use crate::refusal;
 use crate::session_auth::{self, Family};
@@ -86,26 +87,32 @@ pub const NOT_AVAILABLE: &str = "live view not available for this session";
 /// [`faststeer_proxy::screencast::start`]; tests put a redirect in its place.
 #[async_trait]
 pub trait LiveViewConnector: Send + Sync + 'static {
-    /// Connects to the DevTools address of a session and starts the screencast.
+    /// Connects to the DevTools address of a session and starts the screencast; its messages
+    /// count against the budget for `key`.
     async fn start(
         &self,
+        key: BudgetKey,
         addr: SocketAddr,
         opts: LiveViewOptions,
     ) -> Result<(Screencast, ScreencastControl), String>;
 }
 
 /// The real screencast client.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RealLiveView;
+#[derive(Clone, Debug, Default)]
+pub struct RealLiveView {
+    /// Memory for messages, shared with the CDP proxy.
+    pub budget: MessageBudget,
+}
 
 #[async_trait]
 impl LiveViewConnector for RealLiveView {
     async fn start(
         &self,
+        key: BudgetKey,
         addr: SocketAddr,
         opts: LiveViewOptions,
     ) -> Result<(Screencast, ScreencastControl), String> {
-        faststeer_proxy::screencast::start(addr, opts)
+        faststeer_proxy::screencast::start(addr, opts, &self.budget, key)
             .await
             .map_err(|e| e.to_string())
     }
@@ -325,6 +332,7 @@ impl Screencasts {
     fn subscribe(
         self: &Arc<Self>,
         key: StreamKey,
+        team: &TeamName,
         connector: Arc<dyn LiveViewConnector>,
         addr: SocketAddr,
         opts: LiveViewOptions,
@@ -354,6 +362,10 @@ impl Screencasts {
                 tokio::spawn(pump(
                     self.clone(),
                     key.clone(),
+                    BudgetKey {
+                        session: key.0.clone(),
+                        team: team.clone(),
+                    },
                     sh.clone(),
                     connector,
                     addr,
@@ -394,13 +406,14 @@ impl Screencasts {
 async fn pump(
     streams: Arc<Screencasts>,
     key: StreamKey,
+    budget: BudgetKey,
     sh: Arc<Shared>,
     connector: Arc<dyn LiveViewConnector>,
     addr: SocketAddr,
     opts: LiveViewOptions,
 ) {
     let started = tokio::select! {
-        r = connector.start(addr, opts) => r,
+        r = connector.start(budget, addr, opts) => r,
         _ = sh.stop.cancelled() => Err("stopped".into()),
     };
     let (mut sc, ctl) = match started {
@@ -860,7 +873,13 @@ async fn run(s: AppState, mut ws: WebSocket, rec: Arc<SessionRecord>, conn: Conn
     let opts = LiveViewOptions::from(&s.cfg.live_view);
     let streams = s.viewers.screencasts.clone();
     let join = |page: Option<TargetId>| {
-        streams.subscribe((rec.spec.id.clone(), page), s.live_view.clone(), addr, opts)
+        streams.subscribe(
+            (rec.spec.id.clone(), page),
+            &rec.spec.team,
+            s.live_view.clone(),
+            addr,
+            opts,
+        )
     };
     let mut sub = join(None);
     let started = tokio::select! {

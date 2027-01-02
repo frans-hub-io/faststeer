@@ -14,7 +14,7 @@ use faststeer_core::config::Config;
 use faststeer_core::metrics as m;
 use faststeer_core::model::EndReason;
 use franshub_auth::Platform;
-use franshub_http::{ApiError, SecurityHeaders, ServeOptions, TlsFiles, security_headers};
+use franshub_http::{ApiError, Csp, SecurityHeaders, ServeOptions, TlsFiles, security_headers};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -41,6 +41,20 @@ async fn not_found() -> ApiError {
     ApiError::not_found("route")
 }
 
+/// The policy of every answer that is not the UI: nothing loads, and a page made of it could
+/// neither send a form nor change where links go.
+fn api_csp() -> Option<Csp> {
+    let add = |csp: Csp, directive| csp.allow(directive, "'none'").ok();
+    SecurityHeaders::default()
+        .csp
+        .and_then(|c| add(c, "form-action"))
+        .and_then(|c| add(c, "base-uri"))
+}
+
+/// Unsent bytes the kernel holds for one client connection. Without it a client that does not
+/// read lets the send buffer grow to several MiB, which count against the memory limit.
+const UNSENT_PER_CONNECTION: u32 = 256 * 1024;
+
 /// The main router: Playwright, CDP, the REST API, the live view, MCP, the platform routes, the
 /// OpenAPI document and the embedded UI (its catch-all route serves the UI's client-side routes;
 /// every API route above takes precedence).
@@ -59,7 +73,7 @@ pub fn router(state: AppState) -> Router {
         .is_some_and(|u| u.scheme() == "https");
     let headers = Arc::new(SecurityHeaders {
         hsts: https.then(|| Duration::from_secs(365 * 24 * 3600)),
-        ..SecurityHeaders::default()
+        csp: api_csp(),
     });
     let oidc = if state.platform.oidc().is_some() {
         state.platform.oidc_router::<AppState>()
@@ -147,6 +161,10 @@ pub async fn serve(
     let main = TcpListener::bind(cfg.server.listen)
         .await
         .with_context(|| format!("server.listen: cannot listen on {}", cfg.server.listen))?;
+    // Accepted connections inherit it.
+    if let Err(e) = socket2::SockRef::from(&main).set_tcp_notsent_lowat(UNSENT_PER_CONNECTION) {
+        tracing::debug!(error = %e, "TCP_NOTSENT_LOWAT is not available");
+    }
     let ops_listener = TcpListener::bind(cfg.server.metrics_listen)
         .await
         .with_context(|| {

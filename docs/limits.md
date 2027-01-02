@@ -22,6 +22,13 @@ outside that range at start. A limit marked `none` has no setting: its default a
 | URL of /json/new | 8 KiB | 8 KiB | 8 KiB | none | 400 |
 | CDP client message | 16 MiB | 1 KiB | 64 MiB | `cdp.maxClientMessageBytes` | Connection closed (1009) |
 | CDP browser message | 64 MiB | 1 KiB | 256 MiB | `cdp.maxBrowserMessageBytes` | Connection closed (1009) |
+| message memory of a broker replica | 192 MiB | 32 MiB | 16 GiB | `limits.messageMemoryBytes` | The message waits up to 30 s, then the connection is closed (1013) |
+| time to send one CDP message | 30 s, and 1 s for every 256 KiB | | | none | Connection closed (1008 or 1011) |
+| method name or session id of a CDP command | 1 KiB | 1 KiB | 1 KiB | none | Connection closed (1008) |
+| URL of a navigation command | 2 MiB | 2 MiB | 2 MiB | none | The command is refused |
+| params of a command the broker rewrites | 64 KiB | 64 KiB | 64 KiB | none | The command is refused |
+| answer to /json/list | 1 MiB, 1 024 entries | | | none | 502 |
+| /json requests per session | 1 at a time | 1 | 1 | none | The next one waits up to 15 s, then 503 |
 | CDP messages | 2 000/s | 1/s | 20 000/s | none | Messages are delayed, never dropped |
 | control connections | 4 | 1 | 16 | `cdp.maxControlConnections` | 409 too_many_attachments |
 | viewers per session | 5 | 1 | 20 | `liveView.maxViewersPerSession` | 429 |
@@ -86,3 +93,15 @@ Identifier formats are fixed too. A session id is 26 characters of `a-z` and `2-
 
 The Playwright WebSocket is not parsed by the broker, so it has no message limits; its lifetime is bounded by the
 maximum lifetime of the session.
+
+## Large answers
+
+Screenshots, PDFs and traces pass through the broker piece by piece, over CDP and over Playwright, so their size costs
+it no memory. Over CDP one answer may have 64 MiB by default. Chrome sends binary data as base64, which makes it a
+third larger, so that is a PNG or PDF of about 48 MB. For larger files raise `cdp.maxBrowserMessageBytes`, or let Chrome
+return a stream (`transferMode: ReturnAsStream`) and read it with `IO.read`. Playwright has no such limit.
+
+Messages from CDP clients are different: the broker reads each one before it passes it on, so it holds the whole
+message. All messages it holds, live view frames included, share `limits.messageMemoryBytes`. One team gets at most half
+of it and one session a sixth, and always enough for one message of `cdp.maxClientMessageBytes`. Messages up to 32 KiB
+are not counted. See [Sizing](sizing.md#broker-memory).

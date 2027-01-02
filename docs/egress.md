@@ -2,7 +2,8 @@
 
 Session pods run untrusted pages, so the chart renders the network boundary for you. Enforcement needs a CNI that
 implements NetworkPolicy. With `egress.verify: required` (the default) the broker refuses new sessions until its own
-probe pod confirms that the cluster and metadata addresses are unreachable from a session pod.
+probe pod confirms that the Kubernetes API, the cloud metadata addresses and your own `egress.probeTargets` are
+unreachable from a session pod.
 
 ## What the chart renders
 
@@ -21,10 +22,15 @@ A session pod that belongs to no team (an unclaimed warm pod) gets DNS only.
 The probe is a short-lived pod in the sessions namespace. It runs the broker image as `faststeer probe-egress` with
 user 65532, the restricted security context and the session labels. The broker starts one probe under the base policy
 and one for every team that has a policy, with that team's label, so the probe is subject to exactly the rules the
-team's sessions get. Each probe tries to connect to the Kubernetes API Service, the cloud metadata address and every
-`egress.probeTargets` entry, and must reach the cluster DNS. The broker reports the result per team: a team whose
+team's sessions get. Each probe tries to connect to the Kubernetes API Service, the cloud metadata addresses
+(`169.254.169.254` and Azure's `168.63.129.16`) and every `egress.probeTargets` entry, and must reach the cluster DNS. The broker reports the result per team: a team whose
 rules let the probe reach a target (for example an `allow` entry for `10.0.0.0/8`, or an emptied `deniedCIDRs`) is
 reported as not enforced and its sessions are refused with `egress_not_enforced`, while other teams keep working.
+
+The probe also tries the kubelet port of its own node and the address of the broker pod. If one of them answers, the
+broker logs a warning with the address and goes on, because some CNIs keep the way from a pod to its own node open
+whatever the policy says. Nothing else is tried: the probe does not know the other nodes, pods and Services of the
+cluster, so list their ranges (see [Denied ranges](#denied-ranges)) or name examples in `egress.probeTargets`.
 
 Probe pods do not use session slots or team quotas, but they are real pods in the sessions namespace. Leave room for
 up to four extra probe pods at a time (each requests 100m CPU and 64Mi memory) when you set
@@ -72,12 +78,12 @@ teams:
 
 ## Denied ranges
 
-The defaults cover everything that must not be reachable from a browser.
+The defaults cover the private and special ranges and the cloud metadata addresses. The ranges of your cluster come on top.
 
 | Family | Ranges |
 |---|---|
-| IPv4 | `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16` (link-local, cloud metadata), `172.16.0.0/12`, `192.0.0.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `224.0.0.0/4`, `240.0.0.0/4` |
-| IPv6 | `::/128`, `::1/128`, `::ffff:0:0/96` (IPv4-mapped), `64:ff9b::/96` and `64:ff9b:1::/48` (NAT64), `100::/64`, `2001::/32`, `2002::/16`, `fc00::/7`, `fe80::/10`, `ff00::/8` |
+| IPv4 | `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `168.63.129.16/32` (Azure platform address), `169.254.0.0/16` (link-local, cloud metadata), `172.16.0.0/12`, `192.0.0.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `224.0.0.0/4`, `240.0.0.0/4` |
+| IPv6 | `::/128`, `::1/128`, `::/96` (IPv4-compatible), `::ffff:0:0/96` (IPv4-mapped), `::ffff:0:0:0/96` (IPv4-translated), `64:ff9b::/96` and `64:ff9b:1::/48` (NAT64), `100::/64`, `2001::/32`, `2002::/16`, `fc00::/7`, `fe80::/10`, `fec0::/10`, `ff00::/8` |
 
 Both lists are values. If you override one, keep the entries you still need; Helm replaces lists instead of merging
 them. Entries of the other family put in `deniedCIDRs`, `clusterCIDRs`, `serviceCIDRs` or `nodeCIDRs` are sorted into
@@ -85,14 +91,22 @@ the matching rule, so each address family gets its own `ipBlock` and the IPv4 ru
 
 Pod and Service ranges differ per cluster, so the chart cannot know them. List them in `clusterCIDRs` and
 `serviceCIDRs`. List `nodeCIDRs` too when node addresses are public, otherwise the kubelet port on them is reachable
-through the internet rule.
+through the internet rule. The install notes remind you when all three are empty.
 
 IPv6 is off by default, which blocks all IPv6 egress. With `networkPolicy.sessions.ipv6: true` the chart renders a
-`::/0` rule and requires at least one IPv6 range each in `clusterCIDRs` and `serviceCIDRs`.
+`::/0` rule and requires at least one IPv6 range each in `clusterCIDRs`, `serviceCIDRs` and `nodeCIDRs`, because IPv6
+addresses of nodes are normally public.
 
 The broker reaches each session pod on its browser ports only. `networkPolicy.sessions.ports` and
 `networkPolicy.sessions.cdpPort` name the ports the session policy opens to the broker; leave them at the defaults
 unless you change the images.
+
+## DNS
+
+Every session can resolve names through the cluster DNS, also in a team with `internet: false`. The cluster DNS asks the
+name servers of the internet, so a page can send small amounts of data out in the names it looks up, and it can find
+out the names of Services. NetworkPolicy and the Cilium rules of the chart do not change that. Where it matters, log
+or restrict the lookups of session pods in the DNS server of the cluster.
 
 ## FQDN rules with Cilium
 

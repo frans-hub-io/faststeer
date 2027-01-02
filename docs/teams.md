@@ -52,7 +52,7 @@ DNS labels of 1 to 30 characters.
 | `allowClientProxy` | Whether clients may set a proxy for the browser. Off by default. |
 | `allowExposeNetwork`, `exposeNetworkPatterns` | Playwright `exposeNetwork`. See [Playwright](playwright.md#exposenetwork). |
 | `userLabels` | Label keys that clients may set on their sessions. |
-| `runtimeClassName`, `priorityClassName`, `nodeSelector`, `tolerations` | Scheduling of the team's session pods. |
+| `runtimeClassName`, `priorityClassName`, `nodeSelector`, `tolerations` | Scheduling of the team's session pods. `runtimeClassName` also selects a sandboxed runtime, which we recommend for untrusted pages; see [Security model](security-model.md#session-isolation). |
 | `fastproofProject` | The [FastProof](fastproof.md) project that receives this team's signals. |
 | `egress` | Network rules. See [Egress and CNIs](egress.md). |
 

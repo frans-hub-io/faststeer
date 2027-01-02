@@ -161,7 +161,8 @@ pub fn close_reason(cause: CloseCause) -> Option<EndReason> {
         CloseCause::ClientClosed
         | CloseCause::UpstreamClosed
         | CloseCause::PolicyViolation
-        | CloseCause::MessageTooLarge => Some(EndReason::ClientClosed),
+        | CloseCause::MessageTooLarge
+        | CloseCause::Busy => Some(EndReason::ClientClosed),
         CloseCause::UpstreamError => Some(EndReason::Unknown),
         CloseCause::MaxTtl => Some(EndReason::MaxTtl),
         CloseCause::Shutdown => Some(EndReason::Shutdown),

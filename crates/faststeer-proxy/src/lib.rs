@@ -9,13 +9,16 @@ use tokio_util::sync::CancellationToken;
 
 pub use faststeer_core::hooks::{CloseCause, ConnInfo, ConnKind, ConnStats, NoopHooks, ProxyHooks};
 
+pub mod budget;
 pub mod cdp;
 pub mod devtools;
 pub mod devtools_forward;
 mod error;
+mod frames;
 pub mod playwright;
 mod pod_http;
 pub mod screencast;
+mod text;
 mod tunnel;
 mod upgrade;
 

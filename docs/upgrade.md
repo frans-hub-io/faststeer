@@ -56,6 +56,25 @@ another replica with the same token. Plan upgrades for quiet periods, or raise `
 Changing `config` or `teams` in the values changes the broker's ConfigMap, and the chart's checksum annotation rolls
 the Deployment. Changing `tokens.static` does the same through a checksum of the Secret the chart renders. Secrets that you manage yourself are different: see [Rotate secrets](#rotate-secrets).
 
+### From 0.1.2
+
+These defaults are stricter. Check them before you upgrade:
+
+- **Admission policies.** `security.admissionPolicy.enabled` is now `true`, so `helm template` renders the policies too.
+  The identity that applies the chart needs the right to create `ValidatingAdmissionPolicy` objects and their bindings.
+  With `auto` the render fails when Helm cannot see the API. Set `false` to go on without the policies.
+- **Denied ranges.** `168.63.129.16/32`, `::/96`, `::ffff:0:0:0/96` and `fec0::/10` are new in the defaults. If you
+  override `deniedCIDRs` or `deniedCIDRsV6`, add them: the egress probe now tries `168.63.129.16` and refuses the sessions
+  of a team that can reach it.
+- **IPv6.** `networkPolicy.sessions.ipv6: true` now needs an IPv6 range in `nodeCIDRs`.
+- **Broker memory.** Large messages wait for room in `config.limits.messageMemoryBytes`, which follows the memory limit
+  of the broker. The render fails when it does not fit that limit; see [Sizing](sizing.md#broker-memory).
+- **`/json` answers** have only the fields Chrome documents for a tab, and always the content type and status of the
+  broker.
+
+Running sessions go on, and replicas of both versions accept each other's session pods while the update rolls out and
+after a rollback.
+
 ## Rotate secrets
 
 The broker reads its static tokens, the OIDC client secret, the PostgreSQL URL and the session seal key when it starts.

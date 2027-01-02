@@ -162,6 +162,26 @@ pub const CDP_CLIENT_MESSAGE: Limit =
 /// CDP browser-to-client message.
 pub const CDP_BROWSER_MESSAGE: Limit =
     limit("CDP browser message", 64 * MIB, KIB, 256 * MIB, Unit::Bytes);
+/// Memory of a replica for messages it holds whole.
+pub const MESSAGE_MEMORY: Limit = limit(
+    "message memory",
+    192 * MIB,
+    32 * MIB,
+    16 * 1024 * MIB,
+    Unit::Bytes,
+);
+/// Body of a `/json/list` answer of a browser (fixed).
+pub const JSON_LIST_BODY: Limit = limit("/json/list answer", MIB, MIB, MIB, Unit::Bytes);
+/// Entries of a `/json/list` answer (fixed).
+pub const JSON_LIST_ENTRIES: Limit = limit("/json/list entries", 1024, 1024, 1024, Unit::Items);
+/// Params of a CDP command that the broker rewrites (fixed).
+pub const CDP_REWRITTEN_PARAMS: Limit = limit(
+    "rewritten CDP params",
+    64 * KIB,
+    64 * KIB,
+    64 * KIB,
+    Unit::Bytes,
+);
 /// CDP messages per second per connection (delayed, never dropped).
 pub const CDP_MESSAGE_RATE: Limit = limit("CDP messages", 2_000, 1, 20_000, Unit::PerSecond);
 /// Control connections per CDP session.
@@ -253,6 +273,10 @@ pub const ALL: &[Limit] = &[
     JSON_NEW_URL,
     CDP_CLIENT_MESSAGE,
     CDP_BROWSER_MESSAGE,
+    MESSAGE_MEMORY,
+    JSON_LIST_BODY,
+    JSON_LIST_ENTRIES,
+    CDP_REWRITTEN_PARAMS,
     CDP_MESSAGE_RATE,
     CDP_CONTROL_CONNECTIONS,
     VIEWERS_PER_SESSION,

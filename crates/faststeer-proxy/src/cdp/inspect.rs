@@ -10,12 +10,14 @@
 //! `{"url": "about:blank", "url": "file:///etc/passwd"}`), `id` must be an integer, `method` and
 //! `sessionId` strings, `params` an object or `null`, and the text one JSON value.
 
-use std::collections::HashSet;
 use std::fmt;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::LazyLock;
 
+use faststeer_core::limits;
 pub use faststeer_core::policy::is_pod_local;
 use faststeer_core::policy::{BLOCKED_LOOPBACK, UrlVerdict, check_navigation_url};
-use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
@@ -247,11 +249,105 @@ pub fn check_url(url: &str) -> Result<Url, String> {
     }
 }
 
-/// Whether every entry of `files` is a string path under `/tmp/` ([`upload_path_allowed`]).
-fn files_allowed(files: &[Value]) -> bool {
-    files
-        .iter()
-        .all(|f| f.as_str().is_some_and(upload_path_allowed))
+/// Longest URL Chrome navigates to.
+const MAX_URL: usize = 2 * 1024 * 1024;
+
+/// `true` for a list whose entries are all string paths under `/tmp/` ([`upload_path_allowed`]).
+/// Reads the list entry by entry and keeps nothing.
+struct AllowedFiles;
+
+impl<'de> Deserialize<'de> for AllowedFiles {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Path;
+        impl<'de> Deserialize<'de> for Path {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl Visitor<'_> for V {
+                    type Value = Path;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("a path under /tmp/")
+                    }
+                    fn visit_str<E: de::Error>(self, v: &str) -> Result<Path, E> {
+                        if upload_path_allowed(v) {
+                            Ok(Path)
+                        } else {
+                            Err(E::custom("not under /tmp/"))
+                        }
+                    }
+                }
+                d.deserialize_str(V)
+            }
+        }
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = AllowedFiles;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a list of paths")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<AllowedFiles, A::Error> {
+                while a.next_element::<Path>()?.is_some() {}
+                Ok(AllowedFiles)
+            }
+        }
+        d.deserialize_seq(V)
+    }
+}
+
+fn files_allowed(files: &RawValue) -> bool {
+    serde_json::from_str::<AllowedFiles>(files.get()).is_ok()
+}
+
+/// The value of `key` in an object (`null` counts as empty), without reading the other values.
+/// `Err` when `object` is something else.
+fn field<'a>(object: &'a RawValue, key: &str) -> Result<Option<&'a RawValue>, ()> {
+    struct Is<'k>(&'k str);
+    impl<'de> DeserializeSeed<'de> for Is<'_> {
+        type Value = bool;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
+            d.deserialize_str(self)
+        }
+    }
+    impl Visitor<'_> for Is<'_> {
+        type Value = bool;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a key")
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<bool, E> {
+            Ok(v == self.0)
+        }
+    }
+    struct Find<'k>(&'k str);
+    impl<'de> Visitor<'de> for Find<'_> {
+        type Value = Option<&'de RawValue>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an object")
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
+            let mut found = None;
+            while let Some(hit) = a.next_key_seed(Is(self.0))? {
+                if hit {
+                    found = Some(a.next_value()?);
+                } else {
+                    a.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(found)
+        }
+    }
+    serde_json::Deserializer::from_str(object.get())
+        .deserialize_any(Find(key))
+        .map_err(|_| ())
+}
+
+fn string(v: &RawValue) -> Option<String> {
+    serde_json::from_str(v.get()).ok()
+}
+
+fn is_null(v: &RawValue) -> bool {
+    v.get().trim() == "null"
 }
 
 /// Applies the filter table to one command. Pure: no I/O, no logging.
@@ -262,7 +358,7 @@ fn files_allowed(files: &[Value]) -> bool {
 /// | `Fetch.continueRequest`, `Network.continueInterceptedRequest` | `params.url` absent, or a string that passes [`check_url`] |
 /// | `Target.createBrowserContext` | blocked with `proxyServer` or `proxyBypassList` (any value) unless the team allows client proxies |
 /// | `Target.sendMessageToTarget`, `Target.exposeDevToolsProtocol`, `Target.setRemoteLocations`, `Target.openDevTools`, `Browser.crash`, `Browser.crashGpuProcess`, `Browser.executeBrowserCommand`, `Network.loadNetworkResource`, `Tethering.*`, `SystemInfo.*`, `Extensions.*`, `PWA.*` | blocked |
-/// | `Browser.setDownloadBehavior`, `Page.setDownloadBehavior` | `downloadPath` absent or under `/tmp/downloads/`; another string is replaced by `/tmp/downloads`; a non-string is blocked |
+/// | `Browser.setDownloadBehavior`, `Page.setDownloadBehavior` | at most 64 KiB of params; `downloadPath` absent or under `/tmp/downloads/`; another string is replaced by `/tmp/downloads`; a non-string is blocked |
 /// | `DOM.setFileInputFiles` | every file under `/tmp/` |
 /// | `Input.dispatchDragEvent` | `params.data.files` absent, or every file under `/tmp/` |
 /// | everything else | forwarded |
@@ -280,80 +376,90 @@ pub fn inspect(method: &str, params: Option<&RawValue>, policy: &CdpPolicy) -> V
         Rule::DragFiles => "Input.dispatchDragEvent",
         Rule::Deny(m, _) => m,
     };
-    let Ok(mut p) = params_object(params) else {
-        return block(canonical, "params must be a JSON object");
+    const NOT_AN_OBJECT: &str = "params must be a JSON object";
+    let get = |key: &str| match params {
+        None => Ok(None),
+        Some(p) => field(p, key),
     };
-    match r {
-        Rule::Url(m) => match p.get("url") {
-            Some(Value::String(u)) if u.is_empty() && m == "Target.createTarget" => {
-                Verdict::Forward
-            }
-            Some(Value::String(u)) => match check_url(u) {
-                Ok(url) => Verdict::Navigation { url, via: m },
-                Err(reason) => block(m, reason),
+    // Every rule reads the one field it needs, so a large command is never copied into a tree.
+    let verdict = || -> Result<Verdict, ()> {
+        Ok(match r {
+            Rule::Url(m) => match get("url")?.and_then(string) {
+                Some(u) if u.is_empty() && m == "Target.createTarget" => Verdict::Forward,
+                Some(u) if u.len() > MAX_URL => block(m, "the URL is longer than 2 MiB"),
+                Some(u) => match check_url(&u) {
+                    Ok(url) => Verdict::Navigation { url, via: m },
+                    Err(reason) => block(m, reason),
+                },
+                None => block(m, format!("{m} needs a string url")),
             },
-            _ => block(m, format!("{m} needs a string url")),
-        },
-        Rule::RequestUrl(m) => match p.get("url") {
-            None => Verdict::Forward,
-            Some(Value::String(u)) => match check_url(u) {
-                Ok(_) => Verdict::Forward,
-                Err(reason) => block(m, reason),
+            Rule::RequestUrl(m) => match get("url")?.map(string) {
+                None => Verdict::Forward,
+                Some(Some(u)) => match check_url(&u) {
+                    Ok(_) => Verdict::Forward,
+                    Err(reason) => block(m, reason),
+                },
+                Some(None) => block(m, format!("{m} needs a string url")),
             },
-            Some(_) => block(m, format!("{m} needs a string url")),
-        },
-        Rule::ContextProxy => {
-            if !policy.allow_client_proxy
-                && (p.contains_key("proxyServer") || p.contains_key("proxyBypassList"))
-            {
-                block(
-                    canonical,
-                    "a browser context proxy (proxyServer, proxyBypassList) is not allowed for this team",
-                )
-            } else {
-                Verdict::Forward
-            }
-        }
-        Rule::Download(m) => match p.get("downloadPath") {
-            None => Verdict::Forward,
-            Some(Value::String(path)) if download_path_allowed(path) => Verdict::Forward,
-            Some(Value::String(_)) => {
-                p.insert("downloadPath".into(), Value::String(DOWNLOAD_DIR.into()));
-                Verdict::Rewrite {
-                    method: m,
-                    params: p,
+            Rule::ContextProxy => {
+                let proxy = get("proxyServer")?.is_some() || get("proxyBypassList")?.is_some();
+                if proxy && !policy.allow_client_proxy {
+                    block(
+                        canonical,
+                        "a browser context proxy (proxyServer, proxyBypassList) is not allowed for this team",
+                    )
+                } else {
+                    Verdict::Forward
                 }
             }
-            Some(_) => block(m, "downloadPath must be a string"),
-        },
-        Rule::FileInputs => match p.get("files") {
-            Some(Value::Array(files)) if files_allowed(files) => Verdict::Forward,
-            _ => block(
-                canonical,
-                "DOM.setFileInputFiles accepts only files under /tmp/",
-            ),
-        },
-        Rule::DragFiles => {
-            let ok = match p.get("data") {
-                None | Some(Value::Null) => true,
-                Some(Value::Object(d)) => match d.get("files") {
-                    None | Some(Value::Null) => true,
-                    Some(Value::Array(files)) => files_allowed(files),
-                    Some(_) => false,
+            Rule::Download(m) => match get("downloadPath")? {
+                None => Verdict::Forward,
+                Some(path) => match string(path) {
+                    Some(path) if download_path_allowed(&path) => Verdict::Forward,
+                    Some(_) => {
+                        let max = limits::CDP_REWRITTEN_PARAMS.default as usize;
+                        if params.is_some_and(|p| p.get().len() > max) {
+                            return Ok(block(m, "the params are longer than 64 KiB"));
+                        }
+                        let mut p = params_object(params)?;
+                        p.insert("downloadPath".into(), Value::String(DOWNLOAD_DIR.into()));
+                        Verdict::Rewrite {
+                            method: m,
+                            params: p,
+                        }
+                    }
+                    None => block(m, "downloadPath must be a string"),
                 },
-                Some(_) => false,
-            };
-            if ok {
-                Verdict::Forward
-            } else {
-                block(
+            },
+            Rule::FileInputs => match get("files")? {
+                Some(files) if files_allowed(files) => Verdict::Forward,
+                _ => block(
                     canonical,
-                    "Input.dispatchDragEvent accepts only files under /tmp/",
-                )
+                    "DOM.setFileInputFiles accepts only files under /tmp/",
+                ),
+            },
+            Rule::DragFiles => {
+                let ok = match get("data")? {
+                    None => true,
+                    Some(d) => match field(d, "files") {
+                        Ok(None) => true,
+                        Ok(Some(files)) => is_null(files) || files_allowed(files),
+                        Err(()) => false,
+                    },
+                };
+                if ok {
+                    Verdict::Forward
+                } else {
+                    block(
+                        canonical,
+                        "Input.dispatchDragEvent accepts only files under /tmp/",
+                    )
+                }
             }
-        }
-        Rule::Deny(m, reason) => block(m, reason),
-    }
+            Rule::Deny(m, reason) => block(m, reason),
+        })
+    };
+    verdict().unwrap_or_else(|()| block(canonical, NOT_AN_OBJECT))
 }
 
 /// What the proxy does with one client message.
@@ -389,6 +495,90 @@ pub const NOT_A_COMMAND: &str =
 pub const DUPLICATE_KEY: &str = "a CDP message must not repeat an object key";
 /// Reason for messages over the size limit (normally caught by the WebSocket layer first).
 pub const TOO_LARGE: &str = "the CDP message is over the size limit";
+
+/// Longest `method` and `sessionId`; real ones are shorter than 100 bytes.
+const MAX_NAME: usize = 1024;
+
+/// A `method` or `sessionId`.
+struct Name(String);
+
+impl<'de> Deserialize<'de> for Name {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = Name;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a name of at most 1024 bytes")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Name, E> {
+                if v.len() > MAX_NAME {
+                    return Err(E::invalid_length(v.len(), &self));
+                }
+                Ok(Name(v.to_string()))
+            }
+        }
+        d.deserialize_str(V)
+    }
+}
+
+/// The keys of one object, kept as 64-bit keyed hashes: a message can have millions of them. Two
+/// different keys with the same hash would refuse the message; that does not happen in practice.
+#[derive(Default)]
+struct Keys(Vec<u64>);
+
+impl Keys {
+    fn add(&mut self, key: &str) {
+        static STATE: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+        self.0.push(STATE.hash_one(key));
+    }
+
+    fn check<E: de::Error>(mut self) -> Result<(), E> {
+        self.0.sort_unstable();
+        if self.0.windows(2).any(|w| w[0] == w[1]) {
+            return Err(E::custom(DUPLICATE_KEY));
+        }
+        Ok(())
+    }
+}
+
+/// Adds a key to [`Keys`] and tells which field of the envelope it is.
+struct AddKey<'k>(&'k mut Keys);
+
+#[derive(Clone, Copy)]
+enum Known {
+    Id,
+    Method,
+    SessionId,
+    Params,
+    Other,
+}
+
+impl<'de> DeserializeSeed<'de> for AddKey<'_> {
+    type Value = Known;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Known, D::Error> {
+        d.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for AddKey<'_> {
+    type Value = Known;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a key")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Known, E> {
+        self.0.add(v);
+        Ok(match v {
+            "id" => Known::Id,
+            "method" => Known::Method,
+            "sessionId" => Known::SessionId,
+            "params" => Known::Params,
+            _ => Known::Other,
+        })
+    }
+}
 
 struct Envelope<'a> {
     id: i64,
@@ -536,21 +726,24 @@ impl<'de> Visitor<'de> for EnvelopeVisitor {
             session_id: None,
             params: None,
         };
-        let mut seen: HashSet<String> = HashSet::new();
-        while let Some(k) = a.next_key::<String>()? {
-            if !seen.insert(k.clone()) {
-                return Err(de::Error::custom(DUPLICATE_KEY));
-            }
-            match k.as_str() {
-                "id" => out.id = Some(a.next_value::<IntOnly>()?.0),
-                "method" => out.method = Some(a.next_value::<String>()?),
-                "sessionId" => out.session_id = Some(a.next_value::<String>()?),
-                "params" => out.params = Some(a.next_value::<&'de RawValue>()?),
-                _ => {
+        let mut keys = Keys::default();
+        let twice = || Err(de::Error::custom(DUPLICATE_KEY));
+        while let Some(k) = a.next_key_seed(AddKey(&mut keys))? {
+            match k {
+                Known::Id if out.id.is_some() => return twice(),
+                Known::Method if out.method.is_some() => return twice(),
+                Known::SessionId if out.session_id.is_some() => return twice(),
+                Known::Params if out.params.is_some() => return twice(),
+                Known::Id => out.id = Some(a.next_value::<IntOnly>()?.0),
+                Known::Method => out.method = Some(a.next_value::<Name>()?.0),
+                Known::SessionId => out.session_id = Some(a.next_value::<Name>()?.0),
+                Known::Params => out.params = Some(a.next_value::<&'de RawValue>()?),
+                Known::Other => {
                     a.next_value::<NoDup>()?;
                 }
             }
         }
+        keys.check()?;
         Ok(out)
     }
 }
@@ -621,13 +814,11 @@ impl<'de> Visitor<'de> for NoDupVisitor {
         Ok(NoDup)
     }
     fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<NoDup, A::Error> {
-        let mut seen: HashSet<String> = HashSet::new();
-        while let Some(k) = a.next_key::<String>()? {
-            if !seen.insert(k) {
-                return Err(de::Error::custom(DUPLICATE_KEY));
-            }
+        let mut keys = Keys::default();
+        while a.next_key_seed(AddKey(&mut keys))?.is_some() {
             a.next_value::<NoDup>()?;
         }
+        keys.check()?;
         Ok(NoDup)
     }
 }

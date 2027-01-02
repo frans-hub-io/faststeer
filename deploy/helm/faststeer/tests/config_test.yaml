@@ -2,6 +2,7 @@ suite: config and validation
 templates:
   - templates/validate.yaml
   - templates/configmap.yaml
+  - templates/admissionpolicy.yaml
   - templates/secrets.yaml
   - templates/namespace.yaml
   - templates/pdb.yaml
@@ -131,6 +132,73 @@ tests:
           path: spec.minAvailable
           value: 1
 
+  - it: gives the messages three eighths of the memory limit
+    template: templates/configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "messageMemoryBytes: 201326592\n"
+
+  - it: follows a larger memory limit
+    template: templates/configmap.yaml
+    set:
+      resources.limits.memory: 1.5Gi
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "messageMemoryBytes: 603979776\n"
+
+  - it: leaves room for two of the largest client messages
+    template: templates/configmap.yaml
+    set:
+      config.cdp.maxClientMessageBytes: 67108864
+      resources.limits.memory: 256M
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "messageMemoryBytes: 134217728\n"
+
+  - it: keeps a message memory of its own and the other limits
+    template: templates/configmap.yaml
+    set:
+      config.limits.messageMemoryBytes: 268435456
+      config.limits.listMax: 50
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "limits:\n      listMax: 50\n      messageMemoryBytes: 268435456\n|limits:\n  listMax: 50\n  messageMemoryBytes: 268435456\n"
+
+  - it: leaves the message memory to the broker without a memory limit
+    template: templates/configmap.yaml
+    set:
+      resources.limits.memory: null
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: messageMemoryBytes
+
+  - it: refuses the auto admission policy when Helm does not see the API
+    template: templates/validate.yaml
+    set:
+      security.admissionPolicy.enabled: auto
+    asserts:
+      - failedTemplate:
+          errorPattern: "security.admissionPolicy.enabled is auto, but Helm sees no ValidatingAdmissionPolicy API"
+
+  - it: renders the admission policies by default without asking for the API
+    template: templates/admissionpolicy.yaml
+    asserts:
+      - hasDocuments:
+          count: 6
+
+  - it: refuses a message memory that does not fit the memory limit
+    template: templates/validate.yaml
+    set:
+      config.limits.messageMemoryBytes: 419430400
+    asserts:
+      - failedTemplate:
+          errorPattern: "does not fit resources.limits.memory: raise the memory limit to at least 559240534 bytes"
+
   - it: refuses IPv6 without IPv6 cluster and service ranges
     template: templates/validate.yaml
     set:
@@ -138,14 +206,26 @@ tests:
       networkPolicy.sessions.clusterCIDRs: [198.51.100.0/24]
     asserts:
       - failedTemplate:
-          errorPattern: needs IPv6 CIDRs in clusterCIDRs and serviceCIDRs
+          errorPattern: needs IPv6 CIDRs in clusterCIDRs, serviceCIDRs and nodeCIDRs
 
-  - it: accepts IPv6 with IPv6 cluster and service ranges
+  - it: refuses IPv6 without an IPv6 node range
     template: templates/validate.yaml
     set:
       networkPolicy.sessions.ipv6: true
       networkPolicy.sessions.clusterCIDRs: ["2001:db8:1::/48"]
       networkPolicy.sessions.serviceCIDRs: ["2001:db8:2::/112"]
+      networkPolicy.sessions.nodeCIDRs: [198.51.100.128/25]
+    asserts:
+      - failedTemplate:
+          errorPattern: needs IPv6 CIDRs in clusterCIDRs, serviceCIDRs and nodeCIDRs
+
+  - it: accepts IPv6 with IPv6 cluster, service and node ranges
+    template: templates/validate.yaml
+    set:
+      networkPolicy.sessions.ipv6: true
+      networkPolicy.sessions.clusterCIDRs: ["2001:db8:1::/48"]
+      networkPolicy.sessions.serviceCIDRs: ["2001:db8:2::/112"]
+      networkPolicy.sessions.nodeCIDRs: ["2001:db8:3::/64"]
     asserts:
       - hasDocuments:
           count: 0

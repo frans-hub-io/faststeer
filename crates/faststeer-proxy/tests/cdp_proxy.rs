@@ -9,9 +9,11 @@ use std::time::Duration;
 
 use common::Ev;
 use common::cdp::{
-    BROWSER_ID, CdpFront, FRAME_B64, FakeBrowser, PAGE_A, PAGE_B, Seen, cdp_front, fake_browser,
+    BROWSER_ID, CdpFront, FRAME_B64, FakeBrowser, PAGE_A, PAGE_B, Seen, cdp_front, cdp_front_with,
+    fake_browser,
 };
 use faststeer_core::ids::TargetId;
+use faststeer_proxy::budget::{BudgetLimits, MessageBudget};
 use faststeer_proxy::cdp::{CdpPolicy, browser_ready};
 use faststeer_proxy::screencast::{self, LiveViewOptions};
 use faststeer_proxy::{CloseCause, ProxyError, ProxyLimits, Stop, UpgradeOutcome};
@@ -302,6 +304,137 @@ async fn oversized_messages_close_with_1009() {
 }
 
 #[tokio::test]
+async fn large_answers_pass_and_never_mix_with_answers_of_the_broker() {
+    let (_b, f) = setup(CdpPolicy::default(), Stop::default()).await;
+    let cfg = tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(None)
+        .max_frame_size(None);
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async_with_config(f.ws("/devtools/browser"), Some(cfg), false)
+            .await
+            .unwrap();
+    let size = 20 * 1024 * 1024;
+    send(
+        &mut ws,
+        json!({"id": 1, "method": "Test.big", "params": {"size": size}}),
+    )
+    .await;
+    for i in 0..50 {
+        send(&mut ws, json!({"id": i, "method": "Browser.crash"})).await;
+    }
+    let (mut big, mut blocked) = (0, 0);
+    while big + blocked < 51 {
+        match recv(&mut ws).await {
+            Message::Text(t) if t.len() == size => big += 1,
+            Message::Text(t) => {
+                assert!(t.contains("Browser.crash is not allowed"), "{t}");
+                blocked += 1;
+            }
+            m => panic!("{m:?}"),
+        }
+    }
+    assert_eq!((big, blocked), (1, 50));
+}
+
+#[tokio::test]
+async fn pings_are_answered_by_the_broker() {
+    let (_b, f) = setup(CdpPolicy::default(), Stop::default()).await;
+    let mut ws = open(&f, "/devtools/browser").await;
+    ws.send(Message::Ping("p1".into())).await.unwrap();
+    assert_eq!(recv(&mut ws).await, Message::Pong("p1".into()));
+}
+
+#[tokio::test]
+async fn a_command_without_room_closes_with_1013() {
+    let b = fake_browser().await;
+    let budget = MessageBudget::new(BudgetLimits {
+        total: 1024 * 1024,
+        per_team: 1024 * 1024,
+        per_session: 100 * 1024,
+        wait: Duration::from_millis(100),
+    });
+    let mut f = cdp_front_with(
+        b.addr,
+        CdpPolicy::default(),
+        limits(),
+        Stop::default(),
+        budget.clone(),
+    )
+    .await;
+    let mut ws = open(&f, "/devtools/browser").await;
+    let eval = |n: usize| json!({"id": 1, "method": "Runtime.evaluate", "params": {"expression": "x".repeat(n)}});
+    send(&mut ws, eval(90 * 1024)).await;
+    assert_eq!(recv_json(&mut ws).await["id"], 1);
+    assert_eq!(budget.reserved(), 0);
+    send(&mut ws, eval(200 * 1024)).await;
+    let (code, reason) = recv_close(&mut ws).await;
+    assert_eq!(code, 1013);
+    assert!(reason.contains("too many large messages"), "{reason}");
+    assert_eq!(close_event(&mut f).await.1, CloseCause::Busy);
+}
+
+/// A browser whose every `/json` answer has this status line, an HTML type and an HTML body.
+async fn html_browser(status: &'static str) -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut s, _)) = l.accept().await {
+            let mut buf = [0; 1024];
+            let _ = s.read(&mut buf).await;
+            let r = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nLocation: https://example.com/\r\nContent-Length: 12\r\n\r\n<h1>Hi!</h1>"
+            );
+            let _ = s.write_all(r.as_bytes()).await;
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn json_answers_have_the_status_type_and_text_of_the_broker() {
+    for (status, close, list) in [
+        ("200 OK", 200, 502),
+        ("404 Not Found", 404, 404),
+        ("302 Found", 502, 502),
+        ("401 Unauthorized", 502, 502),
+    ] {
+        let pod = html_browser(status).await;
+        let f = cdp_front(pod, CdpPolicy::default(), limits(), Stop::default()).await;
+        for (path, want) in [
+            (format!("/json/close/{PAGE_A}"), close),
+            (format!("/json/activate/{PAGE_A}"), close),
+            ("/json/list".to_string(), list),
+        ] {
+            let (head, body) = raw_get(f.addr, &format!("/cdp{path}")).await;
+            assert!(
+                head.starts_with(&format!("HTTP/1.1 {want} ")),
+                "{status} {path}: {head}"
+            );
+            assert!(
+                head.contains("content-type: text/plain; charset=utf-8"),
+                "{head}"
+            );
+            assert!(!head.contains("location") && !body.contains('<'), "{body}");
+        }
+    }
+}
+
+async fn raw_get(addr: SocketAddr, path: &str) -> (String, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let r = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    s.write_all(r.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).await.unwrap();
+    let (head, body) = out.split_once("\r\n\r\n").unwrap();
+    (
+        head.to_lowercase().replace("http/1.1", "HTTP/1.1"),
+        body.to_string(),
+    )
+}
+
+#[tokio::test]
 async fn browser_close_and_drop_reach_the_client() {
     let (mut b, mut f) = setup(CdpPolicy::default(), Stop::default()).await;
     let mut ws = open(&f, "/devtools/browser").await;
@@ -567,7 +700,14 @@ async fn screencast_follows_targets_and_acks() {
         max_fps: 15,
         ..LiveViewOptions::default()
     };
-    let (mut sc, ctl) = screencast::start(b.addr, opts).await.unwrap();
+    let (mut sc, ctl) = screencast::start(
+        b.addr,
+        opts,
+        &MessageBudget::default(),
+        common::budget_key(),
+    )
+    .await
+    .unwrap();
     let jpeg = data_encoding::BASE64.decode(FRAME_B64.as_bytes()).unwrap();
     for _ in 0..3 {
         let fr = tokio::time::timeout(Duration::from_secs(5), sc.frames.recv())
@@ -651,7 +791,14 @@ async fn screencast_frames_are_paced_by_acks() {
         max_fps: 2,
         ..LiveViewOptions::default()
     };
-    let (mut sc, ctl) = screencast::start(b.addr, opts).await.unwrap();
+    let (mut sc, ctl) = screencast::start(
+        b.addr,
+        opts,
+        &MessageBudget::default(),
+        common::budget_key(),
+    )
+    .await
+    .unwrap();
     let start = Instant::now();
     // The first ack goes at once, then one every 500 ms: frame 5 comes after 4 acks, 3 paced.
     for _ in 0..5 {
@@ -671,8 +818,13 @@ async fn screencast_needs_a_browser() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dead = l.local_addr().unwrap();
     drop(l);
-    let e = screencast::start(dead, LiveViewOptions::default())
-        .await
-        .unwrap_err();
+    let e = screencast::start(
+        dead,
+        LiveViewOptions::default(),
+        &MessageBudget::default(),
+        common::budget_key(),
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(e, ProxyError::Connect(_)), "{e:?}");
 }

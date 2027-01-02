@@ -4,6 +4,12 @@
 {{- $_ := set $sessions "instance" (include "faststeer.sessionInstance" .) -}}
 {{- $_ := set $sessions "serviceAccountName" (include "faststeer.sessionServiceAccountName" .) -}}
 {{- $_ := set $cfg "sessions" $sessions -}}
+{{- $memory := include "faststeer.messageMemory" . -}}
+{{- if $memory -}}
+{{- $limits := default dict $cfg.limits -}}
+{{- $_ := set $limits "messageMemoryBytes" (int64 $memory) -}}
+{{- $_ := set $cfg "limits" $limits -}}
+{{- end -}}
 {{- $_ := set $cfg "teams" (deepCopy .Values.teams) -}}
 {{- if .Values.fastproof.url -}}
 {{- $fp := default dict $cfg.fastproof -}}

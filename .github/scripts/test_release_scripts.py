@@ -18,6 +18,7 @@ def load(name):
 pin = load("pin-chart-images")
 quickstart = load("quickstart")
 changelog = load("changelog-section")
+browsers = load("browser-images")
 
 VALUES = """image:
   repository: docker.io/franshub/faststeer
@@ -141,6 +142,35 @@ class Changelog(unittest.TestCase):
         text = "# Changelog\n\n## [Unreleased]\n\n## [0.1.0] - 2026-12-19\n\nFirst.\n\n## [0.0.1]\n\nOld.\n"
         self.assertEqual(changelog.section(text, "0.1.0"), "First.")
         self.assertIsNone(changelog.section(text, "0.2.0"))
+
+
+class FakeRegistry:
+    TAGS = {
+        "playwright": {"v1.65.1-noble": "0", "v1.65.2-noble": "1", "v1.66.0-noble": "2", "v1.65.9-jammy": "3"},
+        "chromedp/headless-shell": {"159.0.8154.59": "0", "159.0.8154.100": "4", "161.0.1.1": "5", "stable": "4"},
+    }
+
+    def __init__(self, repo):
+        self.name = repo.split("/", 1)[1]
+
+    def tags(self):
+        return list(self.TAGS[self.name])
+
+    def digest(self, tag):
+        return "sha256:" + self.TAGS[self.name][tag] * 64
+
+
+class BrowserImages(unittest.TestCase):
+    def test_names_the_stable_chrome_and_the_newest_patch(self):
+        lines = browsers.proposals(VALUES, FakeRegistry)
+        self.assertEqual(len(lines), 2)
+        self.assertIn(f"`mcr.microsoft.com/playwright:v1.65.2-noble@sha256:{'1' * 64}`", lines[0])
+        self.assertIn(f"`docker.io/chromedp/headless-shell:159.0.8154.100@sha256:{'4' * 64}`", lines[1])
+
+    def test_current_images_need_nothing(self):
+        text = VALUES.replace("v1.65.1-noble@sha256:" + "0" * 64, "v1.65.2-noble@sha256:" + "1" * 64)
+        text = text.replace("159.0.8154.59@sha256:" + "0" * 64, "159.0.8154.100@sha256:" + "4" * 64)
+        self.assertEqual(browsers.proposals(text, FakeRegistry), [])
 
 
 if __name__ == "__main__":

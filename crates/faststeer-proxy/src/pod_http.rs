@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use http::header::{CONTENT_TYPE, HOST, HeaderValue};
+use http::header::{HOST, HeaderValue};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Empty};
 use hyper_util::rt::TokioIo;
@@ -17,8 +17,14 @@ use crate::upgrade::{AbortOnDrop, io_reason};
 #[derive(Debug)]
 pub(crate) struct PodResponse {
     pub(crate) status: StatusCode,
-    pub(crate) content_type: Option<HeaderValue>,
     pub(crate) body: Bytes,
+}
+
+/// An HTTP/1.1 client connection with a small read buffer.
+pub(crate) fn client() -> hyper::client::conn::http1::Builder {
+    let mut b = hyper::client::conn::http1::Builder::new();
+    b.max_buf_size(64 * 1024);
+    b
 }
 
 /// Sends one request and reads at most `max_body` bytes of the answer, all within `timeout`.
@@ -52,7 +58,8 @@ async fn exchange(
     let tcp = crate::devtools::connect_pod(addr)
         .await
         .map_err(|e| ProxyError::Connect(io_reason(&e)))?;
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+    let (mut sender, conn) = client()
+        .handshake(TokioIo::new(tcp))
         .await
         .map_err(|_| ProxyError::Connect("HTTP handshake failed".into()))?;
     let _conn = AbortOnDrop(tokio::spawn(conn));
@@ -61,7 +68,6 @@ async fn exchange(
         .await
         .map_err(|_| ProxyError::Connect("the connection closed during the request".into()))?;
     let status = resp.status();
-    let content_type = resp.headers().get(CONTENT_TYPE).cloned();
     let mut body = resp.into_body();
     let mut buf = BytesMut::new();
     while let Some(frame) = body.frame().await {
@@ -75,7 +81,6 @@ async fn exchange(
     }
     Ok(PodResponse {
         status,
-        content_type,
         body: buf.freeze(),
     })
 }

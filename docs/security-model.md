@@ -44,17 +44,25 @@ read-only root file system, size-limited temporary volumes, no service account t
 requests and limits. Its network policy admits connections only from the broker's pods, and the DevTools port
 answers only a broker that proves it holds the installation's signing key.
 
+Browsers run without their own sandbox (`--no-sandbox`), because it needs rights that the restricted pod does not
+have. The pod is the sandbox: a page that breaks out of the browser's renderer has the rights of the browser process in
+this pod, and the kernel of the node is the next boundary. For sessions that open untrusted pages, give the team a
+sandboxed runtime such as gVisor or Kata Containers with `runtimeClassName` (see [Teams and quotas](teams.md)), and
+keep the [browser images](#supply-chain) current.
+
 The chart renders four layers around that shape:
 
 1. **Admission policy.** A `ValidatingAdmissionPolicy` applies to the broker's service account and admits only pods
-   that have the session shape. Control it with `security.admissionPolicy.enabled` (`auto` renders it when the API
-   serves it) and `security.admissionPolicy.validationActions`. Images outside the configured lists are refused;
+   that have the session shape. Control it with `security.admissionPolicy.enabled` (on by
+   default; `auto` fails the render when Helm cannot see that the cluster serves the API) and
+   `security.admissionPolicy.validationActions`. Images outside the configured lists are refused;
    `security.admissionPolicy.extraImages` adds more.
 2. **A separate sessions namespace.** Sessions run in a namespace with Pod Security `restricted`
    (`sessions.namespace`, `sessions.createNamespace`). The chart refuses the shared layout unless
    `security.requireSeparateSessionsNamespace` is `false`.
 3. **A session seal.** The broker marks the pods it creates with a signature made under a key only the broker holds,
-   and recognises only marked pods as sessions. See [Install](install.md#session-seal-key).
+   and recognises only marked pods as sessions. The signature covers the owner, the team, the lifetimes and everything
+   else that identifies the session. See [Install](install.md#session-seal-key).
 4. **Guards against look-alikes and side doors.** Further admission policies keep everyone but the broker from
    creating session-like pods, keep everyone but the configured controllers and deployers from creating pods or
    workloads that pass for the broker, and refuse `exec`, `attach`, `port-forward`, the pod proxy and ephemeral
@@ -87,7 +95,8 @@ Kubernetes rights in the two namespaces count as FastSteer rights:
 
 ## Network and egress
 
-Session pods get DNS and the egress their team is granted, nothing else. The chart renders a NetworkPolicy per team
+Session pods get DNS and the egress their team is granted, nothing else. DNS itself can carry small amounts of data out;
+see [DNS](egress.md#dns). The chart renders a NetworkPolicy per team
 that allows the public internet minus private, link-local, metadata, multicast and similar ranges (IPv4 and IPv6),
 plus the team's own allow-list. With `egress.verify: required` (the default) the broker proves at start and
 periodically that the policy is enforced, and refuses new sessions otherwise. See [Egress and CNIs](egress.md).
@@ -101,7 +110,12 @@ mistakes and a source for the audit log, in addition to the network policy.
 ## Supply chain
 
 Pin images by digest: set `image.digest`, give every browser image an `@sha256:` suffix and set
-`security.requireImageDigests: true` (the chart's `values-release.yaml` does).
+`security.requireImageDigests: true` (the chart's `values-release.yaml` does). The published chart names the broker and the
+Playwright server image by digest.
+
+Browsers get security fixes every few weeks, and a pinned image does not change by itself. A weekly job
+in the repository reports newer builds of the default images, and a chart release brings them. Between releases, set
+`config.cdp.image` and the `image` of each Playwright version to a newer build with its digest; a Playwright patch release needs the matching `serverImage`.
 
 ## Operator checklist
 
